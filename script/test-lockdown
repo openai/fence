@@ -66,9 +66,9 @@ fi
 if [[ "$rollback_version" == "26.04" ]]; then
   # Run only the two private fixtures as root. No live service sockets are borrowed.
   lib_test="$(cargo test --frozen --lib --no-run --message-format=json |
-    python3 -Ic 'import json,sys
+    python3 -E -I -c 'import json,sys
 items=[item["executable"] for item in map(json.loads,sys.stdin) if item.get("executable") and item["profile"]["test"]]
-assert len(items)==1
+if len(items) != 1: raise SystemExit("expected one library test binary")
 print(items[0])')"
   for fixture in local_control::manager_adapter_pins_rebound_fixture lockdown::socket_seals::tests::rebound_manager_protects_aliases_and_rolls_back; do
     "$lib_test" --ignored --exact "$fixture" --list | grep -Fx "$fixture: test" >/dev/null || die "missing manager fixture"
