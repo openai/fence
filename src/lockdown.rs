@@ -7,9 +7,9 @@ use crate::hosted_runner::{
 use crate::lifecycle::validate_test_service_context;
 use crate::local_control::{
     MissingOwnerRetry, NoCurrentFenceOwner, OBSERVATION_TIMEOUT, PinnedCurrentFenceOwner,
-    SOCKET_PROBE_TIMEOUT, StartupCheck, SystemUnixSocketAccess, accepted_local_control_snapshot,
-    observe_local_control_inventory, verify_reviewed_local_control_observation,
-    verify_reviewed_local_control_snapshot,
+    SOCKET_PROBE_TIMEOUT, StartupCheck, SystemUnixSocketAccess, UnixListener,
+    accepted_local_control_snapshot, observe_local_control_inventory,
+    verify_reviewed_local_control_observation, verify_reviewed_local_control_snapshot,
 };
 use crate::runtime::{RuntimeError, TestRuntimeStore};
 use crate::trusted_executable::{TrustedExecutable, TrustedExecutableSet};
@@ -491,9 +491,7 @@ impl LockdownControl for SystemLockdownControl {
             ));
         }
         self.verify_sudo_baseline()?;
-        if self.executables.uses_ubuntu26_layout() {
-            self.socket_seals.restrict(&self.executables)?;
-        }
+        self.socket_seals.restrict(&self.executables)?;
         let source_pins = self
             .sudo_source_pins
             .as_ref()
@@ -646,11 +644,17 @@ impl LockdownControl for SystemLockdownControl {
 }
 
 impl SystemLockdownControl {
-    pub(crate) fn verify_socket_seals(&self) -> Result<(), LockdownError> {
-        if self.executables.uses_ubuntu26_layout() {
-            self.socket_seals.verify(&self.executables)?;
-        }
+    pub(crate) fn capture_acpi(&mut self, listeners: &[UnixListener]) -> Result<(), LockdownError> {
+        self.socket_seals = socket_seals::SocketSeals::capture_acpi(&self.executables, listeners)?;
         Ok(())
+    }
+
+    pub(crate) fn verify_unmodified_acpi(&self) -> Result<(), LockdownError> {
+        self.socket_seals.verify_original(&self.executables)
+    }
+
+    pub(crate) fn verify_socket_seals(&self) -> Result<(), LockdownError> {
+        self.socket_seals.verify(&self.executables)
     }
 
     fn verify_sudo_baseline(&self) -> Result<(), LockdownError> {
@@ -775,9 +779,10 @@ pub fn run_lockdown_test_service(
     );
     validate_test_service_context(unit_name, &executables)
         .map_err(|error| LockdownError::new(error.code, error.message))?;
-    verify_test_local_control_inventory(&executables)?;
+    let listeners = verify_test_local_control_inventory(&executables)?;
     let runtime = TestRuntimeStore::create(runtime_root, invocation_id)?;
-    let control = SystemLockdownControl::new(executables);
+    let mut control = SystemLockdownControl::new(executables);
+    control.capture_acpi(&listeners)?;
     LockdownSession::establish_test_only(runtime, posture, control, inject_pre_ready_failure)
         .map(|session| session.evidence)
 }
@@ -806,7 +811,7 @@ pub fn run_lockdown_acl_rejection_test_service(
 
 fn verify_test_local_control_inventory(
     executables: &TrustedExecutableSet,
-) -> Result<(), LockdownError> {
+) -> Result<Vec<UnixListener>, LockdownError> {
     let deadline = Instant::now() + OBSERVATION_TIMEOUT;
     let socket_access = SystemUnixSocketAccess::new(|path: &OsStr| {
         let remaining = deadline.checked_duration_since(Instant::now())?;
@@ -831,7 +836,8 @@ fn verify_test_local_control_inventory(
             .map_err(|error| LockdownError::new(error.code, error.message))?,
         &observed,
     )
-    .map_err(|error| LockdownError::new(error.code, error.message))
+    .map_err(|error| LockdownError::new(error.code, error.message))?;
+    Ok(observed.snapshot.unix_listeners)
 }
 
 fn runner_access_probe_plan<'a>(
