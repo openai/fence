@@ -19,6 +19,8 @@ use std::sync::LazyLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod manager_binding;
+
 pub const MAX_PROCESSES: usize = 2_048;
 pub const MAX_FILE_DESCRIPTORS_PER_PROCESS: usize = 2_048;
 pub const MAX_TOTAL_FILE_DESCRIPTORS: usize = 32_768;
@@ -1666,6 +1668,7 @@ fn inventory_drift_diagnostic(
 ) -> serde_json::Value {
     let mut detail = BTreeSet::new();
     let mut mismatches = BTreeSet::new();
+    let mut manager_count = None;
     if !root_container_processes_are_subset(
         &observed.root_container_processes,
         &accepted.root_container_processes,
@@ -1698,7 +1701,11 @@ fn inventory_drift_diagnostic(
                 detail.insert(if row.name_sha256 == acpi::NAME_SHA256 {
                     DriftDetail::InventoryUnixAcpi
                 } else {
-                    mismatches.insert(unix_mismatch(accepted, row));
+                    let pair = unix_mismatch(accepted, row);
+                    if pair == Some(("manager", "instance_count")) {
+                        manager_count = Some(row);
+                    }
+                    mismatches.insert(pair);
                     DriftDetail::InventoryUnixOther
                 });
             }
@@ -1713,12 +1720,69 @@ fn inventory_drift_diagnostic(
         && !mismatches.contains(&None)
         && !contains_duplicate_unix_key(&observed.unix_listeners)
     {
-        diagnostic["fence_local_control_drift"]["unix_mismatch"] = serde_json::json!(mismatches);
+        let record = &mut diagnostic["fence_local_control_drift"];
+        record["unix_mismatch"] = serde_json::json!(mismatches);
+        if let Some(row) = manager_count {
+            let (binding, owner) = manager_count_detail(observed, row, manager_binding::classify);
+            record["manager_binding"] = binding.into();
+            record["manager_owner"] = owner.into();
+        }
     }
     diagnostic
 }
 
 const MAX_UNIX_MISMATCHES: usize = 8;
+
+// Aggregation groups sockets with identical owner summaries. The rejected
+// snapshot also retains distinct socket identities and each holder's pin.
+fn manager_count_detail(
+    observed: &LocalControlSnapshot,
+    row: &UnixListener,
+    classify: impl FnOnce(&str, &[u64]) -> &'static str,
+) -> (&'static str, &'static str) {
+    let unverified = ("unverified", "unverified");
+    let Some(entry) = ubuntu26::CONTROL_SOCKETS
+        .iter()
+        .find(|entry| entry.name_sha256 == row.name_sha256)
+    else {
+        return unverified;
+    };
+    let key = PublicEndpointKey::Unix(row.socket_type, row.name_kind, row.name_sha256.clone());
+    let Some(pins) = observed.endpoint_pins.get(&key) else {
+        return unverified;
+    };
+    if !observed.ubuntu26
+        || row.socket_type != UnixSocketType::Stream
+        || row.name_kind != UnixNameKind::Filesystem
+        || !(2..=MAX_UNIX_LISTENERS).contains(&pins.len())
+        || pins.len() != row.instances as usize
+        || pins.contains_key(&0)
+    {
+        return unverified;
+    }
+    let first = pins.values().next();
+    let owner = if row.owners.is_empty()
+        || pins.values().any(BTreeSet::is_empty)
+        || pins
+            .values()
+            .flatten()
+            .any(|p| p.executable_device == 0 || p.executable_inode == 0)
+    {
+        "unverified"
+    } else if !matches!(&row.owners[..], [o] if exact_root_service(o, "systemd", "/usr/lib/systemd/systemd", "/init.scope"))
+        || pins
+            .values()
+            .any(|owners| owners.len() != 1 || owners.iter().any(|pin| pin.pid != 1))
+    {
+        "mismatch"
+    } else if pins.values().any(|owners| Some(owners) != first) {
+        "unverified"
+    } else {
+        "reviewed_only"
+    };
+    let inodes: Vec<_> = pins.keys().copied().collect();
+    (classify(entry.path, &inodes), owner)
+}
 
 // Called only for individual rejected non-ACPI rows. Never serialize the
 // observed key or owner, or name a listener based on a partial key match.
@@ -4764,6 +4828,104 @@ mod tests {
             inventory_drift_diagnostic(check, &expected, &actual),
             fallback
         );
+    }
+
+    #[test]
+    fn manager_count_diagnostic_never_accepts_drift_or_infers_pins_from_inventory() {
+        let mut observed = ubuntu26_observation();
+        let expected = observed.snapshot.clone();
+        let row = observed
+            .snapshot
+            .unix_listeners
+            .iter_mut()
+            .find(|row| {
+                crate::hosted_runner::unix_listener_label(&row.name_sha256) == Some("manager")
+            })
+            .unwrap();
+        row.instances = 2;
+        let check = StartupCheck::InitialInventory;
+        assert_eq!(
+            inventory_drift_diagnostic(check, &expected, &observed.snapshot),
+            serde_json::json!({"fence_local_control_drift":{
+                "startup_check":"initial_inventory", "drift_detail":["inventory_unix_other"],
+                "unix_mismatch":[["manager","instance_count"]],
+                "manager_binding":"unverified", "manager_owner":"unverified"
+            }})
+        );
+        assert_eq!(
+            verify_reviewed_local_control_snapshot(&expected, &observed, Some(check))
+                .unwrap_err()
+                .code,
+            "local_control_inventory_additive_drift"
+        );
+    }
+
+    #[test]
+    fn manager_count_requires_the_same_sole_reviewed_owner_on_each_socket() {
+        let entry = ubuntu26::CONTROL_SOCKETS
+            .iter()
+            .find(|entry| {
+                crate::hosted_runner::unix_listener_label(entry.name_sha256) == Some("manager")
+            })
+            .unwrap();
+        let mut private = empty_private();
+        private.ubuntu26 = true;
+        for socket_inode in [71, 72] {
+            let mut owner = private_owner(0, true, &[1]);
+            let mut pin = owner.process_pins.pop_first().unwrap();
+            // PID 1 can start in the first clock tick.
+            pin.start_time_ticks = 0;
+            owner.process_pins.insert(pin);
+            private.unix_listeners.push(PrivateUnixListener {
+                socket_inode,
+                socket_type: UnixSocketType::Stream,
+                name_kind: UnixNameKind::Filesystem,
+                name_sha256: entry.name_sha256.into(),
+                owners: vec![owner],
+                ownership_complete: true,
+            });
+        }
+        let mut observed = public_snapshot(private);
+        assert!(!reviewed_inventory_subset(
+            &ubuntu26_observation().snapshot,
+            &observed,
+            Owners::Required
+        ));
+        let classify = |s: &LocalControlSnapshot| {
+            manager_count_detail(s, &s.unix_listeners[0], |path, inodes| {
+                assert_eq!(path, entry.path);
+                assert_eq!(inodes, &[71, 72]);
+                "one_matches"
+            })
+        };
+        assert_eq!(classify(&observed), ("one_matches", "reviewed_only"));
+        observed.unix_listeners[0].owners[0].processes += 1;
+        assert_eq!(classify(&observed).1, "mismatch");
+        observed.unix_listeners[0].owners[0].processes -= 1;
+        let key = observed.endpoint_pins.keys().next().unwrap().clone();
+        let original = observed.endpoint_pins[&key][&71].first().unwrap().clone();
+        let mut different = original.clone();
+        different.executable_inode += 1;
+        let mut other = original.clone();
+        other.pid += 1;
+        let mut missing = original.clone();
+        missing.executable_inode = 0;
+        for (pins, expected) in [
+            (BTreeSet::from([different]), "unverified"),
+            (BTreeSet::from([missing]), "unverified"),
+            (BTreeSet::from([other.clone()]), "mismatch"),
+            (BTreeSet::from([original, other]), "mismatch"),
+            (BTreeSet::new(), "unverified"),
+        ] {
+            observed
+                .endpoint_pins
+                .get_mut(&key)
+                .unwrap()
+                .insert(72, pins);
+            assert_eq!(classify(&observed).1, expected);
+        }
+        observed.endpoint_pins.get_mut(&key).unwrap().remove(&72);
+        assert_eq!(classify(&observed), ("unverified", "unverified"));
     }
 
     #[test]

@@ -248,7 +248,8 @@ function localControlDiagnosticFromJournal(output: string, expectedStatus?: stri
   return undefined;
 }
 
-function unixMismatchSuffix(pairs: unknown): string {
+function unixMismatchSuffix(record: Record<string, unknown>): string {
+  const { unix_mismatch: pairs, manager_binding, manager_owner } = record;
   if (!Array.isArray(pairs) || pairs.length === 0 || pairs.length > 8) return "";
   const seen = new Set<string>();
   for (const pair of pairs) {
@@ -258,7 +259,13 @@ function unixMismatchSuffix(pairs: unknown): string {
       !UNIX_MISMATCH_GROUPS.some(({ labels, rules }) => labels.includes(label) && rules.includes(rule))) return "";
     seen.add(label);
   }
-  return `; unix_mismatch=${JSON.stringify(pairs)}`;
+  const suffix = `; unix_mismatch=${JSON.stringify(pairs)}`;
+  if (pairs.some(([label, rule]) => label === "manager" && rule === "instance_count") &&
+    typeof manager_binding === "string" && ["one_matches", "multiple_match", "none_match", "unverified"].includes(manager_binding) &&
+    typeof manager_owner === "string" && ["reviewed_only", "mismatch", "unverified"].includes(manager_owner)) {
+    return `${suffix}; manager_binding=${manager_binding}; manager_owner=${manager_owner}`;
+  }
+  return suffix;
 }
 
 function localControlDriftFromJournal(output: string): string | undefined {
@@ -269,7 +276,7 @@ function localControlDriftFromJournal(output: string): string | undefined {
     const record = document?.fence_local_control_drift;
     // The native record is compact JSON. Round-trip it to reject duplicate keys.
     if (!record || Object.keys(document).length !== 1 ||
-      Object.keys(record).length !== (Object.hasOwn(record, "unix_mismatch") ? 3 : 2) ||
+      Object.keys(record).some((key) => !["startup_check", "drift_detail", "unix_mismatch", "manager_binding", "manager_owner"].includes(key)) ||
       JSON.stringify(document) !== lines[0]) return undefined;
     const { startup_check, drift_detail } = record;
     if (!STARTUP_DRIFT_CHECKS.has(startup_check) || !Array.isArray(drift_detail) ||
@@ -281,7 +288,7 @@ function localControlDriftFromJournal(output: string): string | undefined {
       (drift_detail.every((d) => REACHABLE_DRIFT_DETAILS.has(d)) ||
         (drift_detail.length === 1 && drift_detail[0] === "reachable_unknown"));
     if (inventory || reachable) {
-      const suffix = drift_detail.includes("inventory_unix_other") ? unixMismatchSuffix(record.unix_mismatch) : "";
+      const suffix = drift_detail.includes("inventory_unix_other") ? unixMismatchSuffix(record) : "";
       return `startup_check=${startup_check}; drift_detail=${drift_detail.join(",")}${suffix}`;
     }
   } catch {

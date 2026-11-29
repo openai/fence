@@ -1393,6 +1393,29 @@ test("startup drift details require a single valid pair and the additive drift e
     detailed + "\n" + line(inventory),
   ]) assert.equal(errorFor(invalid), generic);
   assert.doesNotMatch(errorFor(detailed, "local_control_inventory_unavailable"), /startup_check|drift_detail|unix_mismatch/);
+
+  const manager = { ...inventory, unix_mismatch: [pair, ["manager", "instance_count"]] };
+  const fields = { manager_binding: "one_matches", manager_owner: "reviewed_only" };
+  const full = line({ ...manager, ...fields });
+  for (const manager_binding of ["one_matches", "multiple_match", "none_match", "unverified"]) {
+    for (const manager_owner of ["reviewed_only", "mismatch", "unverified"]) {
+      assert.ok(errorFor(line({ ...manager, manager_binding, manager_owner })).includes(
+        `unix_mismatch=${JSON.stringify(manager.unix_mismatch)}; manager_binding=${manager_binding}; manager_owner=${manager_owner} (${code})`));
+    }
+  }
+  for (const invalid of [undefined, null, ["unverified"], sensitive]) {
+    for (const key of Object.keys(fields)) {
+      assert.equal(errorFor(line({ ...manager, ...fields, [key]: invalid })), errorFor(line(manager)));
+    }
+  }
+  for (const other of [
+    inventory, { ...record, unix_mismatch: manager.unix_mismatch },
+    { ...inventory, unix_mismatch: [["manager", "unexpected_owner"], ["login", "instance_count"]] },
+    { ...inventory, unix_mismatch: [...manager.unix_mismatch, [sensitive, "instance_count"]] },
+  ]) assert.equal(errorFor(line({ ...other, ...fields })), errorFor(line(other)));
+  assert.equal(errorFor(full.replace('"manager_owner"', '"manager_owner":"mismatch","manager_owner"')), generic);
+  assert.equal(errorFor(line(manager) + "\n" + line(fields)), generic);
+  assert.doesNotMatch(errorFor(full, "local_control_inventory_unavailable"), /manager_binding|manager_owner/);
 });
 
 test("post still fails without the protected mount and points to the setup step", () => {

@@ -26,6 +26,13 @@ Several categories can appear together. An ACPI category means that listener fai
 
 For `inventory_unix_other`, `unix_mismatch` can show up to eight distinct listener and rule pairs. For example, `[["login","missing_required_owner"]]` means the reviewed login listener lacked a required owner. `unexpected_owner` indicates an extra owner, and `owner_set_mismatch` covers other owner differences. `activation_rule`, `instance_count` and `unreachable` identify other failed checks. `["unknown","unreviewed_key"]` means no exact listener key matched the inventory allowed at that phase. It does not identify a service. If the list is missing, the broader failure still stands.
 
+For `["manager","instance_count"]`, two more labels can help explain the failure.
+
+- `manager_binding` reports how many observed listeners match the visible socket after rejection. The values are `one_matches`, `multiple_match` and `none_match`. The kernel reports limited-width filesystem identifiers. A difference cannot prove that a listener was unlinked or is inaccessible.
+- `manager_owner=reviewed_only` means every observed instance had the same sole, reviewed system manager as owner. `mismatch` means the observed owners failed that check.
+
+Either label can be `unverified` when the evidence is insufficient. These labels cannot establish that the system manager restarted. Fence still stops setup regardless of the result.
+
 `local_control_inventory_unavailable` means Fence could not fully inspect local services and their socket owners. Fence retries read failures within a fixed limit. At startup, it can also retry if the only missing detail is who owns a known socket. It won't accept an unexpected owner or start with incomplete checks, even in audit mode. The setup error can include the scan status, attempt count, and fixed reason codes, without process names or paths. An allowlist change will not fix this error.
 
 When the samples match, socket ownership is the only unavailable input, and the scan stays within its bounds, `startup_check` names the check that stopped setup. The `ownership_detail` field can include more than one reason.
