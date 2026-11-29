@@ -64,6 +64,16 @@ if [[ "$scenario" == "rollback" ]]; then
   [[ "$original_sockets" =~ ^[0-9a-f]{64}$ ]] || die "missing socket identity evidence before rollback"
 fi
 if [[ "$rollback_version" == "26.04" ]]; then
+  # Run only the two private fixtures as root. No live service sockets are borrowed.
+  lib_test="$(cargo test --frozen --lib --no-run --message-format=json |
+    python3 -Ic 'import json,sys
+items=[item["executable"] for item in map(json.loads,sys.stdin) if item.get("executable") and item["profile"]["test"]]
+assert len(items)==1
+print(items[0])')"
+  for fixture in local_control::manager_adapter_pins_rebound_fixture lockdown::socket_seals::tests::rebound_manager_protects_aliases_and_rolls_back; do
+    "$lib_test" --ignored --exact "$fixture" --list | grep -Fx "$fixture: test" >/dev/null || die "missing manager fixture"
+    sudo --non-interactive "$lib_test" --ignored --exact "$fixture"
+  done
   for provider in /usr/bin/sudo /usr/bin/sudo.ws; do
     "$provider" --non-interactive --reset-timestamp /usr/bin/true >/dev/null
   done

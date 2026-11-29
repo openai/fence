@@ -5,6 +5,9 @@ use super::{
     JOURNALD_OWNER, MULTIPATHD_OWNER, SYSTEMD_OWNER,
 };
 
+pub(crate) const MANAGER_PATH: &str = "/run/systemd/io.systemd.Manager";
+pub(crate) const MANAGER_SHA256: &str =
+    "916d0972b7bebedbf622b464303f12106be99ae1fcf07612d4e7a2886ff6d838";
 pub(crate) const LOGIN_SOCKET_SHA256: &str =
     "ed9ec594491cbf51f1942cfaf87d6eb017724ff2a244c2106bec48c7264fa470";
 pub(crate) const LOGIND_PATH: &str = "/usr/lib/systemd/systemd-logind";
@@ -89,8 +92,8 @@ pub(crate) const CONTROL_SOCKETS: &[ControlSocket] = &[
     },
     ControlSocket {
         label: "manager",
-        path: "/run/systemd/io.systemd.Manager",
-        name_sha256: "916d0972b7bebedbf622b464303f12106be99ae1fcf07612d4e7a2886ff6d838",
+        path: MANAGER_PATH,
+        name_sha256: MANAGER_SHA256,
         owners: Owners::Manager,
     },
     ControlSocket {

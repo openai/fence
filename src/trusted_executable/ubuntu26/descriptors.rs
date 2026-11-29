@@ -102,8 +102,13 @@ impl Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::trusted_executable::{TrustedExecutable, tests::test_directory};
+    use crate::trusted_executable::{
+        MANAGER_HELPER, PinnedExecutable, TrustedExecutable, TrustedExecutableSet,
+        tests::test_directory,
+    };
+    use std::collections::BTreeMap;
     use std::os::unix::fs::symlink;
+    use std::sync::OnceLock;
 
     #[test]
     fn link_bytes_and_inode_are_both_pinned() {
@@ -144,10 +149,48 @@ mod tests {
     }
 
     #[test]
-    fn runner_probe_requires_classic_sudo_and_standalone_test() {
-        use crate::trusted_executable::{PinnedExecutable, TrustedExecutableSet};
-        use std::collections::BTreeMap;
+    fn manager_helper_requires_ubuntu26_and_keeps_the_original_pin() {
+        let mut set = TrustedExecutableSet {
+            executables: BTreeMap::new(),
+            ubuntu26: None,
+            manager_helper: OnceLock::new(),
+            manager_files: OnceLock::new(),
+        };
+        assert!(set.manager_pin_command().is_err());
+        set.ubuntu26 = Some(Layout(Vec::new()));
+        let reviewed = || {
+            set.reviewed_access_layout()
+                .0
+                .iter()
+                .any(|entry| entry.path == MANAGER_HELPER)
+        };
+        assert!(!reviewed());
+        let root = test_directory();
+        let path = root.join("helper");
+        fs::write(&path, []).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        let meta = path.metadata().unwrap();
+        let pinned = PinnedExecutable::capture(&path, meta.uid(), meta.gid(), 0o755).unwrap();
+        let descriptor = pinned.descriptor_path();
+        set.manager_helper.set(pinned).unwrap();
+        assert!(reviewed());
+        let command = set.manager_pin_command().unwrap();
+        assert_eq!(command.get_program(), descriptor);
+        assert_eq!(command.get_current_dir(), Some(Path::new("/")));
+        assert!(command.get_args().eq(["-T", "-f"]));
+        set.verify_all().unwrap();
+        fs::rename(&path, root.join("old")).unwrap();
+        fs::copy(root.join("old"), &path).unwrap();
+        assert_eq!(
+            set.verify_all().unwrap_err().code,
+            "trusted_executable_drift"
+        );
+        assert!(set.manager_pin_command().is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
 
+    #[test]
+    fn runner_probe_requires_classic_sudo_and_standalone_test() {
         let root = test_directory();
         let mut executables = BTreeMap::new();
         for tool in [TrustedExecutable::ClassicSudo, TrustedExecutable::GnuTest] {
@@ -163,6 +206,8 @@ mod tests {
         let set = TrustedExecutableSet {
             executables,
             ubuntu26: Some(Layout(Vec::new())),
+            manager_helper: OnceLock::new(),
+            manager_files: OnceLock::new(),
         };
         let probe = || {
             set.runner_command_with_process_stat(

@@ -33,6 +33,8 @@ This threat model assumes:
 - Standard block mode uses `container_policy: disable`; `unsafe_preserve` and `audit` provide weaker isolation.
 - Fence has no remote control plane, telemetry upload, or runtime agent or policy download.
 
+If the Ubuntu 26.04 system manager has multiple listeners for the same name, Fence also trusts the image's verified Perl executable and its system runtime. A fixed program obtains private file handles using existing kernel privileges, then exits. No workflow code or arguments are evaluated. An unlinked socket can still have a mount alias. Block therefore restricts the backing files themselves, checks their ownership and ACLs, and monitors the complete listener group. Audit preserves access. As with other socket restrictions, this cannot revoke connections made before Fence starts.
+
 Fence does not protect against:
 
 - A compromised kernel, hypervisor, or GitHub platform.

@@ -2513,7 +2513,7 @@ fn observe_local_control(
         Path::new("/proc"),
         &socket_access,
         current_fence,
-        executables.contains(TrustedExecutable::ClassicSudo),
+        executables,
         retry,
         startup_check,
     )
@@ -2537,7 +2537,7 @@ fn verify_pre_activation_local_control(
     verify_reviewed_local_control_snapshot(&expected, &observed, check)
         .map_err(local_control_error)?;
     lockdown
-        .capture_acpi(&observed.snapshot.unix_listeners)
+        .capture_control_sockets(&observed.snapshot.unix_listeners)
         .map_err(lockdown_error)?;
     Ok(observed.snapshot)
 }
@@ -2717,7 +2717,7 @@ impl<R: RuntimeDocumentStore> DnsMediatedAuditSession<R> {
             return Err(runtime_error(error));
         }
         evidence.resident_health = match lockdown
-            .verify_unmodified_acpi()
+            .verify_unmodified_sockets()
             .map_err(lockdown_error)
             .and_then(|()| mediation.verify_before_readiness(&mut local_control_baseline))
         {
@@ -2864,7 +2864,7 @@ impl<R: RuntimeDocumentStore> DnsMediatedAuditSession<R> {
             let observed = self
                 ._mediation
                 .observe_local_control(MissingOwnerRetry::Never, None);
-            if self.lockdown.verify_unmodified_acpi().is_err() {
+            if self.lockdown.verify_unmodified_sockets().is_err() {
                 verification_succeeded = false;
                 self.record_critical(
                     "local_control_inventory_drift",

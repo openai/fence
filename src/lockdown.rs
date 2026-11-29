@@ -644,12 +644,16 @@ impl LockdownControl for SystemLockdownControl {
 }
 
 impl SystemLockdownControl {
-    pub(crate) fn capture_acpi(&mut self, listeners: &[UnixListener]) -> Result<(), LockdownError> {
-        self.socket_seals = socket_seals::SocketSeals::capture_acpi(&self.executables, listeners)?;
+    pub(crate) fn capture_control_sockets(
+        &mut self,
+        listeners: &[UnixListener],
+    ) -> Result<(), LockdownError> {
+        self.socket_seals =
+            socket_seals::SocketSeals::capture_control_sockets(&self.executables, listeners)?;
         Ok(())
     }
 
-    pub(crate) fn verify_unmodified_acpi(&self) -> Result<(), LockdownError> {
+    pub(crate) fn verify_unmodified_sockets(&self) -> Result<(), LockdownError> {
         self.socket_seals.verify_original(&self.executables)
     }
 
@@ -782,7 +786,7 @@ pub fn run_lockdown_test_service(
     let listeners = verify_test_local_control_inventory(&executables)?;
     let runtime = TestRuntimeStore::create(runtime_root, invocation_id)?;
     let mut control = SystemLockdownControl::new(executables);
-    control.capture_acpi(&listeners)?;
+    control.capture_control_sockets(&listeners)?;
     LockdownSession::establish_test_only(runtime, posture, control, inject_pre_ready_failure)
         .map(|session| session.evidence)
 }
@@ -826,9 +830,9 @@ fn verify_test_local_control_inventory(
         Path::new("/proc"),
         &socket_access,
         &NoCurrentFenceOwner,
-        executables.contains(TrustedExecutable::ClassicSudo),
+        executables,
         MissingOwnerRetry::Never,
-        None,
+        Some(StartupCheck::InitialInventory),
     );
     verify_reviewed_local_control_observation(
         &executables
@@ -1973,7 +1977,7 @@ fn verify_container_runtime_unavailable(
         Path::new("/proc"),
         &socket_access,
         &fence_owner,
-        executables.contains(TrustedExecutable::ClassicSudo),
+        executables,
         retry,
         startup_check,
     );
