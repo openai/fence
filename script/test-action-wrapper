@@ -10,4 +10,5 @@ node -e 'require("./action/lib.cts"); require("./action/main.cts"); require("./a
 node --test action/test.cts action/log-sanitization.test.cts
 python3 -B -E script/lib/host_observation.py --self-test
 python3 -B -E script/lib/action_bundle_host.py --self-test
+python3 -I -S -B script/lib/test_manager_extra_access.py
 script/test-action-bundle-provenance

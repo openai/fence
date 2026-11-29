@@ -106,6 +106,9 @@ if grep -Fq "$drift_fixture" "$stdout" "$stderr" "$summary"; then
   die "Action setup disclosed the drift fixture"
 fi
 echo "Startup drift diagnostic verified"
+sudo --non-interactive /usr/bin/timeout --kill-after=2 15 /usr/bin/python3 -I -S -B \
+  "$DIR/script/lib/test_manager_extra_access.py" --hosted 2>/dev/null ||
+  die "Manager diagnostic fixture verification failed"
 
 if INPUT_CONFIG='{"schema_version":1,"mode":"audit","invocation_id":"Action_Invalid","allowlist":[]}' \
   GITHUB_STATE="$state" \

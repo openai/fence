@@ -33,6 +33,8 @@ For `["manager","instance_count"]`, two more labels can help explain the failure
 
 Either label can be `unverified` when the evidence is insufficient. These labels cannot establish that the system manager restarted. Fence still stops setup regardless of the result.
 
+An optional disposable canary can take a fresh sample after this rejection. It reports `manager_extra_access=all_denied` or `any_writable` for write permission on the extra backing sockets, and `manager_extra_links=all_unlinked` or `any_linked` for their filesystem links. Both fields are `unverified` if the check is incomplete. `manager_probe` identifies completion or the stage that could not be verified. The sample cannot prove the original listeners were unchanged or that a connection was possible. The production Action never runs this probe.
+
 `local_control_inventory_unavailable` means Fence could not fully inspect local services and their socket owners. Fence retries read failures within a fixed limit. At startup, it can also retry if the only missing detail is who owns a known socket. It won't accept an unexpected owner or start with incomplete checks, even in audit mode. The setup error can include the scan status, attempt count, and fixed reason codes, without process names or paths. An allowlist change will not fix this error.
 
 When the samples match, socket ownership is the only unavailable input, and the scan stays within its bounds, `startup_check` names the check that stopped setup. The `ownership_detail` field can include more than one reason.
