@@ -1,0 +1,261 @@
+name: Check ACPI socket protection
+on:
+  push:
+    branches: [verify-pr240-access]
+permissions:
+  contents: read
+jobs:
+  block:
+    name: ${{ matrix.runner }} block canary
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-26.04, ubuntu-latest]
+    timeout-minutes: 5
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      # Keep this first, with no inputs, just as a consumer would use the published pin.
+      - name: activate the Fence candidate as the first workflow step
+        id: fence
+        uses: openai/fence@fe363b35717b64b4e0277f70c3ed7c72714062a4 # test candidate
+
+      - name: check out repository under Fence
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pin@v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: README.md
+          sparse-checkout-cone-mode: false
+
+      - name: check protected checkout and policy
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -s README.md
+          curl --disable --noproxy '*' --head --fail --silent --show-error --max-time 10 --output /dev/null https://github.com
+
+          if sudo --non-interactive /usr/bin/true >/dev/null 2>&1; then
+            echo "::error::passwordless sudo was still available"
+            exit 1
+          fi
+          if curl --disable --noproxy '*' --unix-socket /run/docker.sock --silent --max-time 5 --output /dev/null http://localhost/_ping; then
+            echo "::error::the runner could still reach the Docker socket"
+            exit 1
+          fi
+
+          # A connection failure alone proves nothing. Require Fence to report this exact rejected probe.
+          if timeout 5 bash -c 'exec 3<>/dev/tcp/192.0.2.1/443' 2>/dev/null; then
+            echo "::error::a connection outside the policy succeeded"
+            exit 1
+          fi
+          report="/run/fence/fence-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/report.json"
+          for ((i = 0; i < 15; i++)); do
+            if jq -e '.resident_health.verification_sequence >= 2 and any(.findings[]; [.remote_address, .protocol, .remote_port, .classification] == ["192.0.2.1", "tcp", 443, "rejected"])' "$report" >/dev/null; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::Fence did not report rejecting the outside-policy connection"
+          exit 1
+
+      - name: verify ACPI access as the workflow user
+        shell: python
+        run: |
+          import errno, os, socket, stat, sys
+          block = True
+          path = "/run/acpid.socket"
+          try:
+              if not os.geteuid():
+                  sys.exit("unexpected principal")
+              try:
+                  meta = os.lstat(path)
+              except FileNotFoundError:
+                  print("acpi_check=absent")
+                  sys.exit(0)
+              if not (stat.S_ISSOCK(meta.st_mode) and meta.st_uid == meta.st_gid == 0 and meta.st_nlink == 1
+                      and stat.S_IMODE(meta.st_mode) == (0o600 if block else 0o666)):
+                  sys.exit("acpi_check=unexpected_metadata")
+              with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                  client.settimeout(1)
+                  if client.connect_ex(path) != (errno.EACCES if block else 0):
+                      sys.exit("acpi_check=unexpected_access")
+              print("acpi_check=denied" if block else "acpi_check=preserved")
+          except OSError:
+              sys.exit("acpi_check=unavailable")
+      - name: verify the optional manager probe and report only after startup failure
+        if: ${{ !cancelled() }}
+        env:
+          ACTIVATION: ${{ steps.fence.outcome }}
+        shell: /usr/bin/python3 -I -S -B {0}
+        run: |
+          import hashlib, os, pwd, re, subprocess, sys
+          from pathlib import Path
+
+          def credentials():
+              user = pwd.getpwnam("runner")
+              uid, gid = user.pw_uid, user.pw_gid
+              groups = set(os.getgroups()) | {gid}
+              if (not uid or os.getresuid() != (uid,) * 3 or os.getresgid() != (gid,) * 3
+                      or groups != set(os.getgrouplist("runner", gid))):
+                  raise ValueError
+              caps = re.search(r"^CapEff:\s*(\w+)$", Path("/proc/self/status").read_text(), re.M)
+              if not caps or int(caps[1], 16):
+                  raise ValueError
+              return uid, gid, groups
+
+          try:
+              env = os.environ
+              if env.get("RUNNER_ENVIRONMENT") != "github-hosted" or env.get("RUNNER_ARCH") != "X64":
+                  raise ValueError
+              pin = "fe363b35717b64b4e0277f70c3ed7c72714062a4"
+              path = Path(env["GITHUB_WORKSPACE"]).parents[1] / "_actions/openai/fence" / pin / "script/lib/manager_extra_access.py"
+              with path.open("rb") as file:
+                  source = file.read(65536)
+              if hashlib.sha256(source).hexdigest() != "67cbaa5cb6fb780c2be0620bbeb76101e2f3df55726e0e9e042dc1ef356dad8d":
+                  raise ValueError
+              if env["ACTIVATION"] == "success":
+                  print("Manager probe checksum verified. No probe needed.")
+                  sys.exit(0)
+              if env["ACTIVATION"] != "failure":
+                  raise ValueError
+              before = credentials()
+              unit = "fence-fence-" + env["GITHUB_RUN_ID"] + "-" + env["GITHUB_RUN_ATTEMPT"] + ".service"
+              if not re.fullmatch(r"fence-fence-[0-9]{1,20}-[0-9]{1,20}\.service", unit):
+                  raise ValueError
+              result = subprocess.run(
+                  ["/usr/bin/sudo", "-n", "/usr/bin/timeout", "--kill-after=2", "12",
+                   "/usr/bin/python3", "-I", "-S", "-B", "-", unit],
+                  input=source, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=16, check=True)
+              line = result.stdout.decode("ascii").strip()
+              valid = (r"manager_extra_access=(?:all_denied|any_writable); manager_extra_links=(?:all_unlinked|any_linked); manager_probe=complete"
+                       r"|manager_extra_access=unverified; manager_extra_links=unverified; manager_probe=(?:failure_gate|backing_handles|permission_check|inventory_recheck)")
+              if credentials() != before or not re.fullmatch(valid, line):
+                  raise ValueError
+              print(line)
+          except Exception:
+              print("manager_extra_access=unverified; manager_extra_links=unverified; manager_probe=launcher")
+              sys.exit(1)
+
+  audit:
+    name: ${{ matrix.runner }} first-step audit canary
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-26.04, ubuntu-latest]
+    timeout-minutes: 5
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - name: activate the Fence candidate as the first workflow step
+        id: fence
+        uses: openai/fence@fe363b35717b64b4e0277f70c3ed7c72714062a4 # test candidate
+        with:
+          mode: audit
+
+      - name: check out repository under Fence
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pin@v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: README.md
+          sparse-checkout-cone-mode: false
+
+      - name: check protected checkout and audit observation
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -s README.md
+          sudo --non-interactive /usr/bin/true
+          curl --disable --noproxy '*' --head --fail --silent --show-error --max-time 10 --output /dev/null https://github.com
+
+          directory="/run/fence/fence-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          case "$(jq -er .docker_dns_routing "$directory/dns-report.json")" in
+            local_root_resident_mediator) docker ps --quiet >/dev/null ;;
+            not_present) ;;
+            *) exit 1 ;;
+          esac
+          printf audit >/dev/udp/192.0.2.10/443
+          for ((i = 0; i < 20; i++)); do
+            if jq -e '.resident_health.verification_sequence >= 2 and any(.findings[]; [.remote_address, .protocol, .remote_port, .rule_class, .classification] == ["192.0.2.10", "udp", 443, "undeclared_new_egress", "would_block"])' "$directory/report.json" >/dev/null; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::Fence did not report observing the outside-policy connection"
+          exit 1
+
+      - name: verify ACPI access as the workflow user
+        shell: python
+        run: |
+          import errno, os, socket, stat, sys
+          block = False
+          path = "/run/acpid.socket"
+          try:
+              if not os.geteuid():
+                  sys.exit("unexpected principal")
+              try:
+                  meta = os.lstat(path)
+              except FileNotFoundError:
+                  print("acpi_check=absent")
+                  sys.exit(0)
+              if not (stat.S_ISSOCK(meta.st_mode) and meta.st_uid == meta.st_gid == 0 and meta.st_nlink == 1
+                      and stat.S_IMODE(meta.st_mode) == (0o600 if block else 0o666)):
+                  sys.exit("acpi_check=unexpected_metadata")
+              with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                  client.settimeout(1)
+                  if client.connect_ex(path) != (errno.EACCES if block else 0):
+                      sys.exit("acpi_check=unexpected_access")
+              print("acpi_check=denied" if block else "acpi_check=preserved")
+          except OSError:
+              sys.exit("acpi_check=unavailable")
+
+      - name: verify the optional manager probe and report only after startup failure
+        if: ${{ !cancelled() }}
+        env:
+          ACTIVATION: ${{ steps.fence.outcome }}
+        shell: /usr/bin/python3 -I -S -B {0}
+        run: |
+          import hashlib, os, pwd, re, subprocess, sys
+          from pathlib import Path
+
+          def credentials():
+              user = pwd.getpwnam("runner")
+              uid, gid = user.pw_uid, user.pw_gid
+              groups = set(os.getgroups()) | {gid}
+              if (not uid or os.getresuid() != (uid,) * 3 or os.getresgid() != (gid,) * 3
+                      or groups != set(os.getgrouplist("runner", gid))):
+                  raise ValueError
+              caps = re.search(r"^CapEff:\s*(\w+)$", Path("/proc/self/status").read_text(), re.M)
+              if not caps or int(caps[1], 16):
+                  raise ValueError
+              return uid, gid, groups
+
+          try:
+              env = os.environ
+              if env.get("RUNNER_ENVIRONMENT") != "github-hosted" or env.get("RUNNER_ARCH") != "X64":
+                  raise ValueError
+              pin = "fe363b35717b64b4e0277f70c3ed7c72714062a4"
+              path = Path(env["GITHUB_WORKSPACE"]).parents[1] / "_actions/openai/fence" / pin / "script/lib/manager_extra_access.py"
+              with path.open("rb") as file:
+                  source = file.read(65536)
+              if hashlib.sha256(source).hexdigest() != "67cbaa5cb6fb780c2be0620bbeb76101e2f3df55726e0e9e042dc1ef356dad8d":
+                  raise ValueError
+              if env["ACTIVATION"] == "success":
+                  print("Manager probe checksum verified. No probe needed.")
+                  sys.exit(0)
+              if env["ACTIVATION"] != "failure":
+                  raise ValueError
+              before = credentials()
+              unit = "fence-fence-" + env["GITHUB_RUN_ID"] + "-" + env["GITHUB_RUN_ATTEMPT"] + ".service"
+              if not re.fullmatch(r"fence-fence-[0-9]{1,20}-[0-9]{1,20}\.service", unit):
+                  raise ValueError
+              result = subprocess.run(
+                  ["/usr/bin/sudo", "-n", "/usr/bin/timeout", "--kill-after=2", "12",
+                   "/usr/bin/python3", "-I", "-S", "-B", "-", unit],
+                  input=source, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=16, check=True)
+              line = result.stdout.decode("ascii").strip()
+              valid = (r"manager_extra_access=(?:all_denied|any_writable); manager_extra_links=(?:all_unlinked|any_linked); manager_probe=complete"
+                       r"|manager_extra_access=unverified; manager_extra_links=unverified; manager_probe=(?:failure_gate|backing_handles|permission_check|inventory_recheck)")
+              if credentials() != before or not re.fullmatch(valid, line):
+                  raise ValueError
+              print(line)
+          except Exception:
+              print("manager_extra_access=unverified; manager_extra_links=unverified; manager_probe=launcher")
+              sys.exit(1)
