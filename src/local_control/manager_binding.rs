@@ -1,14 +1,9 @@
-use super::{MAX_UNIX_LISTENERS, SOCK_DIAG_BY_FAMILY, SOCKET_PROBE_TIMEOUT, TCP_LISTEN_STATE};
-use netlink_sys::{Socket, SocketAddr, constants::NETLINK_SOCK_DIAG};
-use std::collections::BTreeSet;
-use std::fs::{self, OpenOptions};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
-use std::time::Instant;
+use super::{SOCK_DIAG_BY_FAMILY, TCP_LISTEN_STATE};
 
 // Linux UNIX_DIAG_VFS exports a 32-bit inode. A match is a comparison of
 // reported fields, never proof of identity, unlinking or runner access.
-pub(super) fn classify(path: &str, inodes: &[u64]) -> &'static str {
-    match matching_bindings(path, inodes) {
+pub(super) fn classify(matches: Option<usize>) -> &'static str {
+    match matches {
         Some(0) => "none_match",
         Some(1) => "one_matches",
         Some(_) => "multiple_match",
@@ -16,64 +11,23 @@ pub(super) fn classify(path: &str, inodes: &[u64]) -> &'static str {
     }
 }
 
-fn matching_bindings(path: &str, inodes: &[u64]) -> Option<usize> {
-    if !(2..=MAX_UNIX_LISTENERS).contains(&inodes.len()) {
-        return None;
-    }
-    let deadline = Instant::now() + SOCKET_PROBE_TIMEOUT;
-    let pin = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
-        .open(path)
-        .ok()?;
-    let identity = |m: fs::Metadata| {
-        (m.file_type().is_socket() && m.nlink() == 1 && m.ino() != 0)
-            .then_some((u32::try_from(m.ino()).ok()?, m.dev()))
-    };
-    let visible = identity(pin.metadata().ok()?)?;
-    let mut socket = Socket::new(NETLINK_SOCK_DIAG).ok()?;
-    let port = socket.bind_auto().ok()?.port_number();
-    let kernel = SocketAddr::new(0, 0);
-    let mut seen = BTreeSet::new();
-    let mut matches = 0;
-    for &inode in inodes {
-        let inode = u32::try_from(inode).ok()?;
-        if inode == 0 || !seen.insert(inode) || Instant::now() >= deadline {
-            return None;
-        }
-        // nlmsghdr + unix_diag_req. Ask only for this inode, never a dump.
-        let mut request = [0; 40];
-        request[..4].copy_from_slice(&40_u32.to_ne_bytes());
-        request[4..6].copy_from_slice(&SOCK_DIAG_BY_FAMILY.to_ne_bytes());
-        request[6..8].copy_from_slice(&(libc::NLM_F_REQUEST as u16).to_ne_bytes());
-        request[8..12].copy_from_slice(&inode.to_ne_bytes());
-        request[12..16].copy_from_slice(&port.to_ne_bytes());
-        request[16] = libc::AF_UNIX as u8;
-        request[20..24].copy_from_slice(&(1_u32 << TCP_LISTEN_STATE).to_ne_bytes());
-        request[24..28].copy_from_slice(&inode.to_ne_bytes());
-        request[28..32].copy_from_slice(&3_u32.to_ne_bytes()); // UDIAG_SHOW_NAME | UDIAG_SHOW_VFS
-        request[32..].fill(0xff); // No known cookie in the original inventory.
-        if socket.send_to(&request, &kernel, libc::MSG_DONTWAIT).ok()? != request.len() {
-            return None;
-        }
-        let mut buf = [0; 256];
-        let (len, sender) = socket
-            .recv_from(
-                &mut buf.as_mut_slice(),
-                libc::MSG_DONTWAIT | libc::MSG_TRUNC,
-            )
-            .ok()?;
-        if sender != kernel {
-            return None;
-        }
-        let binding = parse_reply(buf.get(..len)?, port, inode, path)?;
-        matches += usize::from(binding == visible);
-    }
-    (identity(fs::symlink_metadata(path).ok()?)? == visible && Instant::now() < deadline)
-        .then_some(matches)
+pub(super) fn request(port: u32, inode: u32) -> [u8; 40] {
+    // nlmsghdr + unix_diag_req. Ask only for this inode, never a dump.
+    let mut request = [0; 40];
+    request[..4].copy_from_slice(&40_u32.to_ne_bytes());
+    request[4..6].copy_from_slice(&SOCK_DIAG_BY_FAMILY.to_ne_bytes());
+    request[6..8].copy_from_slice(&(libc::NLM_F_REQUEST as u16).to_ne_bytes());
+    request[8..12].copy_from_slice(&inode.to_ne_bytes());
+    request[12..16].copy_from_slice(&port.to_ne_bytes());
+    request[16] = libc::AF_UNIX as u8;
+    request[20..24].copy_from_slice(&(1_u32 << TCP_LISTEN_STATE).to_ne_bytes());
+    request[24..28].copy_from_slice(&inode.to_ne_bytes());
+    request[28..32].copy_from_slice(&3_u32.to_ne_bytes()); // UDIAG_SHOW_NAME | UDIAG_SHOW_VFS
+    request[32..].fill(0xff); // No known cookie in the original inventory.
+    request
 }
 
-fn parse_reply(bytes: &[u8], port: u32, inode: u32, path: &str) -> Option<(u32, u64)> {
+pub(super) fn parse_reply(bytes: &[u8], port: u32, inode: u32, path: &str) -> Option<(u32, u64)> {
     let (hdr, mut attrs) = bytes.split_first_chunk::<32>()?;
     if hdr[..4] != (bytes.len() as u32).to_ne_bytes()
         || hdr[4..6] != SOCK_DIAG_BY_FAMILY.to_ne_bytes()
@@ -103,9 +57,12 @@ fn parse_reply(bytes: &[u8], port: u32, inode: u32, path: &str) -> Option<(u32, 
             0 if !named && data.strip_suffix(&[0]).unwrap_or(data) == path.as_bytes() => {
                 named = true
             }
-            1 if binding.is_none() && data.len() == 8 => {
-                let ino = u32::from_ne_bytes(data[..4].try_into().ok()?);
-                let dev = u32::from_ne_bytes(data[4..].try_into().ok()?);
+            1 if binding.is_none() => {
+                let ([ino, dev], []) = data.as_chunks::<4>() else {
+                    return None;
+                };
+                let ino = u32::from_ne_bytes(*ino);
+                let dev = u32::from_ne_bytes(*dev);
                 if ino == 0 {
                     return None;
                 }
@@ -122,40 +79,21 @@ fn parse_reply(bytes: &[u8], port: u32, inode: u32, path: &str) -> Option<(u32, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::DirBuilderExt;
-    use std::os::unix::net::UnixListener;
 
     #[test]
-    fn rebound_manager_name_matches_only_the_current_listener() {
-        // Use tmpfs for a short Unix path with a representable inode.
-        let dir = format!("/dev/shm/fence-binding-{}", std::process::id());
-        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
-        let path = format!("{dir}/socket");
-        let inode = |s: &UnixListener| {
-            fs::metadata(format!("/proc/self/fd/{}", s.as_raw_fd()))
-                .unwrap()
-                .ino()
-        };
-        let old = UnixListener::bind(&path).unwrap();
-        fs::remove_file(&path).unwrap();
-        let current = UnixListener::bind(&path).unwrap();
-        let ids = [inode(&old), inode(&current)];
-        let rebound = classify(&path, &ids);
-        let duplicate = classify(&path, &[ids[0], ids[0]]);
-        fs::remove_file(&path).unwrap();
-        let missing = classify(&path, &ids);
-        let _replacement = UnixListener::bind(&path).unwrap();
-        let replaced = classify(&path, &ids);
-        drop(old);
-        let stale = classify(&path, &ids);
-        fs::remove_file(&path).unwrap();
-        fs::remove_dir(dir).unwrap();
-        assert_eq!(rebound, "one_matches");
-        assert_eq!(duplicate, "unverified");
-        assert_eq!(missing, "unverified");
-        assert_eq!(replaced, "none_match");
-        assert_eq!(stale, "unverified");
+    fn binding_discloses_only_match_categories() {
+        assert_eq!(classify(None), "unverified");
+        assert_eq!(classify(Some(0)), "none_match");
+        assert_eq!(classify(Some(1)), "one_matches");
+        assert_eq!(classify(Some(2)), "multiple_match");
+    }
+
+    #[test]
+    fn request_targets_one_socket_and_only_its_name_and_binding() {
+        let msg = request(2, 1);
+        assert_eq!(msg[6..8], (libc::NLM_F_REQUEST as u16).to_ne_bytes());
+        assert_eq!(msg[24..28], 1_u32.to_ne_bytes());
+        assert_eq!(msg[28..32], 3_u32.to_ne_bytes());
     }
 
     #[test]
@@ -181,7 +119,7 @@ mod tests {
         msg[54..56].copy_from_slice(&6_u16.to_ne_bytes());
         let parse = |bytes: &[u8]| parse_reply(bytes, 2, 1, "/x");
         assert_eq!(parse(&msg), Some((3, libc::makedev(8, 513))));
-        for i in [0, 4, 6, 8, 12, 16, 17, 18, 20, 32, 34, 36, 40, 42, 54] {
+        for i in [0, 4, 6, 8, 12, 16, 17, 18, 20, 32, 34, 36, 40, 42, 54, 56] {
             let mut bad = msg;
             bad[i] ^= 0xff;
             assert!(parse(&bad).is_none());
@@ -191,9 +129,24 @@ mod tests {
             bad[..4].copy_from_slice(&(length as u32).to_ne_bytes());
             assert!(parse(&bad[..length]).is_none());
         }
-        let mut duplicate = msg.to_vec();
-        duplicate.extend_from_slice(&msg[40..52]);
-        duplicate[..4].copy_from_slice(&72_u32.to_ne_bytes());
-        assert!(parse(&duplicate).is_none());
+        let mut bad = msg;
+        bad[44..48].fill(0);
+        assert!(parse(&bad).is_none());
+        for length in [11_u16, 13] {
+            let mut bad = msg;
+            bad[40..42].copy_from_slice(&length.to_ne_bytes());
+            assert!(parse(&bad).is_none());
+        }
+        for attr in [32..40, 40..52, 52..60] {
+            let mut missing = msg.to_vec();
+            missing.drain(attr.clone());
+            let mut duplicate = msg.to_vec();
+            duplicate.extend_from_slice(&msg[attr]);
+            for mut bad in [missing, duplicate] {
+                let length = bad.len() as u32;
+                bad[..4].copy_from_slice(&length.to_ne_bytes());
+                assert!(parse(&bad).is_none());
+            }
+        }
     }
 }

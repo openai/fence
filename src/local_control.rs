@@ -13,7 +13,7 @@ use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::thread;
@@ -1723,7 +1723,7 @@ fn inventory_drift_diagnostic(
         let record = &mut diagnostic["fence_local_control_drift"];
         record["unix_mismatch"] = serde_json::json!(mismatches);
         if let Some(row) = manager_count {
-            let (binding, owner) = manager_count_detail(observed, row, manager_binding::classify);
+            let (binding, owner) = manager_count_detail(observed, row, matching_manager_bindings);
             record["manager_binding"] = binding.into();
             record["manager_owner"] = owner.into();
         }
@@ -1738,7 +1738,7 @@ const MAX_UNIX_MISMATCHES: usize = 8;
 fn manager_count_detail(
     observed: &LocalControlSnapshot,
     row: &UnixListener,
-    classify: impl FnOnce(&str, &[u64]) -> &'static str,
+    query: impl FnOnce(&str, &[u64]) -> Option<usize>,
 ) -> (&'static str, &'static str) {
     let unverified = ("unverified", "unverified");
     let Some(entry) = ubuntu26::CONTROL_SOCKETS
@@ -1781,7 +1781,7 @@ fn manager_count_detail(
         "reviewed_only"
     };
     let inodes: Vec<_> = pins.keys().copied().collect();
-    (classify(entry.path, &inodes), owner)
+    (manager_binding::classify(query(entry.path, &inodes)), owner)
 }
 
 // Called only for individual rejected non-ACPI rows. Never serialize the
@@ -2932,6 +2932,52 @@ fn acquisition_io(error: std::io::Error) -> AcquisitionError {
     } else {
         AcquisitionError::Unavailable
     }
+}
+
+fn matching_manager_bindings(path: &str, inodes: &[u64]) -> Option<usize> {
+    if !(2..=MAX_UNIX_LISTENERS).contains(&inodes.len()) {
+        return None;
+    }
+    let deadline = Instant::now() + SOCKET_PROBE_TIMEOUT;
+    let pin = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+        .open(path)
+        .ok()?;
+    let identity = |m: fs::Metadata| {
+        (m.file_type().is_socket() && m.nlink() == 1 && m.ino() != 0)
+            .then_some((u32::try_from(m.ino()).ok()?, m.dev()))
+    };
+    let visible = identity(pin.metadata().ok()?)?;
+    let mut socket = Socket::new(NETLINK_SOCK_DIAG).ok()?;
+    let port = socket.bind_auto().ok()?.port_number();
+    let kernel = SocketAddr::new(0, 0);
+    let mut seen = BTreeSet::new();
+    let mut matches = 0;
+    for &inode in inodes {
+        let inode = u32::try_from(inode).ok()?;
+        if inode == 0 || !seen.insert(inode) || Instant::now() >= deadline {
+            return None;
+        }
+        let request = manager_binding::request(port, inode);
+        if socket.send_to(&request, &kernel, libc::MSG_DONTWAIT).ok()? != request.len() {
+            return None;
+        }
+        let mut buf = [0; 256];
+        let (len, sender) = socket
+            .recv_from(
+                &mut buf.as_mut_slice(),
+                libc::MSG_DONTWAIT | libc::MSG_TRUNC,
+            )
+            .ok()?;
+        if sender != kernel {
+            return None;
+        }
+        let binding = manager_binding::parse_reply(buf.get(..len)?, port, inode, path)?;
+        matches += usize::from(binding == visible);
+    }
+    (identity(fs::symlink_metadata(path).ok()?)? == visible && Instant::now() < deadline)
+        .then_some(matches)
 }
 
 // Request TCP_LISTEN in the kernel: unrelated connections (including TIME_WAIT)
@@ -4861,6 +4907,45 @@ mod tests {
     }
 
     #[test]
+    fn rebound_manager_name_matches_only_the_current_listener() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::DirBuilderExt;
+        use std::os::unix::net::UnixListener;
+
+        let classify = |path: &str, ids: &[u64]| {
+            manager_binding::classify(matching_manager_bindings(path, ids))
+        };
+        // Use tmpfs for a short Unix path with a representable inode.
+        let dir = format!("/dev/shm/fence-binding-{}", std::process::id());
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let path = format!("{dir}/socket");
+        let inode = |s: &UnixListener| {
+            fs::metadata(format!("/proc/self/fd/{}", s.as_raw_fd()))
+                .unwrap()
+                .ino()
+        };
+        let old = UnixListener::bind(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        let current = UnixListener::bind(&path).unwrap();
+        let ids = [inode(&old), inode(&current)];
+        let rebound = classify(&path, &ids);
+        let duplicate = classify(&path, &[ids[0], ids[0]]);
+        fs::remove_file(&path).unwrap();
+        let missing = classify(&path, &ids);
+        let _replacement = UnixListener::bind(&path).unwrap();
+        let replaced = classify(&path, &ids);
+        drop(old);
+        let stale = classify(&path, &ids);
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(dir).unwrap();
+        assert_eq!(rebound, "one_matches");
+        assert_eq!(duplicate, "unverified");
+        assert_eq!(missing, "unverified");
+        assert_eq!(replaced, "none_match");
+        assert_eq!(stale, "unverified");
+    }
+
+    #[test]
     fn manager_count_requires_the_same_sole_reviewed_owner_on_each_socket() {
         let entry = ubuntu26::CONTROL_SOCKETS
             .iter()
@@ -4895,7 +4980,7 @@ mod tests {
             manager_count_detail(s, &s.unix_listeners[0], |path, inodes| {
                 assert_eq!(path, entry.path);
                 assert_eq!(inodes, &[71, 72]);
-                "one_matches"
+                Some(1)
             })
         };
         assert_eq!(classify(&observed), ("one_matches", "reviewed_only"));
