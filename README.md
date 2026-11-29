@@ -119,7 +119,7 @@ Fence can start when `/run` is mounted with `noexec`. It keeps its verified exec
 
 During startup, Fence can retry its read-only Docker check once if the command times out silently. The job proceeds only after Fence verifies the requested container policy.
 
-Fence checks listening services without counting unrelated TCP connections against the inspection limit. At startup, it can check again if a known socket has no visible owner. If it still can't verify ownership, it stops. The setup error can identify which check failed and what Fence observed about ownership. See [troubleshooting](docs/troubleshooting.md#fence-fails-to-start).
+Fence checks listening services without counting unrelated TCP connections against the inspection limit. At startup, it can check again if a known socket has no visible owner. If it still can't verify ownership, it stops. The setup error can identify an ownership gap, a mismatch with the expected inventory, or a restricted listener that still appeared reachable. See [troubleshooting](docs/troubleshooting.md#fence-fails-to-start).
 
 If Fence can't verify the runner's local services during a job, the [post-job diagnostic](docs/troubleshooting.md#post-job-evidence-validation-fails) can show what the first failed check saw. The job still fails.
 

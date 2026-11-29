@@ -2527,13 +2527,15 @@ fn verify_pre_activation_local_control(
         .reviewed_local_control_inventory()
         .map_err(|error| DnsMediationError::new(error.code, error.message))?;
     let expected = accepted_local_control_snapshot(&accepted).map_err(local_control_error)?;
+    let check = Some(StartupCheck::InitialInventory);
     let observed = observe_local_control(
         executables,
         &NoCurrentFenceOwner,
         MissingOwnerRetry::Reviewed(&expected),
-        Some(StartupCheck::InitialInventory),
+        check,
     );
-    verify_reviewed_local_control_snapshot(&expected, &observed).map_err(local_control_error)?;
+    verify_reviewed_local_control_snapshot(&expected, &observed, check)
+        .map_err(local_control_error)?;
     lockdown
         .capture_acpi(&observed.snapshot.unix_listeners)
         .map_err(lockdown_error)?;
@@ -2568,14 +2570,13 @@ fn establish_local_control_baseline(
         }
     };
     let observed = mediation.observe_local_control(retry, Some(StartupCheck::PostLockdownBaseline));
+    let ubuntu26 = mediation.routing.executables.uses_ubuntu26_layout();
     if posture != LockdownPosture::Audit
         && observed.snapshot.unix_listeners.iter().any(|listener| {
-            crate::local_control::requires_block_seal(
-                &listener.name_sha256,
-                mediation.routing.executables.uses_ubuntu26_layout(),
-            )
+            crate::local_control::requires_block_seal(&listener.name_sha256, ubuntu26)
         })
     {
+        crate::local_control::report_reachable_drift(&observed, ubuntu26);
         return Err(DnsMediationError::new(
             "local_control_inventory_additive_drift",
             "an isolated host control endpoint remains reachable",

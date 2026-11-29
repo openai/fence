@@ -648,7 +648,11 @@ pub(crate) fn verify_no_additive_local_control_since(
     accepted: &LocalControlSnapshot,
     observed: &LocalControlObservation,
 ) -> Result<(), LocalControlVerificationError> {
-    verify_reviewed_local_control_snapshot(accepted, observed)?;
+    verify_reviewed_local_control_snapshot(
+        accepted,
+        observed,
+        Some(StartupCheck::PostLockdownBaseline),
+    )?;
     if !lockdown_removals_match(
         accepted_inventory,
         accepted,
@@ -708,15 +712,19 @@ pub(crate) fn verify_reviewed_local_control_observation(
     observed: &LocalControlObservation,
 ) -> Result<(), LocalControlVerificationError> {
     let accepted = accepted_local_control_snapshot(accepted_inventory)?;
-    verify_reviewed_local_control_snapshot(&accepted, observed)
+    verify_reviewed_local_control_snapshot(&accepted, observed, None)
 }
 
 pub(crate) fn verify_reviewed_local_control_snapshot(
     accepted: &LocalControlSnapshot,
     observed: &LocalControlObservation,
+    startup_check: Option<StartupCheck>,
 ) -> Result<(), LocalControlVerificationError> {
     verify_complete_local_control_observation(observed)?;
     if !reviewed_inventory_subset(accepted, &observed.snapshot, Owners::Required) {
+        if let Some(check) = startup_check {
+            report_drift(check, inventory_drift_detail(accepted, &observed.snapshot));
+        }
         return Err(verification_error(
             LocalControlVerificationErrorKind::Drift(LocalControlDriftKind::Added),
             "local_control_inventory_additive_drift",
@@ -1618,6 +1626,111 @@ pub(crate) fn observe_local_control_inventory(
         let _ = writeln!(std::io::stderr().lock(), "{diagnostic}");
     }
     observed
+}
+
+#[derive(Debug, Clone, Copy, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum DriftDetail {
+    InventoryContainer,
+    InventoryTcp,
+    InventoryUnixAcpi,
+    InventoryUnixOther,
+    InventoryUnknown,
+    ReachableAcpi,
+    ReachableOther,
+    ReachableUnknown,
+}
+
+fn report_drift(check: StartupCheck, detail: BTreeSet<DriftDetail>) {
+    let diagnostic = drift_diagnostic(check, detail);
+    let _ = writeln!(std::io::stderr().lock(), "{diagnostic}");
+}
+
+fn drift_diagnostic(check: StartupCheck, detail: BTreeSet<DriftDetail>) -> serde_json::Value {
+    serde_json::json!({
+        "fence_local_control_drift": {"startup_check": check, "drift_detail": detail},
+    })
+}
+
+// Only a complete snapshot already rejected by the subset check gets here.
+// Reuse its predicates on all groups so a second mismatch isn't hidden.
+fn inventory_drift_detail(
+    accepted: &LocalControlSnapshot,
+    observed: &LocalControlSnapshot,
+) -> BTreeSet<DriftDetail> {
+    let mut detail = BTreeSet::new();
+    if !root_container_processes_are_subset(
+        &observed.root_container_processes,
+        &accepted.root_container_processes,
+    ) {
+        detail.insert(DriftDetail::InventoryContainer);
+    }
+    if !tcp_listeners_are_subset(
+        &observed.tcp_listeners,
+        &accepted.tcp_listeners,
+        Owners::Required,
+    ) {
+        detail.insert(DriftDetail::InventoryTcp);
+    }
+    let unix_subset = |rows: &[UnixListener]| {
+        unix_listeners_are_subset(
+            rows,
+            &accepted.unix_listeners,
+            Owners::Required,
+            accepted.ubuntu26,
+        )
+    };
+    if !unix_subset(&observed.unix_listeners) {
+        // A duplicate expected key would reject *every* individual row.
+        if contains_duplicate_unix_key(&accepted.unix_listeners) {
+            return BTreeSet::from([DriftDetail::InventoryUnknown]);
+        }
+        let before = detail.len();
+        for row in &observed.unix_listeners {
+            if !unix_subset(std::slice::from_ref(row)) {
+                detail.insert(if row.name_sha256 == acpi::NAME_SHA256 {
+                    DriftDetail::InventoryUnixAcpi
+                } else {
+                    DriftDetail::InventoryUnixOther
+                });
+            }
+        }
+        // Duplicate observed keys and aggregate bounds can fail the set alone.
+        if detail.len() == before {
+            return BTreeSet::from([DriftDetail::InventoryUnknown]);
+        }
+    }
+    detail
+}
+
+pub(crate) fn report_reachable_drift(observed: &LocalControlObservation, ubuntu26: bool) {
+    report_drift(
+        StartupCheck::PostLockdownBaseline,
+        reachable_drift_detail(observed, ubuntu26),
+    );
+}
+
+fn reachable_drift_detail(
+    observed: &LocalControlObservation,
+    ubuntu26: bool,
+) -> BTreeSet<DriftDetail> {
+    // The seal guard fails even on an incomplete scan. Don't attribute that failure.
+    if verify_complete_local_control_observation(observed).is_err() {
+        return BTreeSet::from([DriftDetail::ReachableUnknown]);
+    }
+    observed
+        .snapshot
+        .unix_listeners
+        .iter()
+        .filter(|row| requires_block_seal(&row.name_sha256, ubuntu26))
+        .map(|row| {
+            if row.name_sha256 == acpi::NAME_SHA256 {
+                DriftDetail::ReachableAcpi
+            } else {
+                DriftDetail::ReachableOther
+            }
+        })
+        .collect()
 }
 
 fn local_control_failure_diagnostic(
@@ -4429,6 +4542,116 @@ mod tests {
         }
     }
 
+    fn ubuntu26_observation() -> LocalControlObservation {
+        let mut inventory = crate::hosted_runner::hosted_runner_fingerprint_requirement()
+            .accepted
+            .local_control_inventory;
+        ubuntu26::extend_inventory(&mut inventory, 998, 997, 995);
+        LocalControlObservation {
+            snapshot: accepted_local_control_snapshot(&inventory).unwrap(),
+            ..accepted_observation()
+        }
+    }
+
+    #[test]
+    fn startup_inventory_drift_reports_only_failed_groups_and_keeps_the_error() {
+        let mut observed = ubuntu26_observation();
+        let mut expected = observed.snapshot.clone();
+        let check = StartupCheck::InitialInventory;
+        verify_reviewed_local_control_snapshot(&expected, &observed, Some(check)).unwrap();
+        observed.snapshot.tcp_listeners[0].owners[0].processes += 1;
+        observed
+            .snapshot
+            .unix_listeners
+            .iter_mut()
+            .find(|row| row.name_sha256 == ubuntu26::LOGIN_SOCKET_SHA256)
+            .unwrap()
+            .owners
+            .pop()
+            .unwrap();
+        assert_eq!(
+            inventory_drift_detail(&expected, &observed.snapshot),
+            BTreeSet::from([DriftDetail::InventoryTcp, DriftDetail::InventoryUnixOther]),
+        );
+        expected.root_container_processes.clear();
+        expected
+            .unix_listeners
+            .retain(|row| row.name_sha256 != acpi::NAME_SHA256);
+        for phase in [None, Some(check)] {
+            let error =
+                verify_reviewed_local_control_snapshot(&expected, &observed, phase).unwrap_err();
+            assert_eq!(error.code, "local_control_inventory_additive_drift");
+        }
+        assert_eq!(
+            drift_diagnostic(check, inventory_drift_detail(&expected, &observed.snapshot)),
+            serde_json::json!({"fence_local_control_drift": {
+                "startup_check": "initial_inventory",
+                "drift_detail": ["inventory_container", "inventory_tcp", "inventory_unix_acpi", "inventory_unix_other"]
+            }})
+        );
+    }
+
+    #[test]
+    fn unix_set_failures_without_a_rejected_row_do_not_implicate_acpi() {
+        let expected = accepted_observation().snapshot;
+        let mut duplicate = expected.clone();
+        duplicate
+            .unix_listeners
+            .push(expected.unix_listeners[0].clone());
+        let mut aggregate = expected.clone();
+        aggregate.unix_listeners[0].instances = MAX_UNIX_LISTENERS as u32;
+        for (reference, actual) in [
+            (&expected, &duplicate),
+            (&duplicate, &expected),
+            (&expected, &aggregate),
+        ] {
+            assert!(!reviewed_inventory_subset(
+                reference,
+                actual,
+                Owners::Required
+            ));
+            assert_eq!(
+                inventory_drift_detail(reference, actual),
+                BTreeSet::from([DriftDetail::InventoryUnknown])
+            );
+        }
+    }
+
+    #[test]
+    fn reachable_drift_requires_complete_evidence_and_reports_each_seal_class_once() {
+        let mut observed = ubuntu26_observation();
+        assert_eq!(
+            drift_diagnostic(
+                StartupCheck::PostLockdownBaseline,
+                reachable_drift_detail(&observed, true)
+            ),
+            serde_json::json!({"fence_local_control_drift": {
+                "startup_check": "post_lockdown_baseline",
+                "drift_detail": ["reachable_acpi", "reachable_other"]
+            }})
+        );
+        assert_eq!(
+            reachable_drift_detail(&accepted_observation(), false),
+            BTreeSet::from([DriftDetail::ReachableAcpi])
+        );
+        observed.snapshot.ownership_complete = false;
+        assert_eq!(
+            reachable_drift_detail(&observed, true),
+            BTreeSet::from([DriftDetail::ReachableUnknown])
+        );
+        observed.snapshot.ownership_complete = true;
+        observed
+            .snapshot
+            .unix_listeners
+            .retain(|row| row.name_sha256 != acpi::NAME_SHA256);
+        assert_eq!(
+            reachable_drift_detail(&observed, true),
+            BTreeSet::from([DriftDetail::ReachableOther])
+        );
+        observed.snapshot = observed.snapshot.without_sealed_sockets();
+        assert!(reachable_drift_detail(&observed, true).is_empty());
+    }
+
     #[test]
     fn ubuntu26_additions_require_one_socket_and_each_exact_owner() {
         let mut inventory = crate::hosted_runner::hosted_runner_fingerprint_requirement()
@@ -5222,7 +5445,7 @@ mod tests {
             assert_eq!(observed.attempts, 2);
             assert_eq!(observed.status, ObservationStatus::Stable);
             assert_eq!(
-                verify_reviewed_local_control_snapshot(&container_free, &observed)
+                verify_reviewed_local_control_snapshot(&container_free, &observed, None)
                     .unwrap_err()
                     .kind,
                 LocalControlVerificationErrorKind::Drift(LocalControlDriftKind::Added)

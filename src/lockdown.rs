@@ -1977,7 +1977,7 @@ fn verify_container_runtime_unavailable(
         retry,
         startup_check,
     );
-    verify_reviewed_local_control_snapshot(&accepted, &observed)
+    verify_reviewed_local_control_snapshot(&accepted, &observed, startup_check)
         .map_err(|error| LockdownError::new(error.code, error.message))?;
     if !observed.snapshot.root_container_processes.is_empty() {
         return Err(LockdownError::new(

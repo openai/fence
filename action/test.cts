@@ -1316,6 +1316,53 @@ test("setup explains recognized failures without guessing at missing or unrelate
   }
 });
 
+test("startup drift details require a single valid pair and the additive drift error", () => {
+  const code = "local_control_inventory_additive_drift";
+  const sensitive = "private_fixture_value\n::error::injected";
+  const status = { status: 0, error: false, stdout: "" };
+  const line = (record: unknown) => JSON.stringify({ fence_local_control_drift: record });
+  const errorFor = (details: string, failure = code) => {
+    const error = JSON.stringify({ schema_version: 1, command: "run", status: "error",
+      error: { code: failure, message: sensitive } });
+    let message = "";
+    const output = captureStdout(() => {
+      message = captureStderr(() => emitCapturedServiceDiagnostics("fence-example.service", status,
+        { ...status, stdout: `systemd message\n${details}\n${error}\n` }));
+    });
+    assert.ok(message.includes(`(${failure}). Keep this job failed.`));
+    assert.ok(output.includes(`Fence resident error code: ${failure}`));
+    assert.doesNotMatch(message + output, /private_fixture_value|injected/);
+    return message;
+  };
+  const baseline = "post_lockdown_baseline";
+  for (const [startup_check, drift_detail] of [
+    ["initial_inventory", ["inventory_container", "inventory_tcp", "inventory_unix_acpi", "inventory_unix_other"]],
+    ["container_verification", ["inventory_unknown"]],
+    [baseline, ["inventory_unix_other"]],
+    [baseline, ["reachable_acpi", "reachable_other"]],
+    [baseline, ["reachable_unknown"]],
+  ] as const) {
+    const message = errorFor(line({ drift_detail, startup_check }));
+    assert.ok(message.includes(`startup_check=${startup_check}; drift_detail=${drift_detail.join(",")} (${code})`));
+  }
+  const record = { startup_check: baseline, drift_detail: ["reachable_acpi"] };
+  const valid = line(record);
+  const generic = errorFor("");
+  for (const invalid of [
+    line(null), line({ startup_check: baseline }), line({ ...record, extra: sensitive }),
+    JSON.stringify({ fence_local_control_drift: record, extra: sensitive }),
+    ...["initial_inventory", "final_readiness", sensitive].map((startup_check) => line({ ...record, startup_check })),
+    ...[[], "reachable_acpi", [sensitive], ["reachable_acpi", "reachable_acpi"],
+      ["reachable_other", "inventory_unix_acpi"], ["reachable_acpi", "reachable_unknown"],
+      ["inventory_unknown", "inventory_tcp"], ["x".repeat(4096)]]
+      .map((drift_detail) => line({ ...record, drift_detail })),
+    valid.slice(0, -1), valid.replace('"startup_check"', '"startup_check":"initial_host","startup_check"'),
+    valid + "\n" + valid, valid + "\n" + line({ ...record, drift_detail: ["reachable_other"] }),
+    valid + "\n" + valid.slice(0, -1),
+  ]) assert.equal(errorFor(invalid), generic);
+  assert.doesNotMatch(errorFor(valid, "local_control_inventory_unavailable"), /startup_check|drift_detail/);
+});
+
 test("post still fails without the protected mount and points to the setup step", () => {
   const paths = runtimePaths("action-missing-mount");
   const post = require("node:child_process").spawnSync(process.execPath, [path.join(__dirname, "post.cts")], {
