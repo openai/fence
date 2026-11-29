@@ -778,5 +778,5 @@ except OSError:
     fail("hosted-runner observation could not create its bounded evidence file")
 with os.fdopen(descriptor, "w", encoding="utf-8") as destination:
     destination.write(encoded)
-print(encoded)
+print("Hosted runner inventory status: " + result["local_control_inventory"]["status"])
 PY

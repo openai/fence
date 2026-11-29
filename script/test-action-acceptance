@@ -256,7 +256,7 @@ expected = {
 }[scenario]
 mode, status, resident, readiness, protection, sudo_status, container_status = expected
 sys.path.insert(0, "script/lib")
-from ubuntu26_socket_evidence import check_sockets
+from socket_evidence import check_sockets
 
 check_sockets(mode)
 if mode == "block":
