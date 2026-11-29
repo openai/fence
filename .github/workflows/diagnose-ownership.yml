@@ -1,0 +1,136 @@
+name: Diagnose native initial inventory
+on:
+  push:
+    branches: [diagnose-hosted-ownership-v0132]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    outputs:
+      digest: ${{ steps.compile.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pin@v7.0.1
+        with:
+          persist-credentials: false
+      - run: script/prepare-rust
+      - id: compile
+        shell: bash
+        run: |
+          set -euo pipefail
+          source script/env
+          ensure_rust_toolchain
+          export CARGO_PROFILE_TEST_DEBUG=0
+          binary=$(cargo test --lib --no-run --frozen --message-format=json | jq -r 'select(.reason=="compiler-artifact" and .executable!=null) | .executable')
+          test -x "$binary"
+          cp -- "$binary" "$RUNNER_TEMP/ownership-probe"
+          echo "digest=$(sha256sum "$binary" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # pin@v7.0.1
+        with:
+          name: probe-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ownership-probe
+          retention-days: 1
+          if-no-files-found: error
+
+  sample:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        label: [ubuntu-24.04, ubuntu-26.04, ubuntu-latest]
+        sample: [1, 2]
+    runs-on: ${{ matrix.label }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # pin@8.0.1
+        with:
+          name: probe-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/probe
+      - name: Run the native inventory and check diagnostic redaction
+        shell: bash
+        env:
+          DIGEST: ${{ needs.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_ARCH" = X64
+          [[ "$DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          sudo --non-interactive mkdir -m 0755 /fence-inventory-probe
+          sudo --non-interactive install -o root -g root -m 0555 "$RUNNER_TEMP/probe/ownership-probe" /fence-inventory-probe/test
+          echo "$DIGEST  /fence-inventory-probe/test" | sha256sum -c --status
+          sudo --non-interactive /usr/bin/python3 -I -S - <<'PY'
+          import json, os, socket, subprocess, sys
+
+          def require(condition):
+              if not condition:
+                  raise ValueError()
+
+          def category(value):
+              require(type(value) is int and 0 <= value <= 127)
+              return value
+
+          def choice(value, options):
+              require(value in options.split())
+              return value
+
+          def sanitize(p):
+              kind = choice(p["kind"], "filesystem abstract")
+              require(type(p["owners"]) is list and 1 <= len(p["owners"]) <= 4)
+              owners = []
+              for o in p["owners"]:
+                  owners.append({
+                      "path": category(o["path"]), "unit": category(o["unit"]),
+                      "basename": category(o["basename"]),
+                      "role": choice(o["role"], "manager root nonroot"),
+                      "multiplicity": choice(o["multiplicity"], "one multiple"),
+                      "reason": choice(o["reason"], "classified path_unlisted target_not_direct manager_not_pid1 package_unverified inode_mismatch indeterminate"),
+                      "package": choice(o["package"], "matches unverified changed unchecked"),
+                  })
+              return {"socket": category(p["socket"]), "kind": kind, "owners": owners}
+
+          def observe():
+              result = subprocess.run(
+                  ["/fence-inventory-probe/test", "--ignored", "--exact", "dns_mediator::probe_initial_inventory", "--nocapture"],
+                  cwd="/", env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "FENCE_HOST_PROBE": "hosted"},
+                  stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=50)
+              if result.returncode:
+                  for code in (b"host_capture_failed", b"initial_host_failed", b"other_inventory_failure"):
+                      if code in result.stderr:
+                          print("probe_status=" + code.decode())
+                  raise ValueError()
+              require(len(result.stderr) <= 65536)
+              lines = result.stderr.decode().splitlines()
+              if lines == ["probe_inventory_accepted"]:
+                  return []
+              require("probe_inventory_unavailable" in lines)
+              rows = [json.loads(line) for line in lines if line.startswith("{")]
+              diag, = [row["fence_local_control"] for row in rows if "fence_local_control" in row]
+              require(diag["startup_check"] == "initial_inventory" and diag["unavailable_inputs"] == ["socket_ownership"])
+              expected = {"observed_ownership_incomplete","identity_not_reviewed","unix_socket_check_failed","executable_unverified"}
+              require(expected <= set(diag["ownership_detail"]))
+              probes = [sanitize(row["fence_owner_probe"]) for row in rows if "fence_owner_probe" in row]
+              require(1 <= len(probes) <= 40)
+              return probes
+
+          try:
+              require(os.geteuid() == 0)
+              for sample in range(2):
+                  observed = observe()
+                  print("native_inventory=" + ("rejected" if observed else "accepted"), flush=True)
+                  for row in observed:
+                      print("native_category=" + json.dumps(row, sort_keys=True), flush=True)
+              # Introduce a known unlisted executable only after both real samples.
+              with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+                  listener.bind("\0fence-test-inventory")
+                  listener.listen(1)
+                  control = observe()
+                  require(any(row["kind"] == "abstract" and row["socket"] == 0 and
+                              any(o["path"] in (46,47,48) and o["reason"] == "path_unlisted"
+                                  for o in row["owners"]) for row in control))
+                  print("negative_control=rejected_known_fixture")
+          except Exception:
+              sys.exit("probe_inconclusive")
+          PY

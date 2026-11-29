@@ -1570,15 +1570,22 @@ pub(crate) fn observe_local_control_inventory(
     retry: MissingOwnerRetry<'_>,
     startup_check: Option<StartupCheck>,
 ) -> LocalControlObservation {
+    #[cfg(test)]
+    let mut probe_listeners = Vec::new();
     let observed = observe_local_control_with(
         || {
-            collect_private_snapshot(
+            let sample = collect_private_snapshot(
                 proc_root,
                 socket_access,
                 current_fence,
                 ubuntu26,
                 read_tcp_listeners,
-            )
+            );
+            #[cfg(test)]
+            if matches!(startup_check, Some(StartupCheck::InitialInventory)) {
+                probe_listeners.clone_from(&sample.unix_listeners);
+            }
+            sample
         },
         || thread::sleep(Duration::from_millis(STABILITY_INTERVAL_MILLISECONDS)),
         retry,
@@ -1586,7 +1593,187 @@ pub(crate) fn observe_local_control_inventory(
     if let Some(diagnostic) = local_control_failure_diagnostic(&observed, retry, startup_check) {
         let _ = writeln!(std::io::stderr().lock(), "{diagnostic}");
     }
+    #[cfg(test)]
+    if observed.stable
+        && observed.status == ObservationStatus::Unavailable
+        && observed.snapshot.unavailable_inputs == [UnavailableReason::SocketOwnership]
+        && observed.snapshot.bounds_exceeded.is_empty()
+    {
+        for listener in probe_listeners.iter().take(MAX_UNIX_LISTENERS) {
+            if !snapd_socket(&listener.name_sha256)
+                && listener
+                    .owners
+                    .iter()
+                    .any(|o| o.key.canonical_executable == UNREVIEWED_EXECUTABLE_PATH)
+            {
+                let diagnostic = temporary_owner_probe(proc_root, ubuntu26, listener);
+                let _ = writeln!(std::io::stderr().lock(), "{diagnostic}");
+            }
+        }
+    }
     observed
+}
+
+// Temporary diagnostic tables. Only fixed one-based category numbers leave
+// the process. Zero means no match. No entry grants trust or a retry.
+// The first eight paths receive additional package checks in observe_process.
+#[cfg(test)]
+const PROBE_PATHS: &str = "
+/usr/bin/dbus-daemon /usr/lib/systemd/systemd /usr/lib/systemd/systemd-journald
+/usr/lib/systemd/systemd-resolved /usr/lib/systemd/systemd-networkd
+/usr/lib/systemd/systemd-logind /usr/sbin/multipathd /usr/sbin/sshd
+/usr/lib/systemd/systemd-udevd /usr/bin/dockerd /usr/bin/containerd /usr/sbin/uuidd
+/usr/sbin/acpid /usr/sbin/irqbalance /usr/sbin/rsyslogd /usr/sbin/chronyd
+/usr/bin/amazon-ssm-agent /usr/bin/ssm-agent-worker /usr/sbin/amazon-ssm-agent
+/usr/lib/systemd/systemd-userdbd /usr/lib/systemd/systemd-oomd
+/usr/lib/systemd/systemd-hostnamed /usr/lib/systemd/systemd-timesyncd
+/usr/lib/systemd/systemd-localed /usr/lib/systemd/systemd-machined
+/usr/lib/systemd/systemd-homed /usr/lib/systemd/systemd-nsresourced
+/usr/lib/systemd/systemd-pcrlock /usr/lib/systemd/systemd-socket-proxyd
+/usr/lib/systemd/systemd-userwork /usr/lib/systemd/systemd-sysext
+/usr/lib/systemd/systemd-ask-password /usr/lib/systemd/systemd-coredump
+/usr/libexec/udisks2/udisksd /usr/sbin/NetworkManager /usr/sbin/pcscd
+/usr/lib/snapd/snapd /usr/bin/dbus-broker /usr/bin/dbus-broker-launch
+/usr/lib/polkit-1/polkitd /usr/libexec/polkit-agent-helper-1
+/usr/lib/openssh/sshd-session /usr/bin/ssh-agent /usr/sbin/nscd /usr/bin/gpg-agent
+/usr/bin/python3.12 /usr/bin/python3.14 /usr/bin/python3.13 /usr/sbin/sssd /usr/bin/node
+/usr/bin/podman /usr/sbin/lxd /usr/sbin/libvirtd /usr/sbin/virtlogd /usr/sbin/lvmpolld
+/usr/sbin/mdadm /usr/libexec/fwupd/fwupd /usr/bin/bash /usr/bin/socat /usr/bin/udevadm
+/usr/sbin/cupsd /usr/sbin/avahi-daemon /usr/sbin/wpa_supplicant /usr/sbin/auditd
+/usr/sbin/atd /usr/bin/containerd-shim-runc-v2 /usr/sbin/dockerd /usr/sbin/haveged
+/usr/sbin/qemu-ga /usr/sbin/thermald /usr/sbin/earlyoom /usr/sbin/watchdog
+/usr/libexec/upowerd /usr/libexec/accounts-daemon /usr/sbin/ModemManager
+/usr/bin/amazon-cloudwatch-agent /usr/sbin/ntpd /usr/bin/irqbalance";
+#[cfg(test)]
+const PROBE_UNITS: &str = "
+/init.scope / dbus docker containerd uuidd acpid irqbalance rsyslog chrony chronyd ssh
+sshd multipathd snapd amazon-ssm-agent snap.amazon-ssm-agent.amazon-ssm-agent
+amazon-cloudwatch-agent NetworkManager systemd-journald systemd-networkd systemd-logind
+systemd-resolved systemd-udevd systemd-userdbd systemd-hostnamed systemd-timesyncd
+systemd-oomd systemd-localed systemd-machined systemd-homed systemd-nsresourced
+polkit udisks2 pcscd dbus-broker nscd sssd libvirtd virtlogd lvm2-lvmpolld
+mdmonitor fwupd cups avahi-daemon wpa_supplicant auditd atd haveged qemu-guest-agent
+thermald earlyoom watchdog upower accounts-daemon ModemManager cloud-init cloud-final
+unattended-upgrades networkd-dispatcher snap.lxd.daemon";
+#[cfg(test)]
+const PROBE_SOCKETS: &str = "
+/run/acpid.socket /var/run/acpid.socket /run/irqbalance/irqbalance.sock
+/run/chrony/chronyd.sock /run/uuidd/request /run/dbus/system_bus_socket
+/var/run/dbus/system_bus_socket /run/systemd/private /run/systemd/journal/stdout
+/run/systemd/journal/socket /run/systemd/journal/syslog /run/udev/control
+/run/docker.sock /var/run/docker.sock /run/containerd/containerd.sock
+/run/multipathd.socket /run/systemd/resolve.hook/io.systemd.Network
+/run/systemd/resolve/io.systemd.Resolve /run/systemd/io.systemd.FactoryReset
+/run/systemd/journal/io.systemd.journal /run/systemd/io.systemd.Hostname
+/run/ssh-unix-local/socket /run/systemd/io.systemd.Manager /run/systemd/io.systemd.AskPassword
+/run/systemd/io.systemd.Credentials /run/systemd/resolve/io.systemd.Resolve.Monitor
+/run/polkit/agent-helper.socket /run/systemd/io.systemd.Login /run/systemd/netif/io.systemd.Network
+/run/systemd/userdb/io.systemd.DynamicUser /run/systemd/userdb/io.systemd.Multiplexer
+/run/systemd/userdb/io.systemd.NameServiceSwitch /run/systemd/userdb/io.systemd.DropIn
+/run/systemd/oom/io.systemd.ManagedOOM /run/systemd/io.systemd.oom /run/systemd/notify
+/run/systemd/io.systemd.NamespaceResource /run/systemd/coredump /run/systemd/io.systemd.Machine
+/run/pcscd/pcscd.comm /var/run/pcscd/pcscd.comm /run/lvm/lvmpolld.socket
+/run/nscd/socket /run/libvirt/libvirt-sock /run/libvirt/virtlogd-sock
+/var/lib/amazon/ssm/ipc/health /var/lib/amazon/ssm/ipc/termination
+/run/avahi-daemon/socket /run/cups/cups.sock /run/snapd-snap.socket";
+
+#[cfg(test)]
+fn temporary_owner_probe(
+    proc_root: &Path,
+    ubuntu26: bool,
+    listener: &PrivateUnixListener,
+) -> serde_json::Value {
+    let category = |index: Option<usize>| index.map_or(0, |i| i + 1);
+    let socket = category(
+        PROBE_SOCKETS
+            .split_whitespace()
+            .position(|s| unix_name_sha256(s.as_bytes()) == listener.name_sha256),
+    );
+    let mut owners = Vec::new();
+    for owner in listener.owners.iter().take(MAX_OWNERS_PER_SOCKET) {
+        let key = &owner.key;
+        let matched_path = PROBE_PATHS.split_whitespace().enumerate().find(|(_, p)| {
+            domain_hash(b"fence-executable-path-v1\0", p.as_bytes())
+                == key.executable_path_fingerprint
+        });
+        let path = category(matched_path.map(|(i, _)| i));
+        let basename = category(
+            PROBE_PATHS
+                .split_whitespace()
+                .position(|p| p.rsplit('/').next() == Some(key.executable_basename.as_str())),
+        );
+        let unit = category(PROBE_UNITS.split_whitespace().position(|u| {
+            if u.starts_with('/') {
+                key.unified_cgroup == u
+            } else {
+                key.unified_cgroup == format!("/system.slice/{u}.service")
+            }
+        }));
+        let single = owner.process_pins.len() == 1;
+        let mut reason = if key.canonical_executable != UNREVIEWED_EXECUTABLE_PATH {
+            "classified"
+        } else if ubuntu26 && (1..=8).contains(&path) {
+            "indeterminate"
+        } else {
+            "path_unlisted"
+        };
+        let mut package = "unchecked";
+        let mut role = if key.uid == 0 { "root" } else { "nonroot" };
+        if single && let Some(pin) = owner.process_pins.first() {
+            if pin.pid == 1 && key.uid == 0 {
+                role = "manager";
+            }
+            if let Some((_, expected)) = matched_path {
+                let proc = proc_root.join(pin.pid.to_string());
+                let same = || {
+                    observe_process(&proc, ubuntu26, pin.pid).is_ok_and(|p| {
+                        p.pin(pin.pid) == *pin
+                            && p.uid == key.uid
+                            && p.canonical_executable == key.canonical_executable
+                            && p.executable_path_fingerprint == key.executable_path_fingerprint
+                    }) && observe_cgroup(&proc).fingerprint == key.cgroup_fingerprint
+                };
+                let expected = Path::new(expected);
+                if same()
+                    && let Ok(target) = fs::read_link(proc.join("exe"))
+                {
+                    let direct = target.as_os_str() == expected.as_os_str();
+                    let identity = packaged_service_identity(expected);
+                    let same_file = identity == Some((pin.executable_device, pin.executable_inode));
+                    if same() {
+                        package = if direct && same_file {
+                            "matches"
+                        } else if !direct || identity.is_some() {
+                            "changed"
+                        } else {
+                            "unverified"
+                        };
+                        if reason == "indeterminate" {
+                            reason = if !direct {
+                                "target_not_direct"
+                            } else if path == 2 && pin.pid != 1 {
+                                "manager_not_pid1"
+                            } else if identity.is_none() {
+                                "package_unverified"
+                            } else if !same_file {
+                                "inode_mismatch"
+                            } else {
+                                "indeterminate"
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        owners.push(serde_json::json!({
+            "path": path, "unit": unit, "basename": basename, "role": role,
+            "reason": reason, "package": package,
+            "multiplicity": if single { "one" } else { "multiple" }
+        }));
+    }
+    serde_json::json!({"fence_owner_probe": {
+        "socket": socket, "kind": listener.name_kind, "owners": owners
+    }})
 }
 
 fn local_control_failure_diagnostic(

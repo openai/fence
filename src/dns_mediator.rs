@@ -2519,6 +2519,28 @@ fn observe_local_control(
     )
 }
 
+#[cfg(test)]
+#[test]
+#[ignore = "temporary probe for disposable GitHub-hosted runners"]
+fn probe_initial_inventory() {
+    assert_eq!(std::env::var("FENCE_HOST_PROBE").as_deref(), Ok("hosted"));
+    let executables = Arc::new(
+        TrustedExecutableSet::capture_reviewed_hosted()
+            .unwrap_or_else(|_| panic!("host_capture_failed")),
+    );
+    let mut lockdown = SystemLockdownControl::new(Arc::clone(&executables));
+    lockdown
+        .verify_supported_host_at(StartupCheck::InitialHost)
+        .unwrap_or_else(|_| panic!("initial_host_failed"));
+    match verify_pre_activation_local_control(&executables) {
+        Ok(_) => eprintln!("probe_inventory_accepted"),
+        Err(error) if error.code == "local_control_inventory_unavailable" => {
+            eprintln!("probe_inventory_unavailable");
+        }
+        Err(_) => panic!("other_inventory_failure"),
+    }
+}
+
 fn verify_pre_activation_local_control(
     executables: &TrustedExecutableSet,
 ) -> Result<LocalControlSnapshot, DnsMediationError> {
