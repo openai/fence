@@ -1,6 +1,15 @@
 //! Protect the original socket inode and its host pathname through readiness.
-use super::{LockdownError, TrustedExecutable, TrustedExecutableSet, fixed_command};
-use crate::hosted_runner::ubuntu26::CONTROL_SOCKETS;
+use super::{
+    LockdownError, TrustedExecutable, TrustedExecutableSet, fixed_command, runner_path_writable,
+};
+use crate::hosted_runner::{
+    acpi,
+    ubuntu26::{CONTROL_SOCKETS, MANAGER_PATH},
+};
+use crate::local_control::{
+    MAX_UNIX_LISTENERS, SOCKET_PROBE_TIMEOUT, UnixListener, reviewed_acpi_listener,
+};
+use std::collections::BTreeSet;
 use std::fs::{self, File, Metadata, OpenOptions, Permissions};
 use std::io::Read;
 use std::os::fd::AsRawFd;
@@ -13,6 +22,13 @@ const SEALED: u32 = 0o600;
 #[derive(Default, Debug)]
 pub(super) struct SocketSeals {
     sockets: Vec<Seal>,
+    manager_extras: Vec<UnlinkedManager>,
+}
+
+#[derive(Debug)]
+struct UnlinkedManager {
+    file: File,
+    restricted: bool,
 }
 
 #[derive(Debug)]
@@ -41,17 +57,61 @@ fn check(value: bool) -> Result<(), LockdownError> {
 }
 
 impl SocketSeals {
-    pub(super) fn restrict(&mut self, tools: &TrustedExecutableSet) -> Result<(), LockdownError> {
-        check(tools.uses_ubuntu26_layout() && self.sockets.is_empty())?;
+    pub(super) fn capture_control_sockets(
+        tools: &TrustedExecutableSet,
+        listeners: &[UnixListener],
+    ) -> Result<Self, LockdownError> {
+        let mut seals = Self::default();
+        let present = acpi_present()?;
+        check(acpi_matches_inventory(present, listeners))?;
+        if present {
+            verify_host_namespace()?;
+            seals.sockets.push(Seal::capture(acpi::PATH, 0)?);
+        }
+        if let Some(files) = tools.manager_files.get() {
+            check(tools.uses_ubuntu26_layout())?;
+            verify_host_namespace()?;
+            let visible = Seal::capture(MANAGER_PATH, 0)?;
+            seals.manager_extras = visible.capture_extras(&files.visible, &files.extras)?;
+            seals.sockets.push(visible);
+        }
+        seals.verify_original(tools)?;
+        Ok(seals)
+    }
+
+    pub(super) fn verify_original(
+        &self,
+        tools: &TrustedExecutableSet,
+    ) -> Result<(), LockdownError> {
+        self.verify_paths(tools, false)?;
+        if self.sockets.is_empty() {
+            return Ok(());
+        }
         verify_host_namespace()?;
-        let inventory = tools
-            .reviewed_local_control_inventory()
-            .map_err(|_| failed())?;
+        for seal in &self.sockets {
+            check(!seal.bind_attempted && seal.visible(ORIGINAL)?.1 == seal.original_mount)?;
+        }
+        self.verify_files(tools, ORIGINAL)
+    }
+
+    pub(super) fn restrict(&mut self, tools: &TrustedExecutableSet) -> Result<(), LockdownError> {
+        self.verify_original(tools)?;
+        if !tools.uses_ubuntu26_layout() && self.sockets.is_empty() {
+            return Ok(());
+        }
+        verify_host_namespace()?;
         // Capture every original before changing even one pathname or mode.
-        self.sockets = CONTROL_SOCKETS
-            .iter()
-            .filter(|entry| entry.requires_block_seal())
-            .map(|entry| {
+        if tools.uses_ubuntu26_layout() {
+            let inventory = tools
+                .reviewed_local_control_inventory()
+                .map_err(|_| failed())?;
+            for entry in CONTROL_SOCKETS
+                .iter()
+                .filter(|entry| entry.requires_block_seal())
+            {
+                if entry.path == MANAGER_PATH && !self.manager_extras.is_empty() {
+                    continue;
+                }
                 let listener = inventory
                     .unix_listeners
                     .iter()
@@ -63,10 +123,15 @@ impl SocketSeals {
                     .map(|owner| owner.uid)
                     .max()
                     .ok_or_else(failed)?;
-                Seal::capture(entry.path, service_uid)
-            })
-            .collect::<Result<_, _>>()?;
-        verify_acls(tools, &self.sockets, ORIGINAL)?;
+                self.sockets.push(Seal::capture(entry.path, service_uid)?);
+            }
+        }
+        self.restrict_captured(tools)?;
+        self.verify(tools)
+    }
+
+    fn restrict_captured(&mut self, tools: &TrustedExecutableSet) -> Result<(), LockdownError> {
+        self.verify_files(tools, ORIGINAL)?;
         for seal in &mut self.sockets {
             seal.bind(tools)?;
         }
@@ -75,24 +140,62 @@ impl SocketSeals {
             seal.chmod_attempted = true;
             mode(&seal.original, SEALED)?;
         }
-        self.verify(tools)
+        for extra in &mut self.manager_extras {
+            extra.restrict()?;
+        }
+        Ok(())
     }
 
     pub(super) fn verify(&self, tools: &TrustedExecutableSet) -> Result<(), LockdownError> {
-        check(
-            tools.uses_ubuntu26_layout()
-                && self.sockets.len()
-                    == CONTROL_SOCKETS
-                        .iter()
-                        .filter(|entry| entry.requires_block_seal())
-                        .count(),
-        )?;
+        self.verify_paths(tools, tools.uses_ubuntu26_layout())?;
+        if self.sockets.is_empty() {
+            return Ok(());
+        }
         verify_host_namespace()?;
         for seal in &self.sockets {
             check(seal.chmod_attempted)?;
             seal.verify_owned(SEALED)?;
+            if seal.path == acpi::PATH {
+                check(!runner_path_writable(
+                    tools,
+                    Path::new(seal.path).as_os_str(),
+                    SOCKET_PROBE_TIMEOUT,
+                )?)?;
+                seal.verify_owned(SEALED)?;
+            }
         }
-        verify_acls(tools, &self.sockets, SEALED)
+        self.verify_files(tools, SEALED)
+    }
+
+    fn verify_files(
+        &self,
+        tools: &TrustedExecutableSet,
+        expected: u32,
+    ) -> Result<(), LockdownError> {
+        let files = self
+            .sockets
+            .iter()
+            .map(|s| &s.original)
+            .chain(self.manager_extras.iter().map(|s| &s.file));
+        verify_acls(tools, files, expected)?;
+        for extra in &self.manager_extras {
+            extra.verify(expected)?;
+        }
+        Ok(())
+    }
+
+    fn verify_paths(
+        &self,
+        tools: &TrustedExecutableSet,
+        require_ubuntu26: bool,
+    ) -> Result<(), LockdownError> {
+        let manager = !self.manager_extras.is_empty();
+        check(manager == tools.manager_files.get().is_some())?;
+        check(self.sockets.iter().map(|seal| seal.path).eq(expected_paths(
+            require_ubuntu26,
+            acpi_present()?,
+            manager,
+        )))
     }
 
     pub(super) fn rollback(&mut self, tools: &TrustedExecutableSet) -> Result<bool, LockdownError> {
@@ -102,6 +205,12 @@ impl SocketSeals {
         verify_host_namespace()?;
         let mut changed = false;
         let mut complete = true;
+        for extra in self.manager_extras.iter_mut().rev() {
+            match extra.rollback(tools) {
+                Ok(restored) => changed |= restored,
+                Err(_) => complete = false,
+            }
+        }
         for seal in self.sockets.iter_mut().rev() {
             match seal.rollback(tools) {
                 Ok(restored) => changed |= restored,
@@ -110,11 +219,120 @@ impl SocketSeals {
         }
         check(complete)?;
         self.sockets.clear();
+        self.manager_extras.clear();
         Ok(changed)
     }
 }
 
+fn acpi_present() -> Result<bool, LockdownError> {
+    match fs::symlink_metadata(acpi::PATH) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(failed()),
+    }
+}
+
+fn acpi_matches_inventory(present: bool, listeners: &[UnixListener]) -> bool {
+    let mut rows = listeners
+        .iter()
+        .filter(|row| row.name_sha256 == acpi::NAME_SHA256);
+    match rows.next() {
+        None => !present,
+        Some(row) => {
+            present && rows.next().is_none() && row.runner_reachable && reviewed_acpi_listener(row)
+        }
+    }
+}
+
+fn expected_paths(
+    require_ubuntu26: bool,
+    acpi_present: bool,
+    manager: bool,
+) -> impl Iterator<Item = &'static str> {
+    acpi_present
+        .then_some(acpi::PATH)
+        .into_iter()
+        .chain(manager.then_some(MANAGER_PATH))
+        .chain(
+            CONTROL_SOCKETS
+                .iter()
+                .filter(move |entry| {
+                    require_ubuntu26
+                        && entry.requires_block_seal()
+                        && !(manager && entry.path == MANAGER_PATH)
+                })
+                .map(|entry| entry.path),
+        )
+}
+
+impl UnlinkedManager {
+    // An unlinked socket can remain reachable through an alias. Check and
+    // chmod the backing file itself without resolving a guessed pathname.
+    fn verify(&self, expected: u32) -> Result<(), LockdownError> {
+        let meta = self.file.metadata().map_err(|_| failed())?;
+        check(
+            self.restricted == (expected == SEALED)
+                && meta.file_type().is_socket()
+                && meta.nlink() == 0
+                && meta.uid() == 0
+                && meta.gid() == 0
+                && meta.mode() & 0o7777 == expected,
+        )
+    }
+
+    fn restrict(&mut self) -> Result<(), LockdownError> {
+        self.verify(ORIGINAL)?;
+        mode(&self.file, SEALED)?;
+        self.restricted = true;
+        self.verify(SEALED)
+    }
+
+    fn rollback(&mut self, tools: &TrustedExecutableSet) -> Result<bool, LockdownError> {
+        if !self.restricted {
+            return Ok(false);
+        }
+        verify_acls(tools, [&self.file], SEALED)?;
+        self.verify(SEALED)?;
+        mode(&self.file, ORIGINAL)?;
+        self.restricted = false;
+        verify_acls(tools, [&self.file], ORIGINAL)?;
+        self.verify(ORIGINAL)?;
+        Ok(true)
+    }
+}
+
 impl Seal {
+    fn capture_extras(
+        &self,
+        visible: &File,
+        extras: &[File],
+    ) -> Result<Vec<UnlinkedManager>, LockdownError> {
+        check(
+            (1..MAX_UNIX_LISTENERS).contains(&extras.len())
+                && same_file(&self.original, visible)?
+                && mount_id(visible)? == self.original_mount,
+        )?;
+        let mut inodes = BTreeSet::from([self.identity.1]);
+        extras
+            .iter()
+            .map(|file| {
+                let meta = file.metadata().map_err(|_| failed())?;
+                check(
+                    meta.dev() == self.identity.0
+                        && meta.ino() != 0
+                        && inodes.insert(meta.ino())
+                        && mount_id(file)? == self.original_mount,
+                )?;
+                let extra = UnlinkedManager {
+                    file: file.try_clone().map_err(|_| failed())?,
+                    restricted: false,
+                };
+                extra.verify(ORIGINAL)?;
+                Ok(extra)
+            })
+            .collect()
+    }
+
     fn capture(path: &'static str, service_uid: u32) -> Result<Self, LockdownError> {
         safe_parents(path, service_uid)?;
         let parent = pin(Path::new(path).parent().ok_or_else(failed)?)?;
@@ -204,7 +422,7 @@ impl Seal {
         }
         let current_mode = self.original.metadata().map_err(|_| failed())?.mode() & 0o7777;
         check(current_mode == ORIGINAL || self.chmod_attempted && current_mode == SEALED)?;
-        verify_acls(tools, std::slice::from_ref(self), current_mode)?;
+        verify_acls(tools, [&self.original], current_mode)?;
         let changed = self.owned_mount.is_some() || self.chmod_attempted;
         let (current, visible) = self.visible(current_mode)?;
         if visible != self.original_mount {
@@ -234,7 +452,7 @@ impl Seal {
             mode(&self.original, ORIGINAL)?;
         }
         check(self.visible(ORIGINAL)?.1 == self.original_mount)?;
-        verify_acls(tools, std::slice::from_ref(self), ORIGINAL)?;
+        verify_acls(tools, [&self.original], ORIGINAL)?;
         self.bind_attempted = false;
         self.chmod_attempted = false;
         Ok(changed)
@@ -323,15 +541,12 @@ fn matches_mount(info: &str, path: &str, id: u64, parent_id: u64) -> bool {
         && records.next().is_none()
 }
 
-fn verify_acls(
+fn verify_acls<'a>(
     tools: &TrustedExecutableSet,
-    sockets: &[Seal],
+    files: impl IntoIterator<Item = &'a File>,
     expected: u32,
 ) -> Result<(), LockdownError> {
-    let paths: Vec<_> = sockets
-        .iter()
-        .map(|socket| descriptor_path(&socket.original))
-        .collect();
+    let paths: Vec<_> = files.into_iter().map(descriptor_path).collect();
     let mut args = vec!["--absolute-names", "--omit-header", "--numeric", "--"];
     args.extend(paths.iter().map(String::as_str));
     let output = fixed_command(tools, TrustedExecutable::Getfacl, &args)?;
@@ -361,6 +576,153 @@ fn exact_acls(data: &[u8], count: usize, expected: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optional_acpi_requires_filesystem_and_reviewed_inventory_to_agree() {
+        let inventory = crate::hosted_runner::hosted_runner_fingerprint_requirement()
+            .accepted
+            .local_control_inventory;
+        let mut rows = crate::local_control::accepted_local_control_snapshot(&inventory)
+            .unwrap()
+            .unix_listeners;
+        assert!(acpi_matches_inventory(true, &rows));
+        assert!(!acpi_matches_inventory(false, &rows));
+        let index = rows
+            .iter()
+            .position(|row| row.name_sha256 == acpi::NAME_SHA256)
+            .unwrap();
+        rows.push(rows[index].clone());
+        assert!(!acpi_matches_inventory(true, &rows));
+        rows.pop();
+        rows[index].runner_reachable = false;
+        assert!(!acpi_matches_inventory(true, &rows));
+        rows[index].runner_reachable = true;
+        rows[index].owners.pop();
+        assert!(!acpi_matches_inventory(true, &rows));
+        rows.remove(index);
+        assert!(acpi_matches_inventory(false, &rows));
+        assert!(!acpi_matches_inventory(true, &rows));
+    }
+
+    #[test]
+    fn optional_acpi_cannot_replace_any_required_seal_on_either_layout() {
+        for ubuntu26 in [false, true] {
+            let required: Vec<_> = expected_paths(ubuntu26, false, false).collect();
+            assert_eq!(required.is_empty(), !ubuntu26);
+            assert!(!required.contains(&acpi::PATH));
+            let mut all = expected_paths(ubuntu26, true, false);
+            assert_eq!(all.next(), Some(acpi::PATH));
+            assert!(all.eq(required));
+        }
+    }
+
+    #[test]
+    fn early_manager_capture_preserves_every_required_seal() {
+        for acpi in [false, true] {
+            let original: Vec<_> = expected_paths(false, acpi, true).collect();
+            assert_eq!(original.last(), Some(&MANAGER_PATH));
+            let mut required: Vec<_> = expected_paths(true, acpi, false).collect();
+            let mut captured: Vec<_> = expected_paths(true, acpi, true).collect();
+            assert!(captured.starts_with(&original));
+            required.sort_unstable();
+            captured.sort_unstable();
+            assert_eq!(captured, required);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires root on a disposable Ubuntu 26.04 hosted runner"]
+    fn rebound_manager_protects_aliases_and_rolls_back() {
+        use std::os::unix::net::UnixListener;
+
+        const DIR: &str = "/run/fence-manager-evidence-listeners";
+        const PATH: &str = "/run/fence-manager-evidence-listeners/socket";
+        const ALIAS: &str = "/run/fence-manager-evidence-listeners/alias";
+        let tools = TrustedExecutableSet::capture_reviewed_hosted().unwrap();
+        assert!(tools.uses_ubuntu26_layout());
+        verify_host_namespace().unwrap();
+        fs::create_dir(DIR).unwrap();
+        fs::set_permissions(DIR, Permissions::from_mode(0o755)).unwrap();
+        let bind = || {
+            let listener = UnixListener::bind(PATH).unwrap();
+            let file = pin(PATH).unwrap();
+            mode(&file, ORIGINAL).unwrap();
+            (listener, file)
+        };
+        let (old_listener, old) = bind();
+        File::create_new(ALIAS).unwrap();
+        let output = fixed_command(
+            &tools,
+            TrustedExecutable::Mount,
+            &["--bind", "--", PATH, ALIAS],
+        )
+        .unwrap();
+        assert!(output.status.success());
+        fs::remove_file(PATH).unwrap();
+        let (new_listener, new) = bind();
+        let visible = Seal::capture(PATH, 0).unwrap();
+        assert!(
+            visible
+                .capture_extras(&old, &[new.try_clone().unwrap()])
+                .is_err()
+        );
+        assert!(
+            visible
+                .capture_extras(&new, &[pin(ALIAS).unwrap()])
+                .is_err()
+        );
+        assert!(
+            visible
+                .capture_extras(&new, &[old.try_clone().unwrap(), old.try_clone().unwrap()])
+                .is_err()
+        );
+        let acquired = crate::local_control::fixture_manager_files(
+            &tools,
+            PATH,
+            [&old_listener, &new_listener],
+        );
+        let manager_extras = visible
+            .capture_extras(&acquired.visible, &acquired.extras)
+            .unwrap();
+        let mut seals = SocketSeals {
+            sockets: vec![visible],
+            manager_extras,
+        };
+        let verify_access = |writable| {
+            assert!(same_file(&old, &pin(ALIAS).unwrap()).unwrap());
+            for path in [PATH, ALIAS] {
+                assert_eq!(
+                    runner_path_writable(&tools, Path::new(path).as_os_str(), SOCKET_PROBE_TIMEOUT)
+                        .unwrap(),
+                    writable
+                );
+            }
+        };
+        seals.verify_files(&tools, ORIGINAL).unwrap();
+        verify_access(true);
+        seals.restrict_captured(&tools).unwrap();
+        seals.sockets[0].verify_owned(SEALED).unwrap();
+        seals.verify_files(&tools, SEALED).unwrap();
+        verify_access(false);
+
+        mode(&old, 0o640).unwrap();
+        assert!(seals.verify_files(&tools, SEALED).is_err());
+        assert!(seals.manager_extras[0].rollback(&tools).is_err());
+        assert_eq!(old.metadata().unwrap().mode() & 0o7777, 0o640);
+        mode(&old, SEALED).unwrap();
+        assert!(seals.rollback(&tools).unwrap());
+        verify_access(true);
+        let output = fixed_command(
+            &tools,
+            TrustedExecutable::Umount,
+            &["--no-canonicalize", "--internal-only", "--", ALIAS],
+        )
+        .unwrap();
+        assert!(output.status.success());
+        fs::remove_file(ALIAS).unwrap();
+        fs::remove_file(PATH).unwrap();
+        fs::remove_dir(DIR).unwrap();
+    }
 
     #[test]
     fn seals_require_exact_base_acl_for_every_descriptor() {

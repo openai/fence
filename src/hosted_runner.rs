@@ -3,6 +3,15 @@ pub(crate) mod ubuntu26;
 
 use serde::Serialize;
 
+pub(crate) mod acpi {
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) const PATH: &str = "/run/acpid.socket";
+    pub(crate) const NAME_SHA256: &str =
+        "bd2ac0ffbc30238ee008d2538c48380a07484b43099cc924d90a4e56a8224cb9";
+    pub(crate) const EXECUTABLE: &str = "/usr/sbin/acpid";
+    pub(crate) const CGROUP: &str = "/system.slice/acpid.service";
+}
+
 pub const HOSTED_RUNNER_FINGERPRINT_SCHEMA_VERSION: u32 = 3;
 pub const UNIX_NAME_HASH_SCHEMA_V1: &str = "fence-unix-name-v1";
 pub const SUDO_POLICY_DIGEST_PROFILE_EXACT_FILE_V1: &str = "exact_file_v1";
@@ -219,6 +228,43 @@ const JOURNALD_OWNER: AcceptedLocalControlOwnerV2 = AcceptedLocalControlOwnerV2 
 
 pub(crate) const SYSTEM_BUS_NAME_SHA256: &str =
     "8b5e213b2b72a7033476e1f46afb302f0e4123c6e6fd746f77eeb744050e3b91";
+
+const MULTIPATH_ABSTRACT_NAME_SHA256: &str =
+    "2098ac544ed7672deda4863cf7f1ec11fd3916b31f7f02f8b1190394218612ec";
+const ISCSI_ABSTRACT_NAME_SHA256: &str =
+    "caf0d5ac99f3b95f921556138b2adbf4ceb0e8d48c61ef23d5180aa480b45743";
+const MANAGED_OOM_NAME_SHA256: &str =
+    "1f76b0a726958dc80a872b9ae4fb414457f7ee9cc80f419ff7dfc509f236e469";
+const DOCKER_NAME_SHA256: &str = "2a5962ed41259a31b1587bcae589fcee6b9d6767ef064ac317e6d398b96a81f2";
+const JOURNAL_STDOUT_NAME_SHA256: &str =
+    "68c0b0a26da3ac420889ddd0ab629df3f9defb482cf5a9daf7fdcd28ee545f29";
+const SNAPD_NAME_SHA256: &str = "ac10a069436547a18b02df8078e06421de7fc8953887fcc32f817af06b1b09bb";
+const DYNAMIC_USER_NAME_SHA256: &str =
+    "ded56518cb66a7ddcdf9434f3280745cbb457869ea692d34cf0df494949bca96";
+const UUIDD_NAME_SHA256: &str = "e84916b142c7b55bdf364843e9360867ec403fc602cfb662c95d6299ebfb8e77";
+const SNAPD_SNAP_NAME_SHA256: &str =
+    "f7978cc2493e0ecd56d54a3f49e36c3bde79b3ac281baa0a0aed0efab0898c23";
+
+// Diagnostic labels only. The caller must match the complete reviewed key first.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn unix_listener_label(name_sha256: &str) -> Option<&'static str> {
+    match name_sha256 {
+        SYSTEM_BUS_NAME_SHA256 => Some("system_bus"),
+        MULTIPATH_ABSTRACT_NAME_SHA256 => Some("multipath_abstract"),
+        ISCSI_ABSTRACT_NAME_SHA256 => Some("iscsi_abstract"),
+        MANAGED_OOM_NAME_SHA256 => Some("managed_oom"),
+        DOCKER_NAME_SHA256 => Some("docker"),
+        JOURNAL_STDOUT_NAME_SHA256 => Some("journal_stdout"),
+        SNAPD_NAME_SHA256 => Some("snapd"),
+        DYNAMIC_USER_NAME_SHA256 => Some("dynamic_user"),
+        UUIDD_NAME_SHA256 => Some("uuidd"),
+        SNAPD_SNAP_NAME_SHA256 => Some("snapd_snap"),
+        _ => ubuntu26::CONTROL_SOCKETS
+            .iter()
+            .find(|socket| socket.name_sha256 == name_sha256)
+            .map(|socket| socket.label),
+    }
+}
 
 const DBUS_OWNER: AcceptedLocalControlOwnerV2 = AcceptedLocalControlOwnerV2 {
     uid: 101,
@@ -476,35 +522,35 @@ pub fn hosted_runner_fingerprint_requirement() -> HostedRunnerFingerprintV3 {
                     AcceptedUnixListenerV2 {
                         socket_type: "stream",
                         name_kind: "abstract",
-                        name_sha256: "2098ac544ed7672deda4863cf7f1ec11fd3916b31f7f02f8b1190394218612ec",
+                        name_sha256: MULTIPATH_ABSTRACT_NAME_SHA256,
                         owners: vec![MULTIPATHD_OWNER, SYSTEMD_OWNER],
                         instances: 1,
                     },
                     AcceptedUnixListenerV2 {
                         socket_type: "stream",
                         name_kind: "abstract",
-                        name_sha256: "caf0d5ac99f3b95f921556138b2adbf4ceb0e8d48c61ef23d5180aa480b45743",
+                        name_sha256: ISCSI_ABSTRACT_NAME_SHA256,
                         owners: vec![SYSTEMD_OWNER],
                         instances: 1,
                     },
                     AcceptedUnixListenerV2 {
                         socket_type: "stream",
                         name_kind: "filesystem",
-                        name_sha256: "1f76b0a726958dc80a872b9ae4fb414457f7ee9cc80f419ff7dfc509f236e469",
+                        name_sha256: MANAGED_OOM_NAME_SHA256,
                         owners: vec![SYSTEMD_OWNER],
                         instances: 1,
                     },
                     AcceptedUnixListenerV2 {
                         socket_type: "stream",
                         name_kind: "filesystem",
-                        name_sha256: "2a5962ed41259a31b1587bcae589fcee6b9d6767ef064ac317e6d398b96a81f2",
+                        name_sha256: DOCKER_NAME_SHA256,
                         owners: vec![DOCKERD_OWNER, SYSTEMD_OWNER],
                         instances: 1,
                     },
                     AcceptedUnixListenerV2 {
                         socket_type: "stream",
                         name_kind: "filesystem",
-                        name_sha256: "68c0b0a26da3ac420889ddd0ab629df3f9defb482cf5a9daf7fdcd28ee545f29",
+                        name_sha256: JOURNAL_STDOUT_NAME_SHA256,
                         owners: vec![SYSTEMD_OWNER, JOURNALD_OWNER],
                         instances: 1,
                     },
@@ -518,33 +564,49 @@ pub fn hosted_runner_fingerprint_requirement() -> HostedRunnerFingerprintV3 {
                     AcceptedUnixListenerV2 {
                         socket_type: "stream",
                         name_kind: "filesystem",
-                        name_sha256: "ac10a069436547a18b02df8078e06421de7fc8953887fcc32f817af06b1b09bb",
+                        name_sha256: SNAPD_NAME_SHA256,
                         owners: vec![SYSTEMD_OWNER],
                         instances: 1,
                     },
                     AcceptedUnixListenerV2 {
                         socket_type: "stream",
                         name_kind: "filesystem",
-                        name_sha256: "ded56518cb66a7ddcdf9434f3280745cbb457869ea692d34cf0df494949bca96",
+                        name_sha256: acpi::NAME_SHA256,
+                        owners: vec![
+                            AcceptedLocalControlOwnerV2 {
+                                uid: 0,
+                                executable_basename: "acpid",
+                                canonical_executable: acpi::EXECUTABLE,
+                                unified_cgroup: acpi::CGROUP,
+                                processes: 1,
+                            },
+                            SYSTEMD_OWNER,
+                        ],
+                        instances: 1,
+                    },
+                    AcceptedUnixListenerV2 {
+                        socket_type: "stream",
+                        name_kind: "filesystem",
+                        name_sha256: DYNAMIC_USER_NAME_SHA256,
                         owners: vec![SYSTEMD_OWNER],
                         instances: 1,
                     },
                     AcceptedUnixListenerV2 {
                         socket_type: "stream",
                         name_kind: "filesystem",
-                        name_sha256: "e84916b142c7b55bdf364843e9360867ec403fc602cfb662c95d6299ebfb8e77",
+                        name_sha256: UUIDD_NAME_SHA256,
                         owners: vec![SYSTEMD_OWNER],
                         instances: 1,
                     },
                     AcceptedUnixListenerV2 {
                         socket_type: "stream",
                         name_kind: "filesystem",
-                        name_sha256: "f7978cc2493e0ecd56d54a3f49e36c3bde79b3ac281baa0a0aed0efab0898c23",
+                        name_sha256: SNAPD_SNAP_NAME_SHA256,
                         owners: vec![SYSTEMD_OWNER],
                         instances: 1,
                     },
                 ],
-                standard_lockdown_removable_unix_listener_name_sha256: "2a5962ed41259a31b1587bcae589fcee6b9d6767ef064ac317e6d398b96a81f2",
+                standard_lockdown_removable_unix_listener_name_sha256: DOCKER_NAME_SHA256,
             },
         },
     }
@@ -553,6 +615,27 @@ pub fn hosted_runner_fingerprint_requirement() -> HostedRunnerFingerprintV3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reviewed_non_acpi_unix_listeners_have_distinct_diagnostic_labels() {
+        let inventory = hosted_runner_fingerprint_requirement()
+            .accepted
+            .local_control_inventory;
+        let mut labels = std::collections::BTreeSet::new();
+        for digest in inventory
+            .unix_listeners
+            .iter()
+            .map(|s| s.name_sha256)
+            .filter(|digest| *digest != acpi::NAME_SHA256)
+            .chain(ubuntu26::CONTROL_SOCKETS.iter().map(|s| s.name_sha256))
+        {
+            let label = unix_listener_label(digest).expect("reviewed listener");
+            assert_ne!(label, "unknown");
+            assert!(labels.insert(label));
+        }
+        assert_eq!(unix_listener_label(acpi::NAME_SHA256), None);
+        assert_eq!(unix_listener_label("unreviewed"), None);
+    }
 
     #[test]
     fn reviewed_ubuntu_releases_are_bounded_even_year_lts_versions() {
@@ -760,7 +843,6 @@ mod tests {
         assert_eq!(inventory.unix_name_hash_schema, UNIX_NAME_HASH_SCHEMA_V1);
         assert_eq!(inventory.root_container_processes.len(), 2);
         assert_eq!(inventory.tcp_listeners.len(), 2);
-        assert_eq!(inventory.unix_listeners.len(), 10);
         assert_eq!(
             inventory
                 .root_container_processes
@@ -815,6 +897,7 @@ mod tests {
                 "68c0b0a26da3ac420889ddd0ab629df3f9defb482cf5a9daf7fdcd28ee545f29",
                 "8b5e213b2b72a7033476e1f46afb302f0e4123c6e6fd746f77eeb744050e3b91",
                 "ac10a069436547a18b02df8078e06421de7fc8953887fcc32f817af06b1b09bb",
+                acpi::NAME_SHA256,
                 "ded56518cb66a7ddcdf9434f3280745cbb457869ea692d34cf0df494949bca96",
                 "e84916b142c7b55bdf364843e9360867ec403fc602cfb662c95d6299ebfb8e77",
                 "f7978cc2493e0ecd56d54a3f49e36c3bde79b3ac281baa0a0aed0efab0898c23",
@@ -829,6 +912,7 @@ mod tests {
             vec![
                 "abstract",
                 "abstract",
+                "filesystem",
                 "filesystem",
                 "filesystem",
                 "filesystem",

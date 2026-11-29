@@ -14,6 +14,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
 
 const ROOT_UID: u32 = 0;
 const ROOT_GID: u32 = 0;
@@ -25,12 +26,12 @@ const PROC_SELF_STAT_PATH: &str = "/proc/self/stat";
 const MAX_PROC_SELF_STAT_BYTES: u64 = 4 * 1024;
 const MAX_HOST_IDENTITY_FILE_BYTES: u64 = 256 * 1024;
 const REVIEWED_HOST_ANCESTORS: [&str; 2] = ["/etc", "/usr"];
+const MANAGER_HELPER: &str = "/usr/bin/perl";
 // Private provider entry points retain the logical sudo, visudo and test diagnostics.
-const UBUNTU26_HELPERS: [(TrustedExecutable, &str); 4] = [
+const UBUNTU26_HELPERS: [(TrustedExecutable, &str); 3] = [
     (TrustedExecutable::ClassicSudo, "4755"),
     (TrustedExecutable::ClassicVisudo, "0755"),
     (TrustedExecutable::GnuTest, "0755"),
-    (TrustedExecutable::Getfacl, "0755"),
 ];
 
 #[derive(Debug, Clone, Copy, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -364,6 +365,8 @@ pub(crate) fn spawn_docker_probe_group_kill(leader: u32) -> Result<Child, Truste
 pub(crate) struct TrustedExecutableSet {
     executables: BTreeMap<TrustedExecutable, PinnedExecutable>,
     ubuntu26: Option<ubuntu26::Layout>,
+    manager_helper: OnceLock<PinnedExecutable>,
+    pub(crate) manager_files: OnceLock<crate::local_control::ManagerFiles>,
 }
 
 impl TrustedExecutableSet {
@@ -406,10 +409,25 @@ impl TrustedExecutableSet {
                 );
             }
         }
+        // Both layouts need the ACL verifier when the optional ACPI socket exists.
+        if is_ubuntu26
+            || !matches!(
+                fs::symlink_metadata(crate::hosted_runner::acpi::PATH),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            )
+        {
+            let tool = TrustedExecutable::Getfacl;
+            executables.insert(
+                tool,
+                PinnedExecutable::capture(Path::new(tool.path()), ROOT_UID, ROOT_GID, 0o755)?,
+            );
+        }
         drop(standard_descriptor_reservations);
         let set = Self {
             executables,
             ubuntu26,
+            manager_helper: OnceLock::new(),
+            manager_files: OnceLock::new(),
         };
         set.verify_all()
             .map_err(|_| TrustedExecutableError::unavailable())?;
@@ -447,6 +465,20 @@ impl TrustedExecutableSet {
                     runner_searchable: true,
                 }
             }));
+        }
+        for path in [
+            self.contains(TrustedExecutable::Getfacl)
+                .then_some(TrustedExecutable::Getfacl.path()),
+            self.manager_helper.get().map(|_| MANAGER_HELPER),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            paths.push(AcceptedTrustedExecutableV2 {
+                path,
+                canonical_target: path,
+                mode: "0755",
+            });
         }
         (paths, directories)
     }
@@ -528,10 +560,33 @@ impl TrustedExecutableSet {
 
     pub(crate) fn verify_all(&self) -> Result<(), TrustedExecutableError> {
         self.verify_layout()?;
-        for executable in self.executables.values() {
+        for executable in self.executables.values().chain(self.manager_helper.get()) {
             executable.verify_path()?;
         }
         Ok(())
+    }
+
+    pub(crate) fn manager_pin_command(&self) -> Result<Command, TrustedExecutableError> {
+        if !self.uses_ubuntu26_layout() {
+            return Err(TrustedExecutableError::unavailable());
+        }
+        // The Ubuntu layout pins /, /usr and /usr/bin before the optional capture.
+        self.verify_layout()?;
+        let helper = match self.manager_helper.get() {
+            Some(pinned) => pinned,
+            None => {
+                let pin = PinnedExecutable::capture(
+                    Path::new(MANAGER_HELPER),
+                    ROOT_UID,
+                    ROOT_GID,
+                    0o755,
+                )?;
+                self.manager_helper.get_or_init(|| pin)
+            }
+        };
+        let mut command = helper.command(MANAGER_HELPER)?;
+        command.env_clear().current_dir("/").args(["-T", "-f"]);
+        Ok(command)
     }
 
     pub(crate) fn command(
@@ -1238,6 +1293,8 @@ mod tests {
         let set = TrustedExecutableSet {
             executables,
             ubuntu26: None,
+            manager_helper: OnceLock::new(),
+            manager_files: OnceLock::new(),
         };
 
         let command = set
