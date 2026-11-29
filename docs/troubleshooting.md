@@ -16,6 +16,16 @@ Check that the job runs on a GitHub-hosted x64 runner with `ubuntu-24.04`, `ubun
 
 Run Fence first. Checkout, setup actions, and other commands can change the runner before Fence checks it.
 
+`local_control_inventory_additive_drift` stops setup. When available, `startup_check` names the phase and `drift_detail` lists the checks that failed.
+
+- `inventory_container`, `inventory_tcp`, `inventory_unix_acpi` and `inventory_unix_other` mean the observed items did not match the inventory allowed at that phase.
+- `reachable_acpi` and `reachable_other` mean a listener still appeared reachable after block mode restricted access.
+- `inventory_unknown` and `reachable_unknown` identify the failed check without attributing it to a service.
+
+Several categories can appear together. An ACPI category means that listener failed the check. Another category alone does not tell you whether ACPI was present. Share the fixed fields and image build without raw logs.
+
+For `inventory_unix_other`, `unix_mismatch` can show up to eight distinct listener and rule pairs. For example, `[["login","missing_required_owner"]]` means the reviewed login listener lacked a required owner. `unexpected_owner` indicates an extra owner, and `owner_set_mismatch` covers other owner differences. `activation_rule`, `instance_count` and `unreachable` identify other failed checks. `["unknown","unreviewed_key"]` means no exact listener key matched the inventory allowed at that phase. It does not identify a service. If the list is missing, the broader failure still stands.
+
 `local_control_inventory_unavailable` means Fence could not fully inspect local services and their socket owners. Fence retries read failures within a fixed limit. At startup, it can also retry if the only missing detail is who owns a known socket. It won't accept an unexpected owner or start with incomplete checks, even in audit mode. The setup error can include the scan status, attempt count, and fixed reason codes, without process names or paths. An allowlist change will not fix this error.
 
 When the samples match, socket ownership is the only unavailable input, and the scan stays within its bounds, `startup_check` names the check that stopped setup. The `ownership_detail` field can include more than one reason.
