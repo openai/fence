@@ -1,8 +1,9 @@
-use crate::hosted_runner::ubuntu26;
 use crate::hosted_runner::{
     AcceptedLocalControlInventoryV2, AcceptedLocalControlOwnerV2, AcceptedSocketV2,
     UNIX_NAME_HASH_SCHEMA_V1,
 };
+use crate::hosted_runner::{acpi, ubuntu26};
+use crate::trusted_executable::TrustedExecutableSet;
 use netlink_sys::{Socket, SocketAddr, constants::NETLINK_SOCK_DIAG};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -13,11 +14,13 @@ use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::thread;
 use std::time::{Duration, Instant};
+
+mod manager_binding;
 
 pub const MAX_PROCESSES: usize = 2_048;
 pub const MAX_FILE_DESCRIPTORS_PER_PROCESS: usize = 2_048;
@@ -242,6 +245,10 @@ pub struct LocalControlSnapshot {
     #[serde(skip)]
     snapd: SnapdOwner,
     #[serde(skip)]
+    unverified_acpi: bool,
+    #[serde(skip)]
+    verified_manager_count: Option<u32>,
+    #[serde(skip)]
     ubuntu26: bool,
     pub scan_status: ScanStatus,
     pub bounds_exceeded: Vec<BoundReason>,
@@ -256,17 +263,21 @@ pub struct LocalControlSnapshot {
     pub tcp_listeners: Vec<TcpListener>,
 }
 
-impl LocalControlSnapshot {
-    pub(crate) fn without_sealed_ubuntu26_sockets(mut self) -> Self {
-        let sealed = |digest: &str| {
-            ubuntu26::CONTROL_SOCKETS
+pub(crate) fn requires_block_seal(digest: &str, ubuntu26: bool) -> bool {
+    digest == acpi::NAME_SHA256
+        || ubuntu26
+            && ubuntu26::CONTROL_SOCKETS
                 .iter()
                 .any(|entry| entry.name_sha256 == digest && entry.requires_block_seal())
-        };
+}
+
+impl LocalControlSnapshot {
+    pub(crate) fn without_sealed_sockets(mut self) -> Self {
+        // Preserve the ACPI and manager listener and process pins after sealing.
         self.unix_listeners
-            .retain(|socket| !sealed(&socket.name_sha256));
+            .retain(|socket| !requires_block_seal(&socket.name_sha256, self.ubuntu26));
         self.endpoint_pins.retain(
-            |key, _| !matches!(key, PublicEndpointKey::Unix(_, _, digest) if sealed(digest)),
+            |key, _| !matches!(key, PublicEndpointKey::Unix(_, _, digest) if digest != acpi::NAME_SHA256 && digest != ubuntu26::MANAGER_SHA256 && requires_block_seal(digest, self.ubuntu26)),
         );
         self
     }
@@ -641,7 +652,11 @@ pub(crate) fn verify_no_additive_local_control_since(
     accepted: &LocalControlSnapshot,
     observed: &LocalControlObservation,
 ) -> Result<(), LocalControlVerificationError> {
-    verify_reviewed_local_control_snapshot(accepted, observed)?;
+    verify_reviewed_local_control_snapshot(
+        accepted,
+        observed,
+        Some(StartupCheck::PostLockdownBaseline),
+    )?;
     if !lockdown_removals_match(
         accepted_inventory,
         accepted,
@@ -701,15 +716,23 @@ pub(crate) fn verify_reviewed_local_control_observation(
     observed: &LocalControlObservation,
 ) -> Result<(), LocalControlVerificationError> {
     let accepted = accepted_local_control_snapshot(accepted_inventory)?;
-    verify_reviewed_local_control_snapshot(&accepted, observed)
+    verify_reviewed_local_control_snapshot(&accepted, observed, None)
 }
 
 pub(crate) fn verify_reviewed_local_control_snapshot(
     accepted: &LocalControlSnapshot,
     observed: &LocalControlObservation,
+    startup_check: Option<StartupCheck>,
 ) -> Result<(), LocalControlVerificationError> {
     verify_complete_local_control_observation(observed)?;
     if !reviewed_inventory_subset(accepted, &observed.snapshot, Owners::Required) {
+        if let Some(check) = startup_check {
+            report_drift(inventory_drift_diagnostic(
+                check,
+                accepted,
+                &observed.snapshot,
+            ));
+        }
         return Err(verification_error(
             LocalControlVerificationErrorKind::Drift(LocalControlDriftKind::Added),
             "local_control_inventory_additive_drift",
@@ -733,6 +756,7 @@ fn reviewed_inventory_subset(
             &accepted.unix_listeners,
             owners,
             accepted.ubuntu26,
+            observed.verified_manager_count,
         )
 }
 
@@ -850,6 +874,7 @@ fn unix_listeners_are_subset(
     accepted: &[UnixListener],
     owners: Owners,
     ubuntu26: bool,
+    verified_manager_count: Option<u32>,
 ) -> bool {
     if contains_duplicate_unix_key(accepted)
         || contains_duplicate_unix_key(observed)
@@ -858,17 +883,17 @@ fn unix_listeners_are_subset(
                 || !item.runner_reachable
                 || !accepted.iter().any(|expected| {
                     same_unix_key(item, expected)
-                        && if snapd_socket(&expected.name_sha256) {
+                        && if expected.name_sha256 == acpi::NAME_SHA256 {
+                            reviewed_acpi_listener(item)
+                        } else if snapd_socket(&expected.name_sha256) {
                             item.instances == 1
                                 && (reviewed_activation_listener(item)
                                     || owners.missing(item.ownership_complete, &item.owners))
-                        } else if (ubuntu26
-                            && expected.name_sha256 == crate::hosted_runner::SYSTEM_BUS_NAME_SHA256)
-                            || ubuntu26::CONTROL_SOCKETS
-                                .iter()
-                                .any(|entry| entry.name_sha256 == expected.name_sha256)
-                        {
-                            item.instances == 1
+                        } else if exact_unix_owners(&expected.name_sha256, ubuntu26) {
+                            (item.instances == 1
+                                || (ubuntu26
+                                    && item.name_sha256 == ubuntu26::MANAGER_SHA256
+                                    && verified_manager_count == Some(item.instances)))
                                 && owners.match_exact(
                                     item.ownership_complete,
                                     &item.owners,
@@ -892,6 +917,30 @@ fn unix_listeners_are_subset(
         .map(|item| u64::from(item.instances))
         .sum::<u64>()
         <= MAX_UNIX_LISTENERS as u64
+}
+
+fn exact_unix_owners(digest: &str, ubuntu26: bool) -> bool {
+    (ubuntu26 && digest == crate::hosted_runner::SYSTEM_BUS_NAME_SHA256)
+        || ubuntu26::CONTROL_SOCKETS
+            .iter()
+            .any(|entry| entry.name_sha256 == digest)
+}
+
+pub(crate) fn reviewed_acpi_listener(listener: &UnixListener) -> bool {
+    listener.name_sha256 == acpi::NAME_SHA256
+        && listener.name_kind == UnixNameKind::Filesystem
+        && listener.socket_type == UnixSocketType::Stream
+        && listener.instances == 1
+        && listener.ownership_complete
+        && listener.owners.len() == 2
+        && listener
+            .owners
+            .iter()
+            .any(|o| exact_root_service(o, "systemd", "/usr/lib/systemd/systemd", "/init.scope"))
+        && listener
+            .owners
+            .iter()
+            .any(|o| exact_root_service(o, "acpid", acpi::EXECUTABLE, acpi::CGROUP))
 }
 
 // systemd keeps the original stream after activation. The two root identities
@@ -943,7 +992,9 @@ enum Owners {
 
 impl Owners {
     fn pins_match(self, before: &LocalControlSnapshot, after: &LocalControlSnapshot) -> bool {
-        if !before.snapd.permits(&after.snapd) {
+        if !before.snapd.permits(&after.snapd)
+            || before.verified_manager_count != after.verified_manager_count
+        {
             return false;
         }
         let expected = &before.endpoint_pins;
@@ -1220,6 +1271,8 @@ pub fn accepted_local_control_snapshot(
         ubuntu26: accepted.ubuntu26,
         endpoint_pins: BTreeMap::new(),
         snapd: SnapdOwner::Idle,
+        unverified_acpi: false,
+        verified_manager_count: None,
         scan_status: ScanStatus::WithinBounds,
         bounds_exceeded: Vec::new(),
         unavailable_inputs: Vec::new(),
@@ -1479,6 +1532,8 @@ struct ExcludedUnixListener {
 #[derive(Debug, Clone, Eq, PartialEq)]
 struct PrivateSnapshot {
     ubuntu26: bool,
+    acpi_unreachable: bool,
+    manager_unreachable: bool,
     bounds_exceeded: BTreeSet<BoundReason>,
     unavailable_inputs: BTreeSet<UnavailableReason>,
     malformed_row_count: u64,
@@ -1492,6 +1547,8 @@ struct PrivateSnapshot {
 
 #[derive(Debug, Eq, PartialEq)]
 struct PrivateSnapshotStabilityKey<'a> {
+    acpi_unreachable: bool,
+    manager_unreachable: bool,
     bounds_exceeded: &'a BTreeSet<BoundReason>,
     unavailable_inputs: &'a BTreeSet<UnavailableReason>,
     malformed_row_count: u64,
@@ -1504,6 +1561,8 @@ struct PrivateSnapshotStabilityKey<'a> {
 impl PrivateSnapshot {
     fn security_relevant_stability_key(&self) -> PrivateSnapshotStabilityKey<'_> {
         PrivateSnapshotStabilityKey {
+            acpi_unreachable: self.acpi_unreachable,
+            manager_unreachable: self.manager_unreachable,
             bounds_exceeded: &self.bounds_exceeded,
             unavailable_inputs: &self.unavailable_inputs,
             malformed_row_count: self.malformed_row_count,
@@ -1517,6 +1576,8 @@ impl PrivateSnapshot {
     fn unavailable(reason: UnavailableReason) -> Self {
         Self {
             ubuntu26: false,
+            acpi_unreachable: false,
+            manager_unreachable: false,
             bounds_exceeded: BTreeSet::new(),
             unavailable_inputs: BTreeSet::from([reason]),
             malformed_row_count: 0,
@@ -1566,11 +1627,12 @@ pub(crate) fn observe_local_control_inventory(
     proc_root: &Path,
     socket_access: &dyn UnixSocketAccess,
     current_fence: &dyn CurrentFenceOwner,
-    ubuntu26: bool,
+    tools: &TrustedExecutableSet,
     retry: MissingOwnerRetry<'_>,
     startup_check: Option<StartupCheck>,
 ) -> LocalControlObservation {
-    let observed = observe_local_control_with(
+    let ubuntu26 = tools.uses_ubuntu26_layout();
+    let mut observed = observe_local_control_with(
         || {
             collect_private_snapshot(
                 proc_root,
@@ -1583,10 +1645,258 @@ pub(crate) fn observe_local_control_inventory(
         || thread::sleep(Duration::from_millis(STABILITY_INTERVAL_MILLISECONDS)),
         retry,
     );
+    if ubuntu26
+        && verify_complete_local_control_observation(&observed).is_ok()
+        && let Err(failure) = verify_manager_group(&mut observed.snapshot, tools, startup_check)
+    {
+        tools.record_socket_failure(failure);
+        // Leave a rejected startup count intact for the existing fixed diagnostic.
+        // Loss or replacement after capture must also fail comparisons to a live baseline.
+        if tools.manager_files.get().is_some()
+            || !observed
+                .snapshot
+                .unix_listeners
+                .iter()
+                .any(|row| row.name_sha256 == ubuntu26::MANAGER_SHA256 && row.instances > 1)
+        {
+            observed.status = ObservationStatus::Unavailable;
+            observed.snapshot.scan_status = ScanStatus::Unavailable;
+            observed.snapshot.ownership_complete = false;
+            observed
+                .snapshot
+                .unavailable_inputs
+                .push(UnavailableReason::SocketOwnership);
+        }
+    }
     if let Some(diagnostic) = local_control_failure_diagnostic(&observed, retry, startup_check) {
         let _ = writeln!(std::io::stderr().lock(), "{diagnostic}");
     }
     observed
+}
+
+#[derive(Debug, Clone, Copy, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum DriftDetail {
+    InventoryContainer,
+    InventoryTcp,
+    InventoryUnixAcpi,
+    InventoryUnixOther,
+    InventoryUnknown,
+    ReachableAcpi,
+    ReachableOther,
+    ReachableUnknown,
+}
+
+fn report_drift(diagnostic: serde_json::Value) {
+    let _ = writeln!(std::io::stderr().lock(), "{diagnostic}");
+}
+
+fn drift_diagnostic(check: StartupCheck, detail: BTreeSet<DriftDetail>) -> serde_json::Value {
+    serde_json::json!({
+        "fence_local_control_drift": {"startup_check": check, "drift_detail": detail},
+    })
+}
+
+// Only a complete snapshot already rejected by the subset check gets here.
+// Reuse its predicates on all groups so a second mismatch isn't hidden.
+fn inventory_drift_diagnostic(
+    check: StartupCheck,
+    accepted: &LocalControlSnapshot,
+    observed: &LocalControlSnapshot,
+) -> serde_json::Value {
+    let mut detail = BTreeSet::new();
+    let mut mismatches = BTreeSet::new();
+    let mut manager_count = None;
+    if !root_container_processes_are_subset(
+        &observed.root_container_processes,
+        &accepted.root_container_processes,
+    ) {
+        detail.insert(DriftDetail::InventoryContainer);
+    }
+    if !tcp_listeners_are_subset(
+        &observed.tcp_listeners,
+        &accepted.tcp_listeners,
+        Owners::Required,
+    ) {
+        detail.insert(DriftDetail::InventoryTcp);
+    }
+    let unix_subset = |rows: &[UnixListener]| {
+        unix_listeners_are_subset(
+            rows,
+            &accepted.unix_listeners,
+            Owners::Required,
+            accepted.ubuntu26,
+            observed.verified_manager_count,
+        )
+    };
+    if !unix_subset(&observed.unix_listeners) {
+        // A duplicate expected key would reject *every* individual row.
+        if contains_duplicate_unix_key(&accepted.unix_listeners) {
+            return drift_diagnostic(check, BTreeSet::from([DriftDetail::InventoryUnknown]));
+        }
+        let before = detail.len();
+        for row in &observed.unix_listeners {
+            if !unix_subset(std::slice::from_ref(row)) {
+                detail.insert(if row.name_sha256 == acpi::NAME_SHA256 {
+                    DriftDetail::InventoryUnixAcpi
+                } else {
+                    let pair = unix_mismatch(accepted, row);
+                    if pair == Some(("manager", "instance_count")) {
+                        manager_count = Some(row);
+                    }
+                    mismatches.insert(pair);
+                    DriftDetail::InventoryUnixOther
+                });
+            }
+        }
+        // Duplicate observed keys and aggregate bounds can fail the set alone.
+        if detail.len() == before {
+            return drift_diagnostic(check, BTreeSet::from([DriftDetail::InventoryUnknown]));
+        }
+    }
+    let mut diagnostic = drift_diagnostic(check, detail);
+    if (1..=MAX_UNIX_MISMATCHES).contains(&mismatches.len())
+        && !mismatches.contains(&None)
+        && !contains_duplicate_unix_key(&observed.unix_listeners)
+    {
+        let record = &mut diagnostic["fence_local_control_drift"];
+        record["unix_mismatch"] = serde_json::json!(mismatches);
+        if let Some(row) = manager_count {
+            let (binding, owner) = manager_count_detail(observed, row, matching_manager_bindings);
+            record["manager_binding"] = binding.into();
+            record["manager_owner"] = owner.into();
+        }
+    }
+    diagnostic
+}
+
+const MAX_UNIX_MISMATCHES: usize = 8;
+
+// Aggregation groups sockets with identical owner summaries. The rejected
+// snapshot also retains distinct socket identities and each holder's pin.
+fn manager_count_detail(
+    observed: &LocalControlSnapshot,
+    row: &UnixListener,
+    query: impl FnOnce(&str, &[u64]) -> Option<usize>,
+) -> (&'static str, &'static str) {
+    let unverified = ("unverified", "unverified");
+    let Some(entry) = ubuntu26::CONTROL_SOCKETS
+        .iter()
+        .find(|entry| entry.name_sha256 == row.name_sha256)
+    else {
+        return unverified;
+    };
+    let key = PublicEndpointKey::Unix(row.socket_type, row.name_kind, row.name_sha256.clone());
+    let Some(pins) = observed.endpoint_pins.get(&key) else {
+        return unverified;
+    };
+    if !observed.ubuntu26
+        || row.socket_type != UnixSocketType::Stream
+        || row.name_kind != UnixNameKind::Filesystem
+        || !(2..=MAX_UNIX_LISTENERS).contains(&pins.len())
+        || pins.len() != row.instances as usize
+        || pins.contains_key(&0)
+    {
+        return unverified;
+    }
+    let first = pins.values().next();
+    let owner = if row.owners.is_empty()
+        || pins.values().any(BTreeSet::is_empty)
+        || pins
+            .values()
+            .flatten()
+            .any(|p| p.executable_device == 0 || p.executable_inode == 0)
+    {
+        "unverified"
+    } else if !matches!(&row.owners[..], [o] if exact_root_service(o, "systemd", "/usr/lib/systemd/systemd", "/init.scope"))
+        || pins
+            .values()
+            .any(|owners| owners.len() != 1 || owners.iter().any(|pin| pin.pid != 1))
+    {
+        "mismatch"
+    } else if pins.values().any(|owners| Some(owners) != first) {
+        "unverified"
+    } else {
+        "reviewed_only"
+    };
+    let inodes: Vec<_> = pins.keys().copied().collect();
+    (manager_binding::classify(query(entry.path, &inodes)), owner)
+}
+
+// Called only for individual rejected non-ACPI rows. Never serialize the
+// observed key or owner, or name a listener based on a partial key match.
+fn unix_mismatch(
+    accepted: &LocalControlSnapshot,
+    row: &UnixListener,
+) -> Option<(&'static str, &'static str)> {
+    if !row.ownership_complete || contains_duplicate_owner_key(&row.owners) {
+        return None;
+    }
+    let Some(expected) = accepted
+        .unix_listeners
+        .iter()
+        .find(|e| same_unix_key(row, e))
+    else {
+        return Some(("unknown", "unreviewed_key"));
+    };
+    if contains_duplicate_owner_key(&expected.owners) {
+        return None;
+    }
+    let label = crate::hosted_runner::unix_listener_label(&expected.name_sha256)?;
+    let exact = exact_unix_owners(&expected.name_sha256, accepted.ubuntu26);
+    let snap = snapd_socket(&expected.name_sha256);
+    let rule = if row.instances == 0
+        || row.instances as usize > MAX_UNIX_LISTENERS
+        || ((exact || snap) && row.instances != 1)
+    {
+        "instance_count"
+    } else if !row.runner_reachable {
+        "unreachable"
+    } else if snap || expected.name_sha256 == UUIDD_SOCKET_NAME_SHA256 {
+        "activation_rule"
+    } else if exact
+        && row.owners.len() < expected.owners.len()
+        && row.owners.iter().all(|o| expected.owners.contains(o))
+    {
+        "missing_required_owner"
+    } else if row.owners.len() > expected.owners.len()
+        && expected.owners.iter().all(|o| row.owners.contains(o))
+    {
+        "unexpected_owner"
+    } else {
+        "owner_set_mismatch"
+    };
+    Some((label, rule))
+}
+
+pub(crate) fn report_reachable_drift(observed: &LocalControlObservation, ubuntu26: bool) {
+    report_drift(drift_diagnostic(
+        StartupCheck::PostLockdownBaseline,
+        reachable_drift_detail(observed, ubuntu26),
+    ));
+}
+
+fn reachable_drift_detail(
+    observed: &LocalControlObservation,
+    ubuntu26: bool,
+) -> BTreeSet<DriftDetail> {
+    // The seal guard fails even on an incomplete scan. Don't attribute that failure.
+    if verify_complete_local_control_observation(observed).is_err() {
+        return BTreeSet::from([DriftDetail::ReachableUnknown]);
+    }
+    observed
+        .snapshot
+        .unix_listeners
+        .iter()
+        .filter(|row| requires_block_seal(&row.name_sha256, ubuntu26))
+        .map(|row| {
+            if row.name_sha256 == acpi::NAME_SHA256 {
+                DriftDetail::ReachableAcpi
+            } else {
+                DriftDetail::ReachableOther
+            }
+        })
+        .collect()
 }
 
 fn local_control_failure_diagnostic(
@@ -1624,6 +1934,9 @@ fn ownership_detail(
     let mut detail = BTreeSet::new();
     if snapshot.snapd == SnapdOwner::Unverified {
         detail.insert(OwnershipDetail::SnapdPinConflict);
+    }
+    if snapshot.unverified_acpi {
+        detail.insert(OwnershipDetail::UnixSocketCheckFailed);
     }
     for listener in &snapshot.unix_listeners {
         if !unix_listener_identities_reviewed(listener) {
@@ -1716,7 +2029,12 @@ impl MissingOwnerRetry<'_> {
         };
         match self {
             Self::Never => false,
-            _ if snapshot.snapd == SnapdOwner::Unverified || !missing_owner_only() => false,
+            _ if snapshot.snapd == SnapdOwner::Unverified
+                || snapshot.unverified_acpi
+                || !missing_owner_only() =>
+            {
+                false
+            }
             Self::Reviewed(expected) => reviewed_inventory_subset(expected, snapshot, owners),
             Self::AfterLockdown(policy, initial) => {
                 reviewed_inventory_subset(initial, snapshot, owners)
@@ -1852,16 +2170,25 @@ fn collect_private_snapshot(
         .map(|listener| listener.inode)
         .chain(all_tcp.iter().map(|listener| listener.inode))
         .collect::<BTreeSet<_>>();
-    let snapd_inodes = unix
+    let shared_inodes = unix
         .iter()
-        .filter(|socket| {
-            socket.socket_type == UnixSocketType::Stream
-                && socket.name_kind == UnixNameKind::Filesystem
-                && snapd_socket(&socket.name_sha256)
+        .filter_map(|socket| {
+            if socket.socket_type != UnixSocketType::Stream
+                || socket.name_kind != UnixNameKind::Filesystem
+            {
+                return None;
+            }
+            let service = if snapd_socket(&socket.name_sha256) {
+                SharedService::Snapd
+            } else if socket.name_sha256 == acpi::NAME_SHA256 {
+                SharedService::Acpi
+            } else {
+                return None;
+            };
+            Some((socket.inode, service))
         })
-        .map(|socket| socket.inode)
         .collect();
-    let scan = scan_processes(proc_root, &relevant_inodes, &snapd_inodes, ubuntu26);
+    let scan = scan_processes(proc_root, &relevant_inodes, &shared_inodes, ubuntu26);
     unavailable.extend(scan.unavailable_inputs.iter().copied());
     bounds.extend(scan.bounds_exceeded);
 
@@ -1869,6 +2196,8 @@ fn collect_private_snapshot(
     let mut inaccessible_root_filesystem_listener_count = 0_u64;
     let mut excluded_unix_listeners = Vec::new();
     let mut unix_listeners = Vec::new();
+    let mut acpi_unreachable = false;
+    let mut manager_unreachable = None;
     let mut filesystem_probe_candidates = 0_usize;
     for row in unix {
         let (owners, owners_truncated) = bounded_owners(&scan.owners, row.inode, &mut bounds);
@@ -1881,7 +2210,12 @@ fn collect_private_snapshot(
         let ownership_complete =
             owner_enumeration_complete && owners.iter().all(|owner| owner.identity_complete);
         let has_root_owner = owners.iter().any(|owner| owner.key.uid == 0);
-        if exclusively_current_fence_owned(owner_enumeration_complete, &owners, current_fence) {
+        let acpi = row.name_sha256 == acpi::NAME_SHA256;
+        let manager = ubuntu26 && row.name_sha256 == ubuntu26::MANAGER_SHA256;
+        let retained = acpi || manager;
+        if !retained
+            && exclusively_current_fence_owned(owner_enumeration_complete, &owners, current_fence)
+        {
             continue;
         }
         if row.name_kind == UnixNameKind::Abstract {
@@ -1920,11 +2254,12 @@ fn collect_private_snapshot(
         }
 
         let identity = socket_access.identity(row.raw_name.as_os_str());
-        let root_control_candidate = filesystem_root_control_candidate(
-            has_root_owner,
-            scan.unresolved_root_inodes.contains(&row.inode),
-            identity,
-        );
+        let root_control_candidate = retained
+            || filesystem_root_control_candidate(
+                has_root_owner,
+                scan.unresolved_root_inodes.contains(&row.inode),
+                identity,
+            );
         if !root_control_candidate {
             continue;
         }
@@ -1932,20 +2267,47 @@ fn collect_private_snapshot(
             continue;
         }
         let access = socket_access.inspect(row.raw_name.as_os_str());
-        match access {
-            FilesystemSocketAccess::Reachable { .. } => {
-                if root_control_candidate {
-                    unix_listeners.push(PrivateUnixListener {
-                        socket_inode: row.inode,
-                        socket_type: row.socket_type,
-                        name_kind: row.name_kind,
-                        name_sha256: row.name_sha256,
-                        owners,
-                        ownership_complete,
-                    });
-                }
+        if retained {
+            if identity != (FilesystemSocketIdentity::Present { owner_uid: 0 })
+                || !matches!(
+                    access,
+                    FilesystemSocketAccess::Reachable { owner_uid: 0 }
+                        | FilesystemSocketAccess::Unreachable { owner_uid: 0 }
+                )
+            {
+                unresolved_unix_listener_count = unresolved_unix_listener_count.saturating_add(1);
+                break;
             }
-            FilesystemSocketAccess::Unreachable { .. } | FilesystemSocketAccess::Absent => {
+            let hidden = matches!(access, FilesystemSocketAccess::Unreachable { .. });
+            if manager
+                && manager_unreachable
+                    .replace(hidden)
+                    .is_some_and(|v| v != hidden)
+            {
+                unresolved_unix_listener_count += 1;
+                break;
+            }
+            if hidden {
+                acpi_unreachable |= acpi;
+                inaccessible_root_filesystem_listener_count =
+                    inaccessible_root_filesystem_listener_count.saturating_add(1);
+            }
+        }
+        // Retain ACPI and the manager in both private samples after restriction.
+        // Only the public inventory drops it, after owner and pin checks.
+        match (retained, access) {
+            (_, FilesystemSocketAccess::Reachable { .. })
+            | (true, FilesystemSocketAccess::Unreachable { .. }) => {
+                unix_listeners.push(PrivateUnixListener {
+                    socket_inode: row.inode,
+                    socket_type: row.socket_type,
+                    name_kind: row.name_kind,
+                    name_sha256: row.name_sha256,
+                    owners,
+                    ownership_complete,
+                });
+            }
+            (_, FilesystemSocketAccess::Unreachable { .. } | FilesystemSocketAccess::Absent) => {
                 if root_control_candidate {
                     inaccessible_root_filesystem_listener_count =
                         inaccessible_root_filesystem_listener_count.saturating_add(1);
@@ -1962,7 +2324,7 @@ fn collect_private_snapshot(
                     root_control_candidate,
                 ));
             }
-            FilesystemSocketAccess::Unavailable => {
+            (_, FilesystemSocketAccess::Unavailable) => {
                 unresolved_unix_listener_count = unresolved_unix_listener_count.saturating_add(1);
                 excluded_unix_listeners.push(excluded_unix_listener(
                     &row,
@@ -2024,6 +2386,8 @@ fn collect_private_snapshot(
 
     PrivateSnapshot {
         ubuntu26,
+        acpi_unreachable,
+        manager_unreachable: manager_unreachable.unwrap_or(false),
         bounds_exceeded: bounds,
         unavailable_inputs: unavailable,
         malformed_row_count,
@@ -2147,10 +2511,16 @@ struct ProcessScan {
     unavailable_inputs: BTreeSet<UnavailableReason>,
 }
 
+#[derive(Clone, Copy)]
+enum SharedService {
+    Snapd,
+    Acpi,
+}
+
 fn scan_processes(
     proc_root: &Path,
     relevant_inodes: &BTreeSet<u64>,
-    snapd_inodes: &BTreeSet<u64>,
+    shared_inodes: &BTreeMap<u64, SharedService>,
     ubuntu26: bool,
 ) -> ProcessScan {
     let mut scan = ProcessScan::default();
@@ -2275,14 +2645,17 @@ fn scan_processes(
             cgroup_fingerprint: before_cgroup.fingerprint.clone(),
         };
         let pin = before.pin(pid);
-        let mut activation_executable = None;
         for inode in socket_inodes {
             let mut socket_key = key.clone();
-            if snapd_inodes.contains(&inode) {
-                let executable = activation_executable.get_or_insert_with(|| {
-                    snapd_owner_executable(&process_root, &pin, &key, packaged_service_identity)
-                });
-                socket_key.canonical_executable = executable.to_string();
+            if let Some(&service) = shared_inodes.get(&inode) {
+                socket_key.canonical_executable = shared_owner_executable(
+                    service,
+                    &process_root,
+                    &pin,
+                    &key,
+                    packaged_service_identity,
+                )
+                .to_string();
             }
             let identity_complete =
                 cgroup_reviewed && socket_key.canonical_executable != UNREVIEWED_EXECUTABLE_PATH;
@@ -2465,21 +2838,30 @@ fn observe_process(
     })
 }
 
-// This stronger executable check applies only to holders of the two snapd
-// listener inodes. Every other file descriptor uses the original classifier.
-fn snapd_owner_executable(
+// Classify holders of each reviewed socket independently. A daemon that also
+// holds an unrelated listener gets no special treatment on that descriptor.
+fn shared_owner_executable(
+    service: SharedService,
     process_root: &Path,
     pin: &ProcessPin,
     owner: &PrivateOwnerKey,
     package_identity: impl FnOnce(&Path) -> Option<(u64, u64)>,
 ) -> &'static str {
     let expected = match (
+        service,
         owner.uid,
         owner.executable_basename.as_str(),
         owner.unified_cgroup.as_str(),
     ) {
-        (0, "systemd", "/init.scope") if pin.pid == 1 => "/usr/lib/systemd/systemd",
-        (0, "snapd", unit) if unit == SNAPD.cgroup => SNAPD.executable,
+        (_, 0, "systemd", "/init.scope")
+            if pin.pid == 1 && owner.canonical_executable == "/usr/lib/systemd/systemd" =>
+        {
+            "/usr/lib/systemd/systemd"
+        }
+        (SharedService::Snapd, 0, "snapd", unit) if pin.pid > 1 && unit == SNAPD.cgroup => {
+            SNAPD.executable
+        }
+        (SharedService::Acpi, 0, "acpid", acpi::CGROUP) if pin.pid > 1 => acpi::EXECUTABLE,
         _ => return UNREVIEWED_EXECUTABLE_PATH,
     };
     let expected_path = Path::new(expected);
@@ -2602,6 +2984,720 @@ fn acquisition_io(error: std::io::Error) -> AcquisitionError {
     } else {
         AcquisitionError::Unavailable
     }
+}
+
+// Linux x86-64 only. No modules or shell. The helper keeps only O_PATH
+// backings while the resident copies them. PID, code and syscall numbers
+// are fixed. Descriptor numbers and identities travel over a private pair.
+const MANAGER_PINS: &str = r#"
+alarm 2;
+sub reject { syswrite(STDOUT, $_[0]); exit 1; }
+sub denied { $_[0] == 1 || $_[0] == 13 } # EPERM or EACCES
+my $n = sysread(STDIN, my $request, 4096);
+reject('?') unless $n && $n < 4096 && $request =~ /\n\z/;
+my $pidfd = syscall(434, $owner, 0); # pidfd_open
+reject(denied($!) ? 'P' : 'p') if $pidfd < 0;
+reject('?') unless $pidfd >= 3;
+my $reply = '';
+for (split /\n/, $request) {
+    reject('?') unless /\A([0-9]+) ([0-9]+) ([0-9]+)\z/;
+    my ($fd, $dev, $ino) = (0 + $1, $2, $3);
+    my $listener = syscall(438, $pidfd, $fd, 0); # pidfd_getfd
+    reject(denied($!) ? 'L' : 'l') if $listener < 0;
+    reject('?') unless $listener >= 3;
+    my @s = stat("/proc/self/fd/$listener");
+    unless (@s && -S _ && $s[0] eq $dev && $s[1] eq $ino) {
+        syscall(3, 0 + $listener);
+        reject(@s ? 'D' : 'S');
+    }
+    my $file = syscall(16, 0 + $listener, 0x89e0, 0); # ioctl SIOCUNIXFILE
+    my $error = 0 + $!;
+    my $closed = syscall(3, 0 + $listener);
+    reject(denied($error) ? 'B' : 'b') if $file < 0;
+    reject('?') unless $closed == 0 && $file >= 3;
+    $reply .= pack("L<", $file);
+}
+reject('?') unless syscall(3, $pidfd) == 0;
+exit 1 unless syswrite(STDOUT, $reply) == length($reply);
+exit 1 unless sysread(STDIN, my $ack, 2) == 1;
+exit($ack eq '1' ? 0 : 1);
+"#;
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum HelperFailure {
+    ExecutableUnverified,
+    DescriptorScanFailed,
+    DescriptorChanged,
+    SpawnFailed,
+    Timeout,
+    ProtocolError,
+    ProcessHandleDenied,
+    ProcessHandleFailed,
+    ListenerHandleDenied,
+    ListenerHandleFailed,
+    BackingHandleDenied,
+    BackingHandleFailed,
+    BackingCopyFailed,
+}
+
+impl HelperFailure {
+    // Only single-byte failure records are meaningful. A complete pin reply
+    // contains at least two four-byte descriptors.
+    fn from_reply(reply: &[u8]) -> Self {
+        match reply {
+            b"P" => Self::ProcessHandleDenied,
+            b"p" => Self::ProcessHandleFailed,
+            b"L" => Self::ListenerHandleDenied,
+            b"l" => Self::ListenerHandleFailed,
+            b"B" => Self::BackingHandleDenied,
+            b"b" => Self::BackingHandleFailed,
+            b"D" => Self::DescriptorChanged,
+            b"S" => Self::DescriptorScanFailed,
+            _ => Self::ProtocolError,
+        }
+    }
+
+    fn channel(error: std::io::Error) -> Self {
+        match error.kind() {
+            ErrorKind::TimedOut | ErrorKind::WouldBlock => Self::Timeout,
+            _ => Self::ProtocolError,
+        }
+    }
+}
+
+fn pin_manager_files(
+    tools: &TrustedExecutableSet,
+    inodes: &BTreeSet<u64>,
+) -> Result<BTreeMap<u64, File>, HelperFailure> {
+    let mut cmd = tools
+        .manager_pin_command()
+        .map_err(|_| HelperFailure::ExecutableUnverified)?;
+    cmd.args(["-e", "my $owner = 1;", "-e", MANAGER_PINS]);
+    manager_files_from(&mut cmd, 1, inodes)
+}
+
+fn manager_files_from(
+    cmd: &mut std::process::Command,
+    owner: u32,
+    inodes: &BTreeSet<u64>,
+) -> Result<BTreeMap<u64, File>, HelperFailure> {
+    use HelperFailure::{
+        BackingCopyFailed, DescriptorChanged, DescriptorScanFailed, ProtocolError, SpawnFailed,
+        Timeout,
+    };
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixDatagram;
+    use std::process::Stdio;
+    if !cfg!(all(target_arch = "x86_64", target_pointer_width = "64"))
+        || !(2..=MAX_UNIX_LISTENERS).contains(&inodes.len())
+        || inodes.contains(&0)
+    {
+        return Err(ProtocolError);
+    }
+    let deadline = Instant::now() + SOCKET_PROBE_TIMEOUT;
+    let remaining = || {
+        deadline
+            .checked_duration_since(Instant::now())
+            .ok_or(Timeout)
+    };
+    let dir = PathBuf::from(format!("/proc/{owner}/fd"));
+    let mut source = BTreeMap::new();
+    let entries = fs::read_dir(&dir).map_err(|_| DescriptorScanFailed)?;
+    for (index, entry) in entries.enumerate() {
+        remaining()?;
+        if index >= MAX_FILE_DESCRIPTORS_PER_PROCESS {
+            return Err(DescriptorScanFailed);
+        }
+        let entry = entry.map_err(|_| DescriptorScanFailed)?;
+        let target = fs::read_link(entry.path()).map_err(|_| DescriptorScanFailed)?;
+        if let Some(ino) = socket_inode_from_target(target.as_os_str())
+            && inodes.contains(&ino)
+        {
+            let fd = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok())
+                .ok_or(DescriptorScanFailed)?;
+            let meta = fs::metadata(entry.path()).map_err(|_| DescriptorScanFailed)?;
+            if !meta.file_type().is_socket() || meta.ino() != ino {
+                return Err(DescriptorChanged);
+            }
+            source.entry(ino).or_insert((fd, meta.dev()));
+        }
+    }
+    if source.len() != inodes.len() {
+        return Err(DescriptorScanFailed);
+    }
+    let mut request = Vec::new();
+    for (ino, (fd, dev)) in &source {
+        writeln!(request, "{fd} {dev} {ino}").map_err(|_| ProtocolError)?;
+    }
+    let (local, remote) = UnixDatagram::pair().map_err(HelperFailure::channel)?;
+    let mut child = cmd
+        .stdin(OwnedFd::from(
+            remote.try_clone().map_err(HelperFailure::channel)?,
+        ))
+        .stdout(OwnedFd::from(remote))
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| SpawnFailed)?;
+    let pins = (|| {
+        let send = |bytes: &[u8]| {
+            local
+                .set_write_timeout(Some(remaining()?))
+                .map_err(HelperFailure::channel)?;
+            if local.send(bytes).map_err(HelperFailure::channel)? != bytes.len() {
+                return Err(ProtocolError);
+            }
+            Ok(())
+        };
+        send(&request)?;
+        local
+            .set_read_timeout(Some(remaining()?))
+            .map_err(HelperFailure::channel)?;
+        let mut reply = [0; 4 * MAX_UNIX_LISTENERS + 1];
+        let size = local.recv(&mut reply).map_err(HelperFailure::channel)?;
+        if size != 4 * source.len() {
+            return Err(HelperFailure::from_reply(&reply[..size]));
+        }
+        let mut pins = BTreeMap::new();
+        for ((ino, (original, dev)), bytes) in
+            source.into_iter().zip(reply[..size].as_chunks::<4>().0)
+        {
+            let fd = u32::from_le_bytes(*bytes);
+            if fd < 3 {
+                return Err(ProtocolError);
+            }
+            // Follow only this child's procfd to keep the identical object
+            // even when there is no directory entry left for it.
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_PATH | libc::O_CLOEXEC)
+                .open(format!("/proc/{}/fd/{fd}", child.id()))
+                .map_err(|_| BackingCopyFailed)?;
+            let after =
+                fs::metadata(dir.join(original.to_string())).map_err(|_| DescriptorScanFailed)?;
+            if !after.file_type().is_socket() || (after.dev(), after.ino()) != (dev, ino) {
+                return Err(DescriptorChanged);
+            }
+            if !file
+                .metadata()
+                .map_err(|_| BackingCopyFailed)?
+                .file_type()
+                .is_socket()
+            {
+                return Err(BackingCopyFailed);
+            }
+            pins.insert(ino, file);
+        }
+        send(b"1")?;
+        loop {
+            remaining()?;
+            if let Some(status) = child.try_wait().map_err(|_| ProtocolError)? {
+                return status.success().then_some(pins).ok_or(ProtocolError);
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    })();
+    if pins.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    pins
+}
+
+#[test]
+fn manager_helper_rejects_incomplete_or_unknown_failures() {
+    use HelperFailure::{DescriptorChanged, DescriptorScanFailed, ProtocolError, Timeout};
+
+    assert_eq!(HelperFailure::from_reply(b"D"), DescriptorChanged);
+    assert_eq!(HelperFailure::from_reply(b"S"), DescriptorScanFailed);
+    for reply in [b"".as_slice(), b"?", b"X", b"LL", b"B\0\0\0"] {
+        assert_eq!(HelperFailure::from_reply(reply), ProtocolError);
+    }
+    for kind in [ErrorKind::WouldBlock, ErrorKind::TimedOut] {
+        assert_eq!(HelperFailure::channel(kind.into()), Timeout);
+    }
+    assert_eq!(
+        HelperFailure::channel(ErrorKind::BrokenPipe.into()),
+        ProtocolError
+    );
+}
+
+#[cfg(test)]
+fn fixture_pin_command(tools: &TrustedExecutableSet) -> std::process::Command {
+    let mut cmd = tools.manager_pin_command().unwrap();
+    cmd.args(["-e", "my $owner = getppid();", "-e", MANAGER_PINS]);
+    cmd
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_manager_files(
+    tools: &TrustedExecutableSet,
+    path: &str,
+    listeners: [&std::os::unix::net::UnixListener; 2],
+) -> ManagerFiles {
+    use std::os::fd::AsRawFd;
+    let inodes = listeners
+        .iter()
+        .map(|s| {
+            fs::metadata(format!("/proc/self/fd/{}", s.as_raw_fd()))
+                .unwrap()
+                .ino()
+        })
+        .collect();
+    let bindings = kernel_bindings(path, &inodes).unwrap();
+    let owner = ProcessPin {
+        pid: std::process::id(),
+        start_time_ticks: 1,
+        executable_device: 1,
+        executable_inode: 2,
+    };
+    let files = manager_files_from(&mut fixture_pin_command(tools), owner.pid, &inodes).unwrap();
+    ManagerFiles::from_files(&owner, bindings, files, fs::metadata(path).unwrap()).unwrap()
+}
+
+#[test]
+#[ignore = "requires a disposable privileged Ubuntu 26.04 runner"]
+fn manager_adapter_pins_rebound_fixture() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::os::unix::net::UnixListener;
+
+    let tools = TrustedExecutableSet::capture_reviewed_hosted().unwrap();
+    let mut cmd = fixture_pin_command(&tools);
+    let dir = format!("/dev/shm/fence-manager-{}", std::process::id());
+    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let path = format!("{dir}/socket");
+    let inode = |s: &UnixListener| {
+        fs::metadata(format!("/proc/self/fd/{}", s.as_raw_fd()))
+            .unwrap()
+            .ino()
+    };
+    let old = UnixListener::bind(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+    let alias = format!("{dir}/alias");
+    fs::hard_link(&path, &alias).unwrap();
+    let old_file = fs::metadata(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    let current = UnixListener::bind(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+    let current_file = fs::metadata(&path).unwrap();
+    let ids = BTreeSet::from([inode(&old), inode(&current)]);
+    let bindings = kernel_bindings(&path, &ids).unwrap();
+    let owner = ProcessPin {
+        pid: std::process::id(),
+        start_time_ticks: 1,
+        executable_device: 1,
+        executable_inode: 2,
+    };
+    let pins = manager_files_from(&mut cmd, std::process::id(), &ids).unwrap();
+    // Inject errors into the same helper, targeting only this fixture's sockets.
+    use HelperFailure::*;
+    for (call, denied, failed) in [
+        (434, ProcessHandleDenied, ProcessHandleFailed),
+        (438, ListenerHandleDenied, ListenerHandleFailed),
+        (16, BackingHandleDenied, BackingHandleFailed),
+    ] {
+        for (errno, expected) in [
+            (libc::EPERM, denied),
+            (libc::EACCES, denied),
+            (libc::EIO, failed),
+        ] {
+            let mut injected = tools.manager_pin_command().unwrap();
+            let prefix = format!("syscall({call},");
+            let (before, args) = MANAGER_PINS.split_once(&prefix).unwrap();
+            let (_, after) = args.split_once(')').unwrap();
+            assert!(!after.contains(&prefix));
+            let helper = format!("{before}do {{ $! = {errno}; -1 }}{after}");
+            injected.args(["-e", "my $owner = getppid();", "-e", &helper]);
+            let failure = manager_files_from(&mut injected, owner.pid, &ids)
+                .err()
+                .unwrap();
+            assert_eq!(failure, expected);
+            if failure == ListenerHandleDenied {
+                tools.record_socket_failure(SocketFailure::ManagerHelper(failure));
+            }
+        }
+    }
+    let proof = |bindings| {
+        let copies = pins
+            .iter()
+            .map(|(id, f)| (*id, f.try_clone().unwrap()))
+            .collect();
+        ManagerFiles::from_files(&owner, bindings, copies, fs::metadata(&path).unwrap())
+    };
+    let error = proof(bindings.clone()).unwrap_err();
+    assert_eq!(error, FileFailure::ExtraLinked);
+    tools.record_socket_failure(SocketFailure::ManagerFiles(error));
+    // A later error must not overwrite the first diagnostic or change the proof.
+    assert_eq!(
+        serde_json::to_value(tools.socket_failure.get()).unwrap(),
+        serde_json::json!({"socket_check":"manager_helper","socket_detail":"listener_handle_denied"})
+    );
+    fs::remove_file(alias).unwrap();
+    assert!(proof(bindings.clone()).is_ok());
+    assert!(kernel_bindings(&path, &ids).unwrap() == bindings);
+    let mut invalid = bindings.clone();
+    invalid.get_mut(&inode(&old)).unwrap().cookie = bindings[&inode(&current)].cookie;
+    assert_eq!(proof(invalid).unwrap_err(), FileFailure::CookieInvalid);
+    let mut invalid = bindings.clone();
+    invalid.get_mut(&inode(&old)).unwrap().inode = bindings[&inode(&current)].inode;
+    assert_eq!(
+        proof(invalid).unwrap_err(),
+        FileFailure::BackingIdentityMismatch
+    );
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        proof(bindings.clone()).unwrap_err(),
+        FileFailure::BackingModeMismatch
+    );
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+    for (listener, expected, links) in [(&old, old_file, 0), (&current, current_file, 1)] {
+        let meta = pins[&inode(listener)].metadata().unwrap();
+        assert!((meta.dev(), meta.ino(), meta.nlink()) == (expected.dev(), expected.ino(), links));
+    }
+    drop(old);
+    assert_eq!(
+        manager_files_from(&mut cmd, owner.pid, &ids).err(),
+        Some(DescriptorScanFailed)
+    );
+    fs::remove_file(path).unwrap();
+    fs::remove_dir(dir).unwrap();
+}
+
+// A kernel cookie identifies the listener across scans. UNIX_DIAG_VFS alone
+// cannot pin its backing file. Match it to a full-width, retained O_PATH file.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+struct Binding {
+    cookie: u64,
+    inode: u32,
+    device: u64,
+}
+
+pub(crate) struct ManagerFiles {
+    bindings: BTreeMap<u64, Binding>,
+    owner: ProcessPin,
+    pub(crate) visible: File,
+    pub(crate) extras: Vec<File>,
+}
+
+impl std::fmt::Debug for ManagerFiles {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ManagerFiles")
+    }
+}
+
+fn manager_members<'a>(
+    snapshot: &'a LocalControlSnapshot,
+    row: &UnixListener,
+) -> Option<(&'a ProcessPin, BTreeSet<u64>)> {
+    if !snapshot.ubuntu26
+        || row.name_sha256 != ubuntu26::MANAGER_SHA256
+        || row.socket_type != UnixSocketType::Stream
+        || row.name_kind != UnixNameKind::Filesystem
+        || !row.ownership_complete
+        || !matches!(&row.owners[..], [o] if exact_root_service(o, "systemd", "/usr/lib/systemd/systemd", "/init.scope"))
+    {
+        return None;
+    }
+    let key = PublicEndpointKey::Unix(row.socket_type, row.name_kind, row.name_sha256.clone());
+    let members = snapshot.endpoint_pins.get(&key)?;
+    let owner = members.values().next()?.first()?;
+    (owner.pid == 1
+        && owner.executable_device != 0
+        && owner.executable_inode != 0
+        && members.len() == row.instances as usize
+        && members.len() <= MAX_UNIX_LISTENERS
+        && !members.contains_key(&0)
+        && members
+            .values()
+            .all(|p| p.len() == 1 && p.first() == Some(owner)))
+    .then(|| (owner, members.keys().copied().collect()))
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum InventoryFailure {
+    MembersUnverified,
+    OwnerChanged,
+    ListenersChanged,
+    UnexpectedGroup,
+    BindingUnavailable,
+    BindingChanged,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum FileFailure {
+    VisibleFileUnverified,
+    BackingUnavailable,
+    BackingIdentityMismatch,
+    BackingOwnerMismatch,
+    BackingModeMismatch,
+    ExtraLinked,
+    CookieInvalid,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SealFailure {
+    Layout,
+    Namespace,
+    VisibleFile,
+    ExtraFile,
+    Mount,
+    Mode,
+    Acl,
+    RunnerAccess,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+#[serde(
+    tag = "socket_check",
+    content = "socket_detail",
+    rename_all = "snake_case"
+)]
+pub(crate) enum SocketFailure {
+    ManagerInventory(InventoryFailure),
+    ManagerHelper(HelperFailure),
+    ManagerFiles(FileFailure),
+    ManagerOriginal(SealFailure),
+    ManagerRestrict(SealFailure),
+    ManagerSealed(SealFailure),
+    SocketsOriginal(SealFailure),
+    SocketsRestrict(SealFailure),
+    SocketsSealed(SealFailure),
+}
+
+impl TrustedExecutableSet {
+    pub(crate) fn record_socket_failure(&self, failure: SocketFailure) {
+        if self.socket_failure.set(failure).is_ok() {
+            let diagnostic = serde_json::json!({ "fence_socket_failure": failure });
+            let _ = writeln!(std::io::stderr().lock(), "{diagnostic}");
+        }
+    }
+}
+
+impl ManagerFiles {
+    fn capture(
+        tools: &TrustedExecutableSet,
+        owner: &ProcessPin,
+        inodes: &BTreeSet<u64>,
+    ) -> Result<Self, SocketFailure> {
+        use SocketFailure::{ManagerHelper, ManagerInventory};
+        let path = ubuntu26::MANAGER_PATH;
+        let bindings = kernel_bindings(path, inodes)
+            .ok_or(ManagerInventory(InventoryFailure::BindingUnavailable))?;
+        let files = pin_manager_files(tools, inodes).map_err(ManagerHelper)?;
+        if !files.keys().eq(bindings.keys()) {
+            return Err(SocketFailure::ManagerFiles(
+                FileFailure::BackingIdentityMismatch,
+            ));
+        }
+        verify_bindings(&bindings, kernel_bindings(path, inodes)).map_err(ManagerInventory)?;
+        let named = fs::symlink_metadata(path)
+            .map_err(|_| SocketFailure::ManagerFiles(FileFailure::VisibleFileUnverified))?;
+        Self::from_files(owner, bindings, files, named).map_err(SocketFailure::ManagerFiles)
+    }
+
+    fn from_files(
+        owner: &ProcessPin,
+        bindings: BTreeMap<u64, Binding>,
+        files: BTreeMap<u64, File>,
+        named: fs::Metadata,
+    ) -> Result<Self, FileFailure> {
+        if !(2..=MAX_UNIX_LISTENERS).contains(&files.len()) || !files.keys().eq(bindings.keys()) {
+            return Err(FileFailure::BackingIdentityMismatch);
+        }
+        if !named.file_type().is_socket() || named.nlink() != 1 {
+            return Err(FileFailure::VisibleFileUnverified);
+        }
+        let mut visible = None;
+        let mut extras = Vec::new();
+        let mut identities = BTreeSet::new();
+        let mut cookies = BTreeSet::new();
+        for (id, file) in files {
+            let binding = bindings
+                .get(&id)
+                .ok_or(FileFailure::BackingIdentityMismatch)?;
+            let meta = file
+                .metadata()
+                .map_err(|_| FileFailure::BackingUnavailable)?;
+            if !meta.file_type().is_socket() {
+                return Err(FileFailure::BackingIdentityMismatch);
+            }
+            if meta.uid() != 0 || meta.gid() != 0 {
+                return Err(FileFailure::BackingOwnerMismatch);
+            }
+            if meta.mode() & 0o7777 != 0o666 {
+                return Err(FileFailure::BackingModeMismatch);
+            }
+            if meta.dev() != named.dev()
+                || meta.dev() != binding.device
+                || meta.ino() != u64::from(binding.inode)
+                || !identities.insert(meta.ino())
+            {
+                return Err(FileFailure::BackingIdentityMismatch);
+            }
+            if !cookies.insert(binding.cookie) || matches!(binding.cookie, 0 | u64::MAX) {
+                return Err(FileFailure::CookieInvalid);
+            }
+            if meta.ino() == named.ino() && meta.nlink() == 1 {
+                visible = Some(file);
+            } else if meta.nlink() == 0 {
+                extras.push(file);
+            } else {
+                return Err(FileFailure::ExtraLinked);
+            }
+        }
+        Ok(Self {
+            owner: owner.clone(),
+            bindings,
+            visible: visible.ok_or(FileFailure::VisibleFileUnverified)?,
+            extras,
+        })
+    }
+}
+
+fn verify_bindings(
+    pinned: &BTreeMap<u64, Binding>,
+    live: Option<BTreeMap<u64, Binding>>,
+) -> Result<(), InventoryFailure> {
+    if live.as_ref().ok_or(InventoryFailure::BindingUnavailable)? != pinned {
+        return Err(InventoryFailure::BindingChanged);
+    }
+    Ok(())
+}
+
+// Run only after two complete, matching samples. Never replace a captured
+// group, borrow a listener after startup, or consult the diagnostic strings.
+fn verify_manager_group(
+    snapshot: &mut LocalControlSnapshot,
+    tools: &TrustedExecutableSet,
+    check: Option<StartupCheck>,
+) -> Result<(), SocketFailure> {
+    use SocketFailure::ManagerInventory;
+    let mut rows = snapshot
+        .unix_listeners
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.name_sha256 == ubuntu26::MANAGER_SHA256);
+    let Some((index, row)) = rows.next() else {
+        return if tools.manager_files.get().is_none() {
+            Ok(())
+        } else {
+            Err(ManagerInventory(InventoryFailure::ListenersChanged))
+        };
+    };
+    if rows.next().is_some() {
+        return Err(ManagerInventory(InventoryFailure::MembersUnverified));
+    }
+    let (owner, inodes) = manager_members(snapshot, row)
+        .ok_or(ManagerInventory(InventoryFailure::MembersUnverified))?;
+    if let Some(files) = tools.manager_files.get() {
+        if owner != &files.owner {
+            return Err(ManagerInventory(InventoryFailure::OwnerChanged));
+        }
+        if !files.bindings.keys().eq(inodes.iter()) {
+            return Err(ManagerInventory(InventoryFailure::ListenersChanged));
+        }
+        verify_bindings(
+            &files.bindings,
+            kernel_bindings(ubuntu26::MANAGER_PATH, &inodes),
+        )
+        .map_err(ManagerInventory)?;
+    } else if inodes.len() > 1 {
+        if !row.runner_reachable
+            || !matches!(
+                check,
+                Some(StartupCheck::InitialInventory | StartupCheck::InitialHost)
+            )
+        {
+            return Err(ManagerInventory(InventoryFailure::UnexpectedGroup));
+        }
+        tools
+            .manager_files
+            .set(ManagerFiles::capture(tools, owner, &inodes)?)
+            .map_err(|_| ManagerInventory(InventoryFailure::UnexpectedGroup))?;
+    }
+    if inodes.len() > 1 {
+        snapshot.verified_manager_count = Some(row.instances);
+    }
+    if !row.runner_reachable {
+        snapshot.unix_listeners.remove(index);
+    }
+    Ok(())
+}
+
+fn matching_manager_bindings(path: &str, inodes: &[u64]) -> Option<usize> {
+    if !(2..=MAX_UNIX_LISTENERS).contains(&inodes.len()) {
+        return None;
+    }
+    let deadline = Instant::now() + SOCKET_PROBE_TIMEOUT;
+    let pin = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+        .open(path)
+        .ok()?;
+    let identity = |m: fs::Metadata| {
+        (m.file_type().is_socket() && m.nlink() == 1 && m.ino() != 0)
+            .then_some((u32::try_from(m.ino()).ok()?, m.dev()))
+    };
+    let visible = identity(pin.metadata().ok()?)?;
+    let ids: BTreeSet<_> = inodes.iter().copied().collect();
+    if ids.len() != inodes.len() {
+        return None;
+    }
+    let matches = kernel_bindings(path, &ids)?
+        .values()
+        .filter(|v| (v.inode, v.device) == visible)
+        .count();
+    (identity(fs::symlink_metadata(path).ok()?)? == visible && Instant::now() < deadline)
+        .then_some(matches)
+}
+
+fn kernel_bindings(path: &str, inodes: &BTreeSet<u64>) -> Option<BTreeMap<u64, Binding>> {
+    if !(2..=MAX_UNIX_LISTENERS).contains(&inodes.len()) {
+        return None;
+    }
+    let deadline = Instant::now() + SOCKET_PROBE_TIMEOUT;
+    let mut socket = Socket::new(NETLINK_SOCK_DIAG).ok()?;
+    let port = socket.bind_auto().ok()?.port_number();
+    let kernel = SocketAddr::new(0, 0);
+    let mut result = BTreeMap::new();
+    for &inode in inodes {
+        let inode = u32::try_from(inode).ok()?;
+        if inode == 0 || Instant::now() >= deadline {
+            return None;
+        }
+        let request = manager_binding::request(port, inode);
+        if socket.send_to(&request, &kernel, libc::MSG_DONTWAIT).ok()? != request.len() {
+            return None;
+        }
+        let mut buf = [0; 256];
+        let (len, sender) = socket
+            .recv_from(
+                &mut buf.as_mut_slice(),
+                libc::MSG_DONTWAIT | libc::MSG_TRUNC,
+            )
+            .ok()?;
+        if sender != kernel {
+            return None;
+        }
+        let (file, device) = manager_binding::parse_reply(buf.get(..len)?, port, inode, path)?;
+        let cookie = u64::from_ne_bytes(buf[24..32].try_into().ok()?);
+        result.insert(
+            u64::from(inode),
+            Binding {
+                cookie,
+                inode: file,
+                device,
+            },
+        );
+    }
+    (Instant::now() < deadline).then_some(result)
 }
 
 // Request TCP_LISTEN in the kernel: unrelated connections (including TIME_WAIT)
@@ -3054,6 +4150,7 @@ fn private_endpoint_pins(snapshot: &PrivateSnapshot) -> (EndpointPins, SnapdOwne
     for socket in &snapshot.unix_listeners {
         let activation = snapd_socket(&socket.name_sha256);
         if activation
+            || socket.name_sha256 == acpi::NAME_SHA256
             || snapshot.ubuntu26
                 && (socket.name_sha256 == crate::hosted_runner::SYSTEM_BUS_NAME_SHA256
                     || ubuntu26::CONTROL_SOCKETS
@@ -3087,7 +4184,23 @@ fn private_endpoint_pins(snapshot: &PrivateSnapshot) -> (EndpointPins, SnapdOwne
 
 fn public_snapshot(private: PrivateSnapshot) -> LocalControlSnapshot {
     let root_container_processes = aggregate_containers(&private.root_container_processes);
-    let unix_listeners = aggregate_unix_listeners(&private.unix_listeners);
+    let mut unix_listeners = aggregate_unix_listeners(&private.unix_listeners);
+    let mut acpi = unix_listeners
+        .iter()
+        .filter(|s| s.name_sha256 == acpi::NAME_SHA256);
+    let unverified_acpi =
+        acpi.next().is_some_and(|s| !reviewed_acpi_listener(s)) || acpi.next().is_some();
+    if private.acpi_unreachable {
+        unix_listeners.retain(|s| s.name_sha256 != acpi::NAME_SHA256);
+    }
+    // Do not drop a hidden group until all of its members have been verified.
+    if private.manager_unreachable {
+        for row in &mut unix_listeners {
+            if row.name_sha256 == ubuntu26::MANAGER_SHA256 {
+                row.runner_reachable = false;
+            }
+        }
+    }
     let tcp_listeners = aggregate_tcp_listeners(&private.tcp_listeners);
     let (endpoint_pins, snapd) = private_endpoint_pins(&private);
     let mut unavailable_inputs = private.unavailable_inputs;
@@ -3112,6 +4225,7 @@ fn public_snapshot(private: PrivateSnapshot) -> LocalControlSnapshot {
     let ownership_complete = reachability_complete
         && !ownership_failure
         && snapd != SnapdOwner::Unverified
+        && !unverified_acpi
         && identities_reviewed(&root_container_processes, &unix_listeners, &tcp_listeners)
         && unix_listeners
             .iter()
@@ -3131,9 +4245,11 @@ fn public_snapshot(private: PrivateSnapshot) -> LocalControlSnapshot {
     } else {
         ScanStatus::Unavailable
     };
-    LocalControlSnapshot {
+    let mut snapshot = LocalControlSnapshot {
         endpoint_pins,
         snapd,
+        unverified_acpi,
+        verified_manager_count: None,
         ubuntu26: private.ubuntu26,
         scan_status,
         bounds_exceeded: private.bounds_exceeded.into_iter().collect(),
@@ -3147,7 +4263,24 @@ fn public_snapshot(private: PrivateSnapshot) -> LocalControlSnapshot {
         root_container_processes,
         unix_listeners,
         tcp_listeners,
+    };
+    // Keep unrelated startup retry checks unchanged on the ordinary layout.
+    // A hidden singleton still needs its full owner proof and private pins.
+    if private.manager_unreachable {
+        let mut rows = snapshot
+            .unix_listeners
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.name_sha256 == ubuntu26::MANAGER_SHA256);
+        if let Some((i, row)) = rows.next()
+            && rows.next().is_none()
+            && row.instances == 1
+            && manager_members(&snapshot, row).is_some()
+        {
+            snapshot.unix_listeners.remove(i);
+        }
     }
+    snapshot
 }
 
 fn aggregate_containers(processes: &[PrivateContainer]) -> Vec<RootContainerProcess> {
@@ -3316,6 +4449,9 @@ fn identities_reviewed(
 }
 
 fn unix_listener_identities_reviewed(listener: &UnixListener) -> bool {
+    if listener.name_sha256 == acpi::NAME_SHA256 {
+        return reviewed_acpi_listener(listener);
+    }
     if snapd_socket(&listener.name_sha256) {
         // Missing owners are handled separately by the bounded startup retry.
         return (!listener.ownership_complete && listener.owners.is_empty())
@@ -3703,6 +4839,14 @@ mod tests {
             ),
             (
                 UnixNameKind::Filesystem,
+                acpi::NAME_SHA256,
+                vec![
+                    owner(0, "acpid", acpi::EXECUTABLE, acpi::CGROUP),
+                    systemd.clone(),
+                ],
+            ),
+            (
+                UnixNameKind::Filesystem,
                 "ded56518cb66a7ddcdf9434f3280745cbb457869ea692d34cf0df494949bca96",
                 vec![systemd.clone()],
             ),
@@ -3738,6 +4882,8 @@ mod tests {
                 ubuntu26: false,
                 endpoint_pins: BTreeMap::new(),
                 snapd: SnapdOwner::Idle,
+                unverified_acpi: false,
+                verified_manager_count: None,
                 scan_status: ScanStatus::WithinBounds,
                 bounds_exceeded: Vec::new(),
                 unavailable_inputs: Vec::new(),
@@ -3800,6 +4946,8 @@ mod tests {
     fn empty_private() -> PrivateSnapshot {
         PrivateSnapshot {
             ubuntu26: false,
+            acpi_unreachable: false,
+            manager_unreachable: false,
             bounds_exceeded: BTreeSet::new(),
             unavailable_inputs: BTreeSet::new(),
             malformed_row_count: 0,
@@ -3864,6 +5012,201 @@ mod tests {
         snapshot
     }
 
+    fn acpi_socket(ubuntu26: bool) -> PrivateSnapshot {
+        let mut daemon = private_owner(0, true, &[42]);
+        daemon.key.executable_basename = "acpid".into();
+        daemon.key.canonical_executable = acpi::EXECUTABLE.into();
+        daemon.key.unified_cgroup = acpi::CGROUP.into();
+        PrivateSnapshot {
+            ubuntu26,
+            unix_listeners: vec![PrivateUnixListener {
+                socket_inode: 73,
+                socket_type: UnixSocketType::Stream,
+                name_kind: UnixNameKind::Filesystem,
+                name_sha256: unix_name_sha256(acpi::PATH.as_bytes()),
+                ownership_complete: true,
+                owners: vec![daemon, private_owner(0, true, &[1])],
+            }],
+            ..empty_private()
+        }
+    }
+
+    #[test]
+    fn acpi_requires_protected_direct_files_and_the_real_manager() {
+        assert_eq!(
+            reviewed_executable(acpi::EXECUTABLE.as_bytes()),
+            UNREVIEWED_EXECUTABLE_PATH
+        );
+        for mut owner in acpi_socket(false).unix_listeners.remove(0).owners {
+            let proc = TestRoot::new();
+            let pin = owner.process_pins.first().unwrap();
+            let expected = owner.key.canonical_executable.clone();
+            owner.key.executable_path_fingerprint =
+                domain_hash(b"fence-executable-path-v1\0", expected.as_bytes());
+            let file = Some((pin.executable_device, pin.executable_inode));
+            let check = |service, pin: &ProcessPin, identity| {
+                shared_owner_executable(service, &proc.0, pin, &owner.key, |_| identity)
+            };
+            let link = proc.0.join("exe");
+            std::os::unix::fs::symlink(format!("{expected} (deleted)"), &link).unwrap();
+            assert_eq!(
+                check(SharedService::Acpi, pin, file),
+                UNREVIEWED_EXECUTABLE_PATH
+            );
+            fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(&expected, &link).unwrap();
+            assert_eq!(check(SharedService::Acpi, pin, file), expected);
+            assert_eq!(
+                check(SharedService::Acpi, pin, None),
+                UNREVIEWED_EXECUTABLE_PATH
+            );
+            let mut replaced = pin.clone();
+            replaced.executable_inode += 1;
+            assert_eq!(
+                check(SharedService::Acpi, &replaced, file),
+                UNREVIEWED_EXECUTABLE_PATH
+            );
+            replaced = pin.clone();
+            replaced.pid = if pin.pid == 1 { 42 } else { 1 };
+            assert_eq!(
+                check(SharedService::Acpi, &replaced, file),
+                UNREVIEWED_EXECUTABLE_PATH
+            );
+            if pin.pid != 1 {
+                assert_eq!(
+                    check(SharedService::Snapd, pin, file),
+                    UNREVIEWED_EXECUTABLE_PATH
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn acpi_pins_both_owners_and_the_listener_even_after_sealing() {
+        let inventory = crate::hosted_runner::hosted_runner_fingerprint_requirement()
+            .accepted
+            .local_control_inventory;
+        for ubuntu26 in [false, true] {
+            let mut private = acpi_socket(ubuntu26);
+            let observe = |p: &PrivateSnapshot| observe_samples([p.clone(), p.clone()]);
+            let initial = observe(&private);
+            verify_reviewed_local_control_observation(&inventory, &initial).unwrap();
+            let projected = initial.snapshot.clone().without_sealed_sockets();
+            assert!(projected.unix_listeners.is_empty());
+            assert_eq!(projected.endpoint_pins.len(), 1);
+            for (sealed, baseline) in [(false, &initial.snapshot), (true, &projected)] {
+                private.acpi_unreachable = sealed;
+                let current = observe(&private);
+                verify_local_control_observation(baseline, &current).unwrap();
+                verify_no_additive_local_control_since(&inventory, baseline, &current).unwrap();
+                let json = serde_json::to_string(&current).unwrap();
+                assert!(!json.contains("endpoint_pins") && !json.contains("start_time_ticks"));
+                assert_eq!(json.contains("acpid"), !sealed);
+                let mut swapped = private.clone();
+                swapped.unix_listeners[0].socket_inode += 1;
+                assert!(verify_local_control_observation(baseline, &observe(&swapped)).is_err());
+                for index in 0..2 {
+                    let mut restarted = private.clone();
+                    let pins = &mut restarted.unix_listeners[0].owners[index].process_pins;
+                    let mut pin = pins.pop_first().unwrap();
+                    pin.start_time_ticks += 1;
+                    pins.insert(pin);
+                    assert!(
+                        verify_local_control_observation(baseline, &observe(&restarted)).is_err()
+                    );
+                }
+                let absent = observe(&empty_private());
+                verify_reviewed_local_control_observation(&inventory, &absent).unwrap();
+                assert!(verify_local_control_observation(baseline, &absent).is_err());
+                assert!(verify_local_control_observation(&absent.snapshot, &current).is_err());
+            }
+            assert!(verify_local_control_observation(&projected, &initial).is_err());
+        }
+    }
+
+    #[test]
+    fn acpi_rejects_incomplete_or_unexpected_owners_without_retry_or_disclosure() {
+        let changes: &[fn(&mut PrivateUnixListener)] = &[
+            |l| {
+                l.owners.remove(0);
+            },
+            |l| {
+                l.owners.pop();
+            },
+            |l| {
+                l.owners.clear();
+                l.ownership_complete = false;
+            },
+            |l| l.owners.push(l.owners[0].clone()),
+            |l| l.owners[0].key.uid = 1001,
+            |l| l.owners[0].key.canonical_executable = UNREVIEWED_EXECUTABLE_PATH.into(),
+            |l| l.owners[0].key.unified_cgroup = "/system.slice/other.service".into(),
+            |l| l.ownership_complete = false,
+            |l| l.socket_type = UnixSocketType::Seqpacket,
+        ];
+        for sealed in [false, true] {
+            let mut valid = acpi_socket(false);
+            valid.acpi_unreachable = sealed;
+            let baseline = public_snapshot(valid.clone());
+            let retry = MissingOwnerRetry::Baseline(&baseline);
+            for change in changes {
+                let mut invalid = valid.clone();
+                change(&mut invalid.unix_listeners[0]);
+                let observed = observe_samples_with([invalid.clone(), invalid], retry);
+                assert_eq!(observed.status, ObservationStatus::Unavailable);
+                let diagnostic = local_control_failure_diagnostic(
+                    &observed,
+                    retry,
+                    Some(StartupCheck::InitialInventory),
+                )
+                .unwrap()
+                .to_string();
+                assert!(diagnostic.contains("unix_socket_check_failed"));
+                assert!(!diagnostic.contains("acpid") && !diagnostic.contains("systemd"));
+            }
+            let mut duplicate = valid.unix_listeners[0].clone();
+            duplicate.socket_inode += 1;
+            valid.unix_listeners.push(duplicate);
+            assert!(!public_snapshot(valid).ownership_complete);
+        }
+        let mut wrong = acpi_socket(false);
+        wrong.unix_listeners[0].name_sha256 = unix_name_sha256(b"/run/other.sock");
+        assert!(!public_snapshot(wrong).ownership_complete);
+    }
+
+    #[test]
+    fn inaccessible_acpi_is_still_scanned_and_requires_a_root_socket_file() {
+        let root = TestRoot::new();
+        fs::write(
+            root.0.join("net/unix"),
+            format!(
+                "Num RefCount Protocol Flags Type St Inode Path\n0: 2 0 00010000 0001 01 42 {}\n",
+                acpi::PATH
+            ),
+        )
+        .unwrap();
+        for access in [
+            FilesystemSocketAccess::Unreachable { owner_uid: 0 },
+            FilesystemSocketAccess::Unreachable { owner_uid: 1001 },
+            FilesystemSocketAccess::Absent,
+            FilesystemSocketAccess::Unavailable,
+        ] {
+            let sockets = TestSocketAccess {
+                states: BTreeMap::from([(acpi::PATH.as_bytes().to_vec(), access)]),
+            };
+            let sample =
+                collect_private_snapshot(&root.0, &sockets, &NoCurrentFenceOwner, false, |_, _| {
+                    Ok(Vec::new())
+                });
+            let root_file = access == (FilesystemSocketAccess::Unreachable { owner_uid: 0 });
+            assert_eq!(sample.acpi_unreachable, root_file);
+            let snapshot = public_snapshot(sample);
+            assert!(snapshot.unix_listeners.is_empty());
+            assert_eq!(snapshot.reachability_complete, root_file);
+            assert!(!snapshot.ownership_complete);
+        }
+    }
+
     #[test]
     fn snapd_requires_the_direct_protected_executable_on_its_own_socket() {
         // The same process on another inode uses the generic classifier.
@@ -3895,25 +5238,49 @@ mod tests {
         ] {
             std::os::unix::fs::symlink(target, &link).unwrap();
             assert_eq!(
-                snapd_owner_executable(&proc.0, &pin, &owner.key, package_identity),
+                shared_owner_executable(
+                    SharedService::Snapd,
+                    &proc.0,
+                    &pin,
+                    &owner.key,
+                    package_identity
+                ),
                 UNREVIEWED_EXECUTABLE_PATH
             );
             fs::remove_file(&link).unwrap();
         }
         std::os::unix::fs::symlink(SNAPD.executable, &link).unwrap();
         assert_eq!(
-            snapd_owner_executable(&proc.0, &pin, &owner.key, package_identity),
+            shared_owner_executable(
+                SharedService::Snapd,
+                &proc.0,
+                &pin,
+                &owner.key,
+                package_identity
+            ),
             SNAPD.executable
         );
         let mut replaced = pin.clone();
         replaced.executable_inode += 1;
         assert_eq!(
-            snapd_owner_executable(&proc.0, &replaced, &owner.key, package_identity),
+            shared_owner_executable(
+                SharedService::Snapd,
+                &proc.0,
+                &replaced,
+                &owner.key,
+                package_identity
+            ),
             UNREVIEWED_EXECUTABLE_PATH
         );
         owner.key.executable_path_fingerprint.clear();
         assert_eq!(
-            snapd_owner_executable(&proc.0, &pin, &owner.key, package_identity),
+            shared_owner_executable(
+                SharedService::Snapd,
+                &proc.0,
+                &pin,
+                &owner.key,
+                package_identity
+            ),
             UNREVIEWED_EXECUTABLE_PATH
         );
     }
@@ -3942,6 +5309,7 @@ mod tests {
                         &expected.unix_listeners,
                         Owners::Required,
                         ubuntu26,
+                        None,
                     );
                 assert_eq!(accepted, case.accepted, "{}", case.name);
             }
@@ -4094,6 +5462,413 @@ mod tests {
             });
             assert!(!public_snapshot(unreviewed_tcp).ownership_complete);
         }
+    }
+
+    fn ubuntu26_observation() -> LocalControlObservation {
+        let mut inventory = crate::hosted_runner::hosted_runner_fingerprint_requirement()
+            .accepted
+            .local_control_inventory;
+        ubuntu26::extend_inventory(&mut inventory, 998, 997, 995);
+        LocalControlObservation {
+            snapshot: accepted_local_control_snapshot(&inventory).unwrap(),
+            ..accepted_observation()
+        }
+    }
+
+    #[test]
+    fn startup_inventory_drift_reports_only_failed_groups_and_keeps_the_error() {
+        let mut observed = ubuntu26_observation();
+        let mut expected = observed.snapshot.clone();
+        let check = StartupCheck::InitialInventory;
+        verify_reviewed_local_control_snapshot(&expected, &observed, Some(check)).unwrap();
+        observed.snapshot.tcp_listeners[0].owners[0].processes += 1;
+        observed
+            .snapshot
+            .unix_listeners
+            .iter_mut()
+            .find(|row| row.name_sha256 == ubuntu26::LOGIN_SOCKET_SHA256)
+            .unwrap()
+            .owners
+            .pop()
+            .unwrap();
+        assert_eq!(
+            inventory_drift_diagnostic(check, &expected, &observed.snapshot),
+            serde_json::json!({"fence_local_control_drift": {
+                "startup_check": "initial_inventory",
+                "drift_detail": ["inventory_tcp", "inventory_unix_other"],
+                "unix_mismatch": [["login", "missing_required_owner"]]
+            }}),
+        );
+        expected.root_container_processes.clear();
+        expected
+            .unix_listeners
+            .retain(|row| row.name_sha256 != acpi::NAME_SHA256);
+        for phase in [None, Some(check)] {
+            let error =
+                verify_reviewed_local_control_snapshot(&expected, &observed, phase).unwrap_err();
+            assert_eq!(error.code, "local_control_inventory_additive_drift");
+        }
+        assert_eq!(
+            inventory_drift_diagnostic(check, &expected, &observed.snapshot),
+            serde_json::json!({"fence_local_control_drift": {
+                "startup_check": "initial_inventory",
+                "drift_detail": ["inventory_container", "inventory_tcp", "inventory_unix_acpi", "inventory_unix_other"],
+                "unix_mismatch": [["login", "missing_required_owner"]]
+            }})
+        );
+    }
+
+    fn drift_pairs(
+        expected: &LocalControlSnapshot,
+        observed: &LocalControlSnapshot,
+    ) -> serde_json::Value {
+        inventory_drift_diagnostic(StartupCheck::InitialInventory, expected, observed)
+            ["fence_local_control_drift"]["unix_mismatch"].clone()
+    }
+
+    #[test]
+    fn unix_mismatch_distinguishes_exact_owner_changes_from_allowed_subsets() {
+        use crate::hosted_runner::SYSTEM_BUS_NAME_SHA256;
+        let expected = ubuntu26_observation().snapshot;
+        let mut actual = expected.clone();
+        actual
+            .unix_listeners
+            .retain(|row| row.name_sha256 == SYSTEM_BUS_NAME_SHA256);
+        let bus = actual.unix_listeners[0].clone();
+        let mut extra = bus.owners[0].clone();
+        extra.executable_basename = "private-owner".into();
+        let assert_rule = |observed: &LocalControlSnapshot, rule| {
+            assert_eq!(
+                drift_pairs(&expected, observed),
+                serde_json::json!([["system_bus", rule]])
+            );
+        };
+        actual.unix_listeners[0].owners.push(extra);
+        assert_rule(&actual, "unexpected_owner");
+        actual.unix_listeners[0].owners.remove(0);
+        assert_rule(&actual, "owner_set_mismatch");
+        actual.unix_listeners[0].owners.pop();
+        assert_rule(&actual, "missing_required_owner");
+        let mut subset = expected.clone();
+        subset.ubuntu26 = false;
+        assert!(drift_pairs(&subset, &actual).is_null());
+        actual.unix_listeners[0] = bus;
+        actual.unix_listeners[0].owners[0].processes += 1;
+        assert_rule(&actual, "owner_set_mismatch");
+        actual.unix_listeners[0].instances += 1;
+        assert_rule(&actual, "instance_count");
+        actual.unix_listeners[0].instances = 1;
+        actual.unix_listeners[0].runner_reachable = false;
+        assert_rule(&actual, "unreachable");
+    }
+
+    #[test]
+    fn unix_mismatch_checks_activation_alternatives_and_never_labels_a_partial_key() {
+        let expected = accepted_observation().snapshot;
+        let mut active = active_uuid_observation();
+        assert!(drift_pairs(&expected, &active.snapshot).is_null());
+        active
+            .snapshot
+            .unix_listeners
+            .iter_mut()
+            .find(|row| row.name_sha256 == SNAPD.socket_name_sha256[0])
+            .unwrap()
+            .owners[0]
+            .processes += 1;
+        assert_eq!(
+            drift_pairs(&expected, &active.snapshot),
+            serde_json::json!([["snapd", "activation_rule"]])
+        );
+        uuid_listener(&mut active).owners[1].processes += 1;
+        let mut wrong = uuid_listener(&mut active).clone();
+        wrong.socket_type = UnixSocketType::Seqpacket;
+        active.snapshot.unix_listeners.push(wrong.clone());
+        wrong.name_sha256 = "private-key".into();
+        active.snapshot.unix_listeners.push(wrong);
+        assert_eq!(
+            drift_pairs(&expected, &active.snapshot),
+            serde_json::json!([
+                ["snapd", "activation_rule"],
+                ["unknown", "unreviewed_key"],
+                ["uuidd", "activation_rule"]
+            ])
+        );
+        uuid_listener(&mut active).ownership_complete = false;
+        assert!(drift_pairs(&expected, &active.snapshot).is_null());
+    }
+
+    #[test]
+    fn unix_mismatch_omits_ambiguous_or_oversized_lists_without_hiding_drift() {
+        let expected = ubuntu26_observation().snapshot;
+        let mut actual = expected.clone();
+        actual
+            .unix_listeners
+            .retain(|row| row.name_sha256 != acpi::NAME_SHA256);
+        for row in &mut actual.unix_listeners {
+            row.runner_reachable = false;
+        }
+        let check = StartupCheck::InitialInventory;
+        let fallback = drift_diagnostic(check, BTreeSet::from([DriftDetail::InventoryUnixOther]));
+        assert_eq!(
+            inventory_drift_diagnostic(check, &expected, &actual),
+            fallback
+        );
+        actual.unix_listeners.truncate(MAX_UNIX_MISMATCHES);
+        assert_eq!(
+            drift_pairs(&expected, &actual).as_array().unwrap().len(),
+            MAX_UNIX_MISMATCHES
+        );
+        actual.unix_listeners.push(actual.unix_listeners[0].clone());
+        assert_eq!(
+            inventory_drift_diagnostic(check, &expected, &actual),
+            fallback
+        );
+    }
+
+    #[test]
+    fn manager_count_diagnostic_never_accepts_drift_or_infers_pins_from_inventory() {
+        let mut observed = ubuntu26_observation();
+        let expected = observed.snapshot.clone();
+        let row = observed
+            .snapshot
+            .unix_listeners
+            .iter_mut()
+            .find(|row| {
+                crate::hosted_runner::unix_listener_label(&row.name_sha256) == Some("manager")
+            })
+            .unwrap();
+        row.instances = 2;
+        let check = StartupCheck::InitialInventory;
+        assert_eq!(
+            inventory_drift_diagnostic(check, &expected, &observed.snapshot),
+            serde_json::json!({"fence_local_control_drift":{
+                "startup_check":"initial_inventory", "drift_detail":["inventory_unix_other"],
+                "unix_mismatch":[["manager","instance_count"]],
+                "manager_binding":"unverified", "manager_owner":"unverified"
+            }})
+        );
+        assert_eq!(
+            verify_reviewed_local_control_snapshot(&expected, &observed, Some(check))
+                .unwrap_err()
+                .code,
+            "local_control_inventory_additive_drift"
+        );
+    }
+
+    #[test]
+    fn rebound_manager_name_matches_only_the_current_listener() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::DirBuilderExt;
+        use std::os::unix::net::UnixListener;
+
+        let classify = |path: &str, ids: &[u64]| {
+            manager_binding::classify(matching_manager_bindings(path, ids))
+        };
+        // Use tmpfs for a short Unix path with a representable inode.
+        let dir = format!("/dev/shm/fence-binding-{}", std::process::id());
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let path = format!("{dir}/socket");
+        let inode = |s: &UnixListener| {
+            fs::metadata(format!("/proc/self/fd/{}", s.as_raw_fd()))
+                .unwrap()
+                .ino()
+        };
+        let old = UnixListener::bind(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        let current = UnixListener::bind(&path).unwrap();
+        let ids = [inode(&old), inode(&current)];
+        let rebound = classify(&path, &ids);
+        let duplicate = classify(&path, &[ids[0], ids[0]]);
+        fs::remove_file(&path).unwrap();
+        let missing = classify(&path, &ids);
+        let _replacement = UnixListener::bind(&path).unwrap();
+        let replaced = classify(&path, &ids);
+        drop(old);
+        let stale = classify(&path, &ids);
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(dir).unwrap();
+        assert_eq!(rebound, "one_matches");
+        assert_eq!(duplicate, "unverified");
+        assert_eq!(missing, "unverified");
+        assert_eq!(replaced, "none_match");
+        assert_eq!(stale, "unverified");
+    }
+
+    #[test]
+    fn changed_or_missing_kernel_bindings_stay_fatal_with_distinct_reasons() {
+        let pinned = BTreeMap::from([(
+            1,
+            Binding {
+                cookie: 7,
+                inode: 8,
+                device: 9,
+            },
+        )]);
+        assert_eq!(verify_bindings(&pinned, Some(pinned.clone())), Ok(()));
+        assert_eq!(
+            verify_bindings(&pinned, None),
+            Err(InventoryFailure::BindingUnavailable)
+        );
+        let mut changed = pinned.clone();
+        changed.get_mut(&1).unwrap().cookie += 1;
+        let error = verify_bindings(&pinned, Some(changed)).unwrap_err();
+        assert_eq!(error, InventoryFailure::BindingChanged);
+        assert_eq!(
+            serde_json::to_value(SocketFailure::ManagerInventory(error)).unwrap(),
+            serde_json::json!({"socket_check":"manager_inventory","socket_detail":"binding_changed"})
+        );
+    }
+
+    #[test]
+    fn manager_count_requires_the_same_sole_reviewed_owner_on_each_socket() {
+        let entry = ubuntu26::CONTROL_SOCKETS
+            .iter()
+            .find(|entry| {
+                crate::hosted_runner::unix_listener_label(entry.name_sha256) == Some("manager")
+            })
+            .unwrap();
+        let mut private = empty_private();
+        private.ubuntu26 = true;
+        for socket_inode in [71, 72] {
+            let mut owner = private_owner(0, true, &[1]);
+            let mut pin = owner.process_pins.pop_first().unwrap();
+            // PID 1 can start in the first clock tick.
+            pin.start_time_ticks = 0;
+            owner.process_pins.insert(pin);
+            private.unix_listeners.push(PrivateUnixListener {
+                socket_inode,
+                socket_type: UnixSocketType::Stream,
+                name_kind: UnixNameKind::Filesystem,
+                name_sha256: entry.name_sha256.into(),
+                owners: vec![owner],
+                ownership_complete: true,
+            });
+        }
+        let mut observed = public_snapshot(private);
+        assert!(!reviewed_inventory_subset(
+            &ubuntu26_observation().snapshot,
+            &observed,
+            Owners::Required
+        ));
+        let classify = |s: &LocalControlSnapshot| {
+            manager_count_detail(s, &s.unix_listeners[0], |path, inodes| {
+                assert_eq!(path, entry.path);
+                assert_eq!(inodes, &[71, 72]);
+                Some(1)
+            })
+        };
+        assert_eq!(classify(&observed), ("one_matches", "reviewed_only"));
+        assert!(manager_members(&observed, &observed.unix_listeners[0]).is_some());
+        let reference = ubuntu26_observation().snapshot;
+        let mut verified = observed.clone();
+        verified.verified_manager_count = Some(2);
+        assert!(reviewed_inventory_subset(
+            &reference,
+            &verified,
+            Owners::Required
+        ));
+        let hidden = verified.clone().without_sealed_sockets();
+        assert!(hidden.unix_listeners.is_empty());
+        assert!(Owners::Required.pins_match(&verified, &hidden));
+        assert!(!Owners::Required.pins_match(&observed, &hidden));
+        verified.unix_listeners[0].instances += 1;
+        assert!(!reviewed_inventory_subset(
+            &reference,
+            &verified,
+            Owners::Required
+        ));
+        observed.unix_listeners[0].owners[0].processes += 1;
+        assert_eq!(classify(&observed).1, "mismatch");
+        observed.unix_listeners[0].owners[0].processes -= 1;
+        let key = observed.endpoint_pins.keys().next().unwrap().clone();
+        let original = observed.endpoint_pins[&key][&71].first().unwrap().clone();
+        let mut different = original.clone();
+        different.executable_inode += 1;
+        let mut other = original.clone();
+        other.pid += 1;
+        let mut missing = original.clone();
+        missing.executable_inode = 0;
+        for (pins, expected) in [
+            (BTreeSet::from([different]), "unverified"),
+            (BTreeSet::from([missing]), "unverified"),
+            (BTreeSet::from([other.clone()]), "mismatch"),
+            (BTreeSet::from([original, other]), "mismatch"),
+            (BTreeSet::new(), "unverified"),
+        ] {
+            observed
+                .endpoint_pins
+                .get_mut(&key)
+                .unwrap()
+                .insert(72, pins);
+            assert_eq!(classify(&observed).1, expected);
+            assert!(manager_members(&observed, &observed.unix_listeners[0]).is_none());
+        }
+        observed.endpoint_pins.get_mut(&key).unwrap().remove(&72);
+        assert_eq!(classify(&observed), ("unverified", "unverified"));
+    }
+
+    #[test]
+    fn unix_set_failures_without_a_rejected_row_do_not_implicate_acpi() {
+        let expected = accepted_observation().snapshot;
+        let mut duplicate = expected.clone();
+        duplicate
+            .unix_listeners
+            .push(expected.unix_listeners[0].clone());
+        let mut aggregate = expected.clone();
+        aggregate.unix_listeners[0].instances = MAX_UNIX_LISTENERS as u32;
+        for (reference, actual) in [
+            (&expected, &duplicate),
+            (&duplicate, &expected),
+            (&expected, &aggregate),
+        ] {
+            assert!(!reviewed_inventory_subset(
+                reference,
+                actual,
+                Owners::Required
+            ));
+            assert_eq!(
+                inventory_drift_diagnostic(StartupCheck::InitialInventory, reference, actual),
+                drift_diagnostic(
+                    StartupCheck::InitialInventory,
+                    BTreeSet::from([DriftDetail::InventoryUnknown])
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn reachable_drift_requires_complete_evidence_and_reports_each_seal_class_once() {
+        let mut observed = ubuntu26_observation();
+        assert_eq!(
+            drift_diagnostic(
+                StartupCheck::PostLockdownBaseline,
+                reachable_drift_detail(&observed, true)
+            ),
+            serde_json::json!({"fence_local_control_drift": {
+                "startup_check": "post_lockdown_baseline",
+                "drift_detail": ["reachable_acpi", "reachable_other"]
+            }})
+        );
+        assert_eq!(
+            reachable_drift_detail(&accepted_observation(), false),
+            BTreeSet::from([DriftDetail::ReachableAcpi])
+        );
+        observed.snapshot.ownership_complete = false;
+        assert_eq!(
+            reachable_drift_detail(&observed, true),
+            BTreeSet::from([DriftDetail::ReachableUnknown])
+        );
+        observed.snapshot.ownership_complete = true;
+        observed
+            .snapshot
+            .unix_listeners
+            .retain(|row| row.name_sha256 != acpi::NAME_SHA256);
+        assert_eq!(
+            reachable_drift_detail(&observed, true),
+            BTreeSet::from([DriftDetail::ReachableOther])
+        );
+        observed.snapshot = observed.snapshot.without_sealed_sockets();
+        assert!(reachable_drift_detail(&observed, true).is_empty());
     }
 
     #[test]
@@ -4293,7 +6068,7 @@ mod tests {
             });
         }
         let initial = public_snapshot(private.clone());
-        let projected = initial.clone().without_sealed_ubuntu26_sockets();
+        let projected = initial.clone().without_sealed_sockets();
         assert_eq!(initial.endpoint_pins.len(), 4);
         assert_eq!(projected.endpoint_pins.len(), 3);
         assert!(
@@ -4889,7 +6664,7 @@ mod tests {
             assert_eq!(observed.attempts, 2);
             assert_eq!(observed.status, ObservationStatus::Stable);
             assert_eq!(
-                verify_reviewed_local_control_snapshot(&container_free, &observed)
+                verify_reviewed_local_control_snapshot(&container_free, &observed, None)
                     .unwrap_err()
                     .kind,
                 LocalControlVerificationErrorKind::Drift(LocalControlDriftKind::Added)
@@ -5705,6 +7480,7 @@ mod tests {
               {"instances":1,"name_kind":"filesystem","name_sha256":"68c0b0a26da3ac420889ddd0ab629df3f9defb482cf5a9daf7fdcd28ee545f29","owners":[{"canonical_executable":"/usr/lib/systemd/systemd","executable_basename":"systemd","processes":1,"uid":0,"unified_cgroup":"/init.scope"},{"canonical_executable":"/usr/lib/systemd/systemd-journald","executable_basename":"systemd-journald","processes":1,"uid":0,"unified_cgroup":"/system.slice/systemd-journald.service"}],"ownership_complete":true,"runner_reachable":true,"socket_type":"stream"},
               {"instances":1,"name_kind":"filesystem","name_sha256":"8b5e213b2b72a7033476e1f46afb302f0e4123c6e6fd746f77eeb744050e3b91","owners":[{"canonical_executable":"/usr/lib/systemd/systemd","executable_basename":"systemd","processes":1,"uid":0,"unified_cgroup":"/init.scope"},{"canonical_executable":"/usr/bin/dbus-daemon","executable_basename":"dbus-daemon","processes":1,"uid":101,"unified_cgroup":"/system.slice/dbus.service"}],"ownership_complete":true,"runner_reachable":true,"socket_type":"stream"},
               {"instances":1,"name_kind":"filesystem","name_sha256":"ac10a069436547a18b02df8078e06421de7fc8953887fcc32f817af06b1b09bb","owners":[{"canonical_executable":"/usr/lib/systemd/systemd","executable_basename":"systemd","processes":1,"uid":0,"unified_cgroup":"/init.scope"}],"ownership_complete":true,"runner_reachable":true,"socket_type":"stream"},
+              {"instances":1,"name_kind":"filesystem","name_sha256":"bd2ac0ffbc30238ee008d2538c48380a07484b43099cc924d90a4e56a8224cb9","owners":[{"canonical_executable":"/usr/sbin/acpid","executable_basename":"acpid","processes":1,"uid":0,"unified_cgroup":"/system.slice/acpid.service"},{"canonical_executable":"/usr/lib/systemd/systemd","executable_basename":"systemd","processes":1,"uid":0,"unified_cgroup":"/init.scope"}],"ownership_complete":true,"runner_reachable":true,"socket_type":"stream"},
               {"instances":1,"name_kind":"filesystem","name_sha256":"ded56518cb66a7ddcdf9434f3280745cbb457869ea692d34cf0df494949bca96","owners":[{"canonical_executable":"/usr/lib/systemd/systemd","executable_basename":"systemd","processes":1,"uid":0,"unified_cgroup":"/init.scope"}],"ownership_complete":true,"runner_reachable":true,"socket_type":"stream"},
               {"instances":1,"name_kind":"filesystem","name_sha256":"e84916b142c7b55bdf364843e9360867ec403fc602cfb662c95d6299ebfb8e77","owners":[{"canonical_executable":"/usr/lib/systemd/systemd","executable_basename":"systemd","processes":1,"uid":0,"unified_cgroup":"/init.scope"}],"ownership_complete":true,"runner_reachable":true,"socket_type":"stream"},
               {"instances":1,"name_kind":"filesystem","name_sha256":"f7978cc2493e0ecd56d54a3f49e36c3bde79b3ac281baa0a0aed0efab0898c23","owners":[{"canonical_executable":"/usr/lib/systemd/systemd","executable_basename":"systemd","processes":1,"uid":0,"unified_cgroup":"/init.scope"}],"ownership_complete":true,"runner_reachable":true,"socket_type":"stream"}
@@ -5720,7 +7496,7 @@ mod tests {
         let canonical = serde_json::to_vec(&expected).unwrap();
         assert_eq!(
             domain_hash(b"", &canonical),
-            "ab072e89d886125ce287354f12c4459be515f5e20bc9993b1742758c1ecfc77f"
+            "7a6b84e1a42fd3fe26055bbb3c8755ee09a4e669796249cf186ca74d65c7d45c"
         );
     }
 

@@ -71,7 +71,11 @@ Not sure what your workflow needs? Start with audit mode:
 
 Audit mode shows what Fence would block while leaving network, `sudo`, and Docker access available. For example, if DNS requests exceed the user wildcard hostname limit, audit forwards them and reports what block mode would deny. It may still restore root ownership of `/etc` and `/usr`. Use the job summary to build your allowlist, then switch back to block mode.
 
-On supported runners, Fence accepts normal Ubuntu UUID service activation (for example, by `az version`) in audit and block modes. Incomplete socket observations or unexpected owners still fail the job.
+On Ubuntu 26.04, the system manager can hold several listeners for the same socket name. Fence verifies the owner and tracks each backing file. Both block modes restrict every file, including ones without a name. Audit checks the original permissions without changing them. This layout requires the image's verified Perl executable and kernel support for obtaining the file handles. If Fence can't verify the whole group, startup fails. Look for `socket_check` and `socket_detail` in the Actions error or post hook. The [troubleshooting guide](docs/troubleshooting.md#socket-verification) explains these labels.
+
+When the Ubuntu ACPI event socket is present, Fence verifies its two owners, `systemd` and `acpid`. Both block modes deny the workflow access to the socket. Audit preserves access. A change to either owner fails verification.
+
+On supported runners, Fence accepts normal Ubuntu UUID service activation (for example, by `az version`) in audit and block modes. Incomplete socket observations or unexpected owners still fail the job. For startup inventory failures, [troubleshooting](docs/troubleshooting.md) explains the fixed listener, rule, binding and owner labels Fence can report.
 
 ## GitHub Artifacts And Pages 📦
 
@@ -117,7 +121,7 @@ Fence can start when `/run` is mounted with `noexec`. It keeps its verified exec
 
 During startup, Fence can retry its read-only Docker check once if the command times out silently. The job proceeds only after Fence verifies the requested container policy.
 
-Fence checks listening services without counting unrelated TCP connections against the inspection limit. At startup, it can check again if a known socket has no visible owner. If it still can't verify ownership, it stops. The setup error can identify which check failed and what Fence observed about ownership. See [troubleshooting](docs/troubleshooting.md#fence-fails-to-start).
+Fence checks listening services without counting unrelated TCP connections against the inspection limit. At startup, it can check again if a known socket has no visible owner. If it still can't verify ownership, it stops. The setup error can identify an ownership gap, a mismatch with the expected inventory, or a restricted listener that still appeared reachable. See [troubleshooting](docs/troubleshooting.md#fence-fails-to-start).
 
 If Fence can't verify the runner's local services during a job, the [post-job diagnostic](docs/troubleshooting.md#post-job-evidence-validation-fails) can show what the first failed check saw. The job still fails.
 

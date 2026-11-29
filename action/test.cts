@@ -10,6 +10,7 @@ const {
   ACTION_RUNTIME_FILES,
   LOCAL_CONTROL_SCAN_ATTEMPTS,
   MAX_CRITICAL_FINDINGS,
+  MAX_REPORT_BYTES,
   MAX_STRUCTURED_CRITICAL_CODES,
   MAX_STRUCTURED_REPORT_BYTES,
   actionMountRecordFromMountInfo,
@@ -28,6 +29,7 @@ const {
   mountIdFromFdInfo,
   renderNetworkReport,
   nativeInputsFromEnvironment,
+  readJsonBounded,
   registeredActionPathGuardPaths,
   resultsStorageWarnings,
   runtimePaths,
@@ -1314,6 +1316,150 @@ test("setup explains recognized failures without guessing at missing or unrelate
     assert.match(error, /^::error::Fence could not verify readiness: no recognized startup reason was available/);
     assert.doesNotMatch(error + output, /dns_proxy_bind_failed|private_fixture_value|injected|target changed|FENCE_REPORT_JSON/);
   }
+});
+
+test("startup socket diagnostics append only one fixed pair to a related fatal error", () => {
+  const status = { status: 0, error: false, stdout: "" };
+  const sensitive = "private_fixture_value\n::error::injected";
+  const line = (record: unknown) => JSON.stringify({ fence_socket_failure: record });
+  const errorFor = (lines: string, code = "unsupported_host_fingerprint") => {
+    const error = JSON.stringify({ schema_version: 1, command: "run", status: "error", error: { code, message: sensitive } });
+    const message = captureStderr(() => captureStdout(() =>
+      emitCapturedServiceDiagnostics("fence-example.service", status, { ...status, stdout: `${lines}\n${error}` })));
+    assert.ok(message.includes(`(${code}). Keep this job failed.`));
+    assert.doesNotMatch(message, /private_fixture_value|injected/);
+    return message;
+  };
+  const pair = { socket_check: "manager_helper", socket_detail: "listener_handle_denied" };
+  const valid = line(pair);
+  const drift = JSON.stringify({ fence_local_control_drift: {
+    startup_check: "initial_inventory", drift_detail: ["inventory_unix_other"], unix_mismatch: [["manager", "instance_count"]],
+    manager_owner: "reviewed_only", manager_binding: "unverified",
+  } });
+  assert.match(errorFor(`${drift}\n${valid}`, "local_control_inventory_additive_drift"),
+    /manager_binding=unverified; manager_owner=reviewed_only; socket_check=manager_helper; socket_detail=listener_handle_denied/);
+  for (const [socket_check, socket_detail, code] of [
+    ["manager_inventory", "binding_changed", "local_control_inventory_drift"],
+    ["manager_files", "cookie_invalid", "unsupported_host_fingerprint"],
+    ["manager_restrict", "mount", "lockdown_command_timeout"],
+    ["sockets_sealed", "acl", "lockdown_command_output_too_large"],
+    ["sockets_sealed", "runner_access", "unsupported_host_fingerprint"],
+  ]) assert.ok(errorFor(line({ socket_detail, socket_check }), code).includes(`socket_check=${socket_check}; socket_detail=${socket_detail}`));
+  const generic = errorFor("");
+  for (const invalid of [
+    line(null), line(sensitive), line({ socket_check: pair.socket_check }), line({ socket_detail: pair.socket_detail }),
+    line({ ...pair, socket_check: "manager_files" }), line({ ...pair, socket_detail: sensitive }),
+    line({ socket_check: "manager_sealed", socket_detail: "acl" }),
+    line({ socket_check: "manager_original", socket_detail: "namespace" }),
+    line({ socket_check: "sockets_sealed", socket_detail: "extra_file" }),
+    line({ socket_check: "sockets_restrict", socket_detail: "runner_access" }),
+    line({ ...pair, extra: sensitive }), JSON.stringify({ fence_socket_failure: pair, extra: sensitive }),
+    valid.replace('"socket_check"', '"socket_check":"manager_files","socket_check"'),
+    valid.slice(0, -1), valid + "\n" + valid, valid + "\n" + valid.slice(0, -1),
+  ]) assert.equal(errorFor(invalid), generic);
+  assert.equal(errorFor(valid, "dns_proxy_bind_failed"), errorFor("", "dns_proxy_bind_failed"));
+});
+
+test("startup drift details require a single valid pair and the additive drift error", () => {
+  const code = "local_control_inventory_additive_drift";
+  const sensitive = "private_fixture_value\n::error::injected";
+  const status = { status: 0, error: false, stdout: "" };
+  const line = (record: unknown) => JSON.stringify({ fence_local_control_drift: record });
+  const errorFor = (details: string, failure = code) => {
+    const error = JSON.stringify({ schema_version: 1, command: "run", status: "error",
+      error: { code: failure, message: sensitive } });
+    let message = "";
+    const output = captureStdout(() => {
+      message = captureStderr(() => emitCapturedServiceDiagnostics("fence-example.service", status,
+        { ...status, stdout: `systemd message\n${details}\n${error}\n` }));
+    });
+    assert.ok(message.includes(`(${failure}). Keep this job failed.`));
+    assert.ok(output.includes(`Fence resident error code: ${failure}`));
+    assert.doesNotMatch(message + output, /private_fixture_value|injected/);
+    return message;
+  };
+  const baseline = "post_lockdown_baseline";
+  for (const [startup_check, drift_detail] of [
+    ["initial_inventory", ["inventory_container", "inventory_tcp", "inventory_unix_acpi", "inventory_unix_other"]],
+    ["container_verification", ["inventory_unknown"]],
+    [baseline, ["inventory_unix_other"]],
+    [baseline, ["reachable_acpi", "reachable_other"]],
+    [baseline, ["reachable_unknown"]],
+  ] as const) {
+    const message = errorFor(line({ drift_detail, startup_check }));
+    assert.ok(message.includes(`startup_check=${startup_check}; drift_detail=${drift_detail.join(",")} (${code})`));
+  }
+  const record = { startup_check: baseline, drift_detail: ["reachable_acpi"] };
+  const valid = line(record);
+  const generic = errorFor("");
+  for (const invalid of [
+    line(null), line({ startup_check: baseline }), line({ ...record, extra: sensitive }),
+    JSON.stringify({ fence_local_control_drift: record, extra: sensitive }),
+    ...["initial_inventory", "final_readiness", sensitive].map((startup_check) => line({ ...record, startup_check })),
+    ...[[], "reachable_acpi", [sensitive], ["reachable_acpi", "reachable_acpi"],
+      ["reachable_other", "inventory_unix_acpi"], ["reachable_acpi", "reachable_unknown"],
+      ["inventory_unknown", "inventory_tcp"], ["x".repeat(4096)]]
+      .map((drift_detail) => line({ ...record, drift_detail })),
+    valid.slice(0, -1), valid.replace('"startup_check"', '"startup_check":"initial_host","startup_check"'),
+    valid + "\n" + valid, valid + "\n" + line({ ...record, drift_detail: ["reachable_other"] }),
+    valid + "\n" + valid.slice(0, -1),
+  ]) assert.equal(errorFor(invalid), generic);
+  assert.doesNotMatch(errorFor(valid, "local_control_inventory_unavailable"), /startup_check|drift_detail/);
+
+  const inventory = { startup_check: "initial_inventory", drift_detail: ["inventory_unix_other", "inventory_unix_acpi"] };
+  const coarse = errorFor(line(inventory));
+  const pair = ["system_bus", "missing_required_owner"];
+  const single = line({ ...inventory, drift_detail: ["inventory_unix_other"], unix_mismatch: [pair] });
+  assert.ok(errorFor(single).includes('drift_detail=inventory_unix_other; unix_mismatch=[["system_bus","missing_required_owner"]]'));
+  const pairs = [
+    pair, ["unknown", "unreviewed_key"], ["snapd_snap", "activation_rule"], ["uuidd", "instance_count"],
+    ["managed_oom", "unreachable"], ["journal_stdout", "owner_set_mismatch"], ["docker", "unexpected_owner"],
+    ["network_hook", "missing_required_owner"],
+  ];
+  const detailed = line({ ...inventory, unix_mismatch: pairs });
+  assert.ok(errorFor(detailed).includes(
+    `drift_detail=inventory_unix_other,inventory_unix_acpi; unix_mismatch=${JSON.stringify(pairs)} (${code})`));
+  for (const unix_mismatch of [
+    null, [], pair, [null], [{ label: pair[0], rule: pair[1] }], [[pair[0]]], [[...pair, sensitive]],
+    [pair, pair], [pair, [pair[0], "unexpected_owner"]], [pair, [sensitive, "unreachable"]], [[pair[0], sensitive]],
+    [["unknown", "unexpected_owner"]], [[pair[0], "unreviewed_key"]], [["acpi", "instance_count"]],
+    [[pair[0], "activation_rule"]], [["snapd", "missing_required_owner"]], [["docker", "missing_required_owner"]],
+    [...pairs, ["snapd", "activation_rule"]],
+  ]) assert.equal(errorFor(line({ ...inventory, unix_mismatch })), coarse);
+  for (const drift_detail of [["inventory_unix_acpi"], ["inventory_unknown"], ["reachable_other"]]) {
+    const other = { ...record, drift_detail };
+    assert.equal(errorFor(line({ ...other, unix_mismatch: pairs })), errorFor(line(other)));
+  }
+  for (const invalid of [
+    line({ ...inventory, unix_mismatch: pairs, extra: sensitive }),
+    line({ ...inventory, unix_mismatch: pairs, startup_check: "final_readiness" }),
+    detailed.replace('"unix_mismatch"', '"unix_mismatch":[],"unix_mismatch"'),
+    detailed + "\n" + line(inventory),
+  ]) assert.equal(errorFor(invalid), generic);
+  assert.doesNotMatch(errorFor(detailed, "local_control_inventory_unavailable"), /startup_check|drift_detail|unix_mismatch/);
+
+  const manager = { ...inventory, unix_mismatch: [pair, ["manager", "instance_count"]] };
+  const fields = { manager_binding: "one_matches", manager_owner: "reviewed_only" };
+  const full = line({ ...manager, ...fields });
+  for (const manager_binding of ["one_matches", "multiple_match", "none_match", "unverified"]) {
+    for (const manager_owner of ["reviewed_only", "mismatch", "unverified"]) {
+      assert.ok(errorFor(line({ ...manager, manager_binding, manager_owner })).includes(
+        `unix_mismatch=${JSON.stringify(manager.unix_mismatch)}; manager_binding=${manager_binding}; manager_owner=${manager_owner} (${code})`));
+    }
+  }
+  for (const invalid of [undefined, null, ["unverified"], sensitive]) {
+    for (const key of Object.keys(fields)) {
+      assert.equal(errorFor(line({ ...manager, ...fields, [key]: invalid })), errorFor(line(manager)));
+    }
+  }
+  for (const other of [
+    inventory, { ...record, unix_mismatch: manager.unix_mismatch },
+    { ...inventory, unix_mismatch: [["manager", "unexpected_owner"], ["login", "instance_count"]] },
+    { ...inventory, unix_mismatch: [...manager.unix_mismatch, [sensitive, "instance_count"]] },
+  ]) assert.equal(errorFor(line({ ...other, ...fields })), errorFor(line(other)));
+  assert.equal(errorFor(full.replace('"manager_owner"', '"manager_owner":"mismatch","manager_owner"')), generic);
+  assert.equal(errorFor(line(manager) + "\n" + line(fields)), generic);
+  assert.doesNotMatch(errorFor(full, "local_control_inventory_unavailable"), /manager_binding|manager_owner/);
 });
 
 test("post still fails without the protected mount and points to the setup step", () => {
@@ -4981,7 +5127,7 @@ test("reports stale critical evidence without accepting it", (t: any) => {
 });
 
 for (const base of [report, auditReport]) {
-  test(`${base.mode} post explains the first failed local-control scan on both sides of the freshness limit`, (t: any) => {
+  test(`${base.mode} post explains local-control and socket failures on both sides of the freshness limit`, (t: any) => {
     const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "fence-failed-scan-"));
     const paths = {
       ready: path.join(temporary, "ready.json"), report: path.join(temporary, "report.json"),
@@ -5012,6 +5158,7 @@ for (const base of [report, auditReport]) {
     };
     const withScan = {
       ...critical,
+      first_socket_failure: { socket_check: "manager_inventory", socket_detail: "listeners_changed" },
       first_failed_local_control_scan: {
         ...scan, process_name: "fixture_worker_sentinel", process_path: "/example/fixture_binary_sentinel",
         journal: "fixture_journal_first\n::error::fixture_journal_second",
@@ -5029,6 +5176,18 @@ for (const base of [report, auditReport]) {
     assert.match(records[0], /"result":"critical"/);
     const prefix = "Fence failure diagnostic (unverified): ";
     assert.ok(fresh.indexOf(records[0]) < fresh.indexOf(prefix));
+    const socket = { socket_check: base.mode === "block" ? "manager_sealed" : "manager_original", socket_detail: "extra_file" };
+    const socketOnly = JSON.stringify({ ...critical, first_socket_failure: socket });
+    for (const raw of [
+      socketOnly, socketOnly.replace('"socket_detail"', '"socket_detail":"fixture_binary_sentinel","socket_detail"'),
+      socketOnly.replace('"first_socket_failure"', '"first_socket_failure":null,"first_socket_failure"'),
+    ]) {
+      fs.writeFileSync(paths.report, raw);
+      const value = readJsonBounded(paths.report, MAX_REPORT_BYTES, "Fence report");
+      const output = captureStdout(() => assert.throws(() => verifyFinalEvidence(settle(value), paths), criticalError));
+      assert.equal(output.includes(`"first_socket_failure":${JSON.stringify(socket)}`), raw === socketOnly);
+      assert.doesNotMatch(output, rawDetails);
+    }
     for (const value of [critical, { ...critical, first_failed_local_control_scan: { ...scan, attempts: 4 } }]) {
       const fallback = captureStdout(() => {
         assert.throws(() => verifyFinalEvidence(settle(value), paths), criticalError);
@@ -5052,6 +5211,7 @@ for (const base of [report, auditReport]) {
       const diagnostics = output.split("\n").filter((line) => line.startsWith(prefix)).map((line) => JSON.parse(line.slice(prefix.length)));
       assert.deepEqual(diagnostics.map((d) => d.source), sources);
       assert.deepEqual(diagnostics.find((d) => d.source === "resident").first_failed_local_control_scan, scan);
+      assert.deepEqual(diagnostics.find((d) => d.source === "resident").first_socket_failure, withScan.first_socket_failure);
       assert.equal(diagnostics.find((d) => d.source === "dns")?.first_failed_local_control_scan, undefined);
       assert.doesNotMatch(output, rawDetails);
       assert.doesNotMatch(output, /Fence evidence verified/);
@@ -5093,6 +5253,30 @@ test("projects only bounded scan fields from a matching or truncated critical re
       { ...scan, status: "unavailable", unavailable_inputs: ["proc", "proc"] },
       { ...scan, status: "bounds_exceeded", bounds_exceeded: ["::error::injected"] },
     ].map((first_failed_local_control_scan) => ({ ...evidence, first_failed_local_control_scan })),
+  ]) assert.equal(detail(value), undefined);
+  assert.equal(detail(evidence, "dns"), undefined);
+});
+
+test("post socket details require a fixed pair and a related critical resident finding", () => {
+  const pair = { socket_check: "sockets_original", socket_detail: "mode" };
+  const evidence = {
+    resident_health: { status: "critical" }, critical_findings: [{ code: "dns_block_sudo_drift" }], first_socket_failure: pair,
+  };
+  const detail = (value: any, source = "resident") => JSON.parse(postFailureDiagnostic(value, source).split(": ")[1]).first_socket_failure;
+  for (const code of ["dns_block_sudo_drift", "dns_block_container_drift", "dns_audit_container_drift"]) {
+    assert.deepEqual(detail({ ...evidence, critical_findings: [{ code }] }), pair);
+  }
+  const unrelated = { code: "dns_audit_sudo_drift" };
+  const full = Array(MAX_CRITICAL_FINDINGS).fill(unrelated);
+  assert.deepEqual(detail({ ...evidence, critical_findings: full, critical_findings_truncated: true }), pair);
+  for (const value of [
+    { ...evidence, resident_health: { status: "healthy" } },
+    { ...evidence, critical_findings: full },
+    { ...evidence, critical_findings: [unrelated], critical_findings_truncated: true },
+    { ...evidence, critical_findings: [{ code: "local_control_inventory_unknown" }] },
+    ...[null, {}, [pair], { socket_check: pair.socket_check }, { ...pair, socket_check: "manager_helper" },
+      { ...pair, extra: "private" }, { ...pair, socket_detail: "::error::injected" },
+    ].map((first_socket_failure) => ({ ...evidence, first_socket_failure })),
   ]) assert.equal(detail(value), undefined);
   assert.equal(detail(evidence, "dns"), undefined);
 });
