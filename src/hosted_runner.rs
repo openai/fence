@@ -3,6 +3,15 @@ pub(crate) mod ubuntu26;
 
 use serde::Serialize;
 
+pub(crate) mod acpi {
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) const PATH: &str = "/run/acpid.socket";
+    pub(crate) const NAME_SHA256: &str =
+        "bd2ac0ffbc30238ee008d2538c48380a07484b43099cc924d90a4e56a8224cb9";
+    pub(crate) const EXECUTABLE: &str = "/usr/sbin/acpid";
+    pub(crate) const CGROUP: &str = "/system.slice/acpid.service";
+}
+
 pub const HOSTED_RUNNER_FINGERPRINT_SCHEMA_VERSION: u32 = 3;
 pub const UNIX_NAME_HASH_SCHEMA_V1: &str = "fence-unix-name-v1";
 pub const SUDO_POLICY_DIGEST_PROFILE_EXACT_FILE_V1: &str = "exact_file_v1";
@@ -525,6 +534,22 @@ pub fn hosted_runner_fingerprint_requirement() -> HostedRunnerFingerprintV3 {
                     AcceptedUnixListenerV2 {
                         socket_type: "stream",
                         name_kind: "filesystem",
+                        name_sha256: acpi::NAME_SHA256,
+                        owners: vec![
+                            AcceptedLocalControlOwnerV2 {
+                                uid: 0,
+                                executable_basename: "acpid",
+                                canonical_executable: acpi::EXECUTABLE,
+                                unified_cgroup: acpi::CGROUP,
+                                processes: 1,
+                            },
+                            SYSTEMD_OWNER,
+                        ],
+                        instances: 1,
+                    },
+                    AcceptedUnixListenerV2 {
+                        socket_type: "stream",
+                        name_kind: "filesystem",
                         name_sha256: "ded56518cb66a7ddcdf9434f3280745cbb457869ea692d34cf0df494949bca96",
                         owners: vec![SYSTEMD_OWNER],
                         instances: 1,
@@ -760,7 +785,6 @@ mod tests {
         assert_eq!(inventory.unix_name_hash_schema, UNIX_NAME_HASH_SCHEMA_V1);
         assert_eq!(inventory.root_container_processes.len(), 2);
         assert_eq!(inventory.tcp_listeners.len(), 2);
-        assert_eq!(inventory.unix_listeners.len(), 10);
         assert_eq!(
             inventory
                 .root_container_processes
@@ -815,6 +839,7 @@ mod tests {
                 "68c0b0a26da3ac420889ddd0ab629df3f9defb482cf5a9daf7fdcd28ee545f29",
                 "8b5e213b2b72a7033476e1f46afb302f0e4123c6e6fd746f77eeb744050e3b91",
                 "ac10a069436547a18b02df8078e06421de7fc8953887fcc32f817af06b1b09bb",
+                acpi::NAME_SHA256,
                 "ded56518cb66a7ddcdf9434f3280745cbb457869ea692d34cf0df494949bca96",
                 "e84916b142c7b55bdf364843e9360867ec403fc602cfb662c95d6299ebfb8e77",
                 "f7978cc2493e0ecd56d54a3f49e36c3bde79b3ac281baa0a0aed0efab0898c23",
@@ -829,6 +854,7 @@ mod tests {
             vec![
                 "abstract",
                 "abstract",
+                "filesystem",
                 "filesystem",
                 "filesystem",
                 "filesystem",
