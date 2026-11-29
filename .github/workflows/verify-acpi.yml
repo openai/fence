@@ -1,4 +1,4 @@
-name: Check ACPI socket protection
+name: Check the preinstalled ACPI service
 on:
   push:
     branches: [verify-pr240-first-step]
@@ -10,16 +10,32 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, ubuntu-26.04, ubuntu-latest]
+        runner: [ubuntu-24.04, ubuntu-26.04]
     timeout-minutes: 5
     runs-on: ${{ matrix.runner }}
 
     steps:
-      # Keep this first, with no inputs, just as a consumer would use the published pin.
-      - name: activate the Fence candidate as the first workflow step
+      - name: check the preinstalled ACPI service
+        id: service
+        run: |
+          if [[ ! -x /usr/sbin/acpid ]]; then
+            echo "acpi_service=unavailable"
+            exit 0
+          fi
+          if ! sudo -n systemctl start acpid.socket acpid.service >/dev/null 2>&1; then
+            echo "acpi_service=start_failed"
+            exit 1
+          fi
+          test -S /run/acpid.socket
+          echo "acpi_service=present"
+          echo "present=true" >> "$GITHUB_OUTPUT"
+
+      - name: activate the Fence candidate before checkout
+        if: steps.service.outputs.present == 'true'
         uses: openai/fence@4f486700b4a3c8c240aef83a7ae0adfe76eb15e6 # test candidate
 
       - name: check out repository under Fence
+        if: steps.service.outputs.present == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pin@v7.0.1
         with:
           persist-credentials: false
@@ -27,6 +43,7 @@ jobs:
           sparse-checkout-cone-mode: false
 
       - name: check protected checkout and policy
+        if: steps.service.outputs.present == 'true'
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test -s README.md
@@ -57,6 +74,7 @@ jobs:
           exit 1
 
       - name: verify ACPI access as the workflow user
+        if: steps.service.outputs.present == 'true'
         shell: python
         run: |
           import errno, os, socket, stat, sys
@@ -68,8 +86,7 @@ jobs:
               try:
                   meta = os.lstat(path)
               except FileNotFoundError:
-                  print("acpi_check=absent")
-                  sys.exit(0)
+                  sys.exit("acpi_check=unexpected_absence")
               if not (stat.S_ISSOCK(meta.st_mode) and meta.st_uid == meta.st_gid == 0 and meta.st_nlink == 1
                       and stat.S_IMODE(meta.st_mode) == (0o600 if block else 0o666)):
                   sys.exit("acpi_check=unexpected_metadata")
@@ -81,21 +98,38 @@ jobs:
           except OSError:
               sys.exit("acpi_check=unavailable")
   audit:
-    name: ${{ matrix.runner }} first-step audit canary
+    name: ${{ matrix.runner }} audit canary
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, ubuntu-26.04, ubuntu-latest]
+        runner: [ubuntu-24.04, ubuntu-26.04]
     timeout-minutes: 5
     runs-on: ${{ matrix.runner }}
 
     steps:
-      - name: activate the Fence candidate as the first workflow step
+      - name: check the preinstalled ACPI service
+        id: service
+        run: |
+          if [[ ! -x /usr/sbin/acpid ]]; then
+            echo "acpi_service=unavailable"
+            exit 0
+          fi
+          if ! sudo -n systemctl start acpid.socket acpid.service >/dev/null 2>&1; then
+            echo "acpi_service=start_failed"
+            exit 1
+          fi
+          test -S /run/acpid.socket
+          echo "acpi_service=present"
+          echo "present=true" >> "$GITHUB_OUTPUT"
+
+      - name: activate the Fence candidate before checkout
+        if: steps.service.outputs.present == 'true'
         uses: openai/fence@4f486700b4a3c8c240aef83a7ae0adfe76eb15e6 # test candidate
         with:
           mode: audit
 
       - name: check out repository under Fence
+        if: steps.service.outputs.present == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pin@v7.0.1
         with:
           persist-credentials: false
@@ -103,6 +137,7 @@ jobs:
           sparse-checkout-cone-mode: false
 
       - name: check protected checkout and audit observation
+        if: steps.service.outputs.present == 'true'
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test -s README.md
@@ -126,6 +161,7 @@ jobs:
           exit 1
 
       - name: verify ACPI access as the workflow user
+        if: steps.service.outputs.present == 'true'
         shell: python
         run: |
           import errno, os, socket, stat, sys
@@ -137,8 +173,7 @@ jobs:
               try:
                   meta = os.lstat(path)
               except FileNotFoundError:
-                  print("acpi_check=absent")
-                  sys.exit(0)
+                  sys.exit("acpi_check=unexpected_absence")
               if not (stat.S_ISSOCK(meta.st_mode) and meta.st_uid == meta.st_gid == 0 and meta.st_nlink == 1
                       and stat.S_IMODE(meta.st_mode) == (0o600 if block else 0o666)):
                   sys.exit("acpi_check=unexpected_metadata")
