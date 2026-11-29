@@ -179,10 +179,15 @@ function fenceErrorCodeFromJournal(output: string): string | undefined {
   return undefined;
 }
 
-const STARTUP_OWNERSHIP_CHECKS = new Set([
+const STARTUP_DRIFT_CHECKS = new Set([
   "initial_host", "initial_inventory", "setup_host", "container_disable", "container_verification",
-  "post_lockdown_baseline", "final_readiness", "docker_dns", "container_availability",
+  "post_lockdown_baseline", "docker_dns", "container_availability",
 ]);
+const STARTUP_OWNERSHIP_CHECKS = new Set([...STARTUP_DRIFT_CHECKS, "final_readiness"]);
+const INVENTORY_DRIFT_DETAILS = new Set([
+  "inventory_container", "inventory_tcp", "inventory_unix_acpi", "inventory_unix_other",
+]);
+const REACHABLE_DRIFT_DETAILS = new Set(["reachable_acpi", "reachable_other"]);
 const OWNERSHIP_IDENTITY_DETAILS = new Set([
   "snapd_pin_conflict", "snap_socket_check_failed", "unix_socket_check_failed", "tcp_socket_check_failed",
   "executable_unverified", "cgroup_unverified",
@@ -222,6 +227,33 @@ function localControlDiagnosticFromJournal(output: string, expectedStatus?: stri
     } catch {
       // Ignore other journal messages and never forward their contents.
     }
+  }
+  return undefined;
+}
+
+function localControlDriftFromJournal(output: string): string | undefined {
+  const lines = output.split(/\r?\n/).filter((line) => line.includes("fence_local_control_drift"));
+  if (lines.length !== 1 || lines[0].length > 4096) return undefined;
+  try {
+    const document = JSON.parse(lines[0]);
+    const record = document?.fence_local_control_drift;
+    // The native record is compact JSON. Round-trip it to reject duplicate keys.
+    if (!record || Object.keys(document).length !== 1 || Object.keys(record).length !== 2 ||
+      JSON.stringify(document) !== lines[0]) return undefined;
+    const { startup_check, drift_detail } = record;
+    if (!STARTUP_DRIFT_CHECKS.has(startup_check) || !Array.isArray(drift_detail) ||
+      drift_detail.length === 0 || drift_detail.length > INVENTORY_DRIFT_DETAILS.size ||
+      new Set(drift_detail).size !== drift_detail.length) return undefined;
+    const inventory = drift_detail.every((d) => INVENTORY_DRIFT_DETAILS.has(d)) ||
+      (drift_detail.length === 1 && drift_detail[0] === "inventory_unknown");
+    const reachable = startup_check === "post_lockdown_baseline" &&
+      (drift_detail.every((d) => REACHABLE_DRIFT_DETAILS.has(d)) ||
+        (drift_detail.length === 1 && drift_detail[0] === "reachable_unknown"));
+    if (inventory || reachable) {
+      return `startup_check=${startup_check}; drift_detail=${drift_detail.join(",")}`;
+    }
+  } catch {
+    // Missing or ambiguous evidence leaves the original fatal error intact.
   }
   return undefined;
 }
@@ -348,6 +380,7 @@ function reportedStartupFailure(output: string): { code: string; reason: string 
       break;
     case "local_control_inventory_additive_drift":
       reason = "the runner exposed an unreviewed privileged service, endpoint, or owner";
+      detail = localControlDriftFromJournal(output);
       break;
     case "local_control_inventory_unreviewed_reduction":
       reason = "an expected local service endpoint or owner was missing";

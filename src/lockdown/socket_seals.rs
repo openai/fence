@@ -1,6 +1,9 @@
 //! Protect the original socket inode and its host pathname through readiness.
-use super::{LockdownError, TrustedExecutable, TrustedExecutableSet, fixed_command};
-use crate::hosted_runner::ubuntu26::CONTROL_SOCKETS;
+use super::{
+    LockdownError, TrustedExecutable, TrustedExecutableSet, fixed_command, runner_path_writable,
+};
+use crate::hosted_runner::{acpi, ubuntu26::CONTROL_SOCKETS};
+use crate::local_control::{SOCKET_PROBE_TIMEOUT, UnixListener, reviewed_acpi_listener};
 use std::fs::{self, File, Metadata, OpenOptions, Permissions};
 use std::io::Read;
 use std::os::fd::AsRawFd;
@@ -41,17 +44,49 @@ fn check(value: bool) -> Result<(), LockdownError> {
 }
 
 impl SocketSeals {
+    pub(super) fn capture_acpi(
+        tools: &TrustedExecutableSet,
+        listeners: &[UnixListener],
+    ) -> Result<Self, LockdownError> {
+        let mut seals = Self::default();
+        let present = acpi_present()?;
+        check(acpi_matches_inventory(present, listeners))?;
+        if present {
+            verify_host_namespace()?;
+            seals.sockets.push(Seal::capture(acpi::PATH, 0)?);
+            seals.verify_original(tools)?;
+        }
+        Ok(seals)
+    }
+
+    pub(super) fn verify_original(
+        &self,
+        tools: &TrustedExecutableSet,
+    ) -> Result<(), LockdownError> {
+        self.verify_paths(false)?;
+        if let Some(seal) = self.sockets.first() {
+            verify_host_namespace()?;
+            check(!seal.bind_attempted && seal.visible(ORIGINAL)?.1 == seal.original_mount)?;
+            verify_acls(tools, &self.sockets, ORIGINAL)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn restrict(&mut self, tools: &TrustedExecutableSet) -> Result<(), LockdownError> {
-        check(tools.uses_ubuntu26_layout() && self.sockets.is_empty())?;
+        self.verify_original(tools)?;
+        if !tools.uses_ubuntu26_layout() && self.sockets.is_empty() {
+            return Ok(());
+        }
         verify_host_namespace()?;
-        let inventory = tools
-            .reviewed_local_control_inventory()
-            .map_err(|_| failed())?;
         // Capture every original before changing even one pathname or mode.
-        self.sockets = CONTROL_SOCKETS
-            .iter()
-            .filter(|entry| entry.requires_block_seal())
-            .map(|entry| {
+        if tools.uses_ubuntu26_layout() {
+            let inventory = tools
+                .reviewed_local_control_inventory()
+                .map_err(|_| failed())?;
+            for entry in CONTROL_SOCKETS
+                .iter()
+                .filter(|entry| entry.requires_block_seal())
+            {
                 let listener = inventory
                     .unix_listeners
                     .iter()
@@ -63,9 +98,9 @@ impl SocketSeals {
                     .map(|owner| owner.uid)
                     .max()
                     .ok_or_else(failed)?;
-                Seal::capture(entry.path, service_uid)
-            })
-            .collect::<Result<_, _>>()?;
+                self.sockets.push(Seal::capture(entry.path, service_uid)?);
+            }
+        }
         verify_acls(tools, &self.sockets, ORIGINAL)?;
         for seal in &mut self.sockets {
             seal.bind(tools)?;
@@ -79,20 +114,33 @@ impl SocketSeals {
     }
 
     pub(super) fn verify(&self, tools: &TrustedExecutableSet) -> Result<(), LockdownError> {
-        check(
-            tools.uses_ubuntu26_layout()
-                && self.sockets.len()
-                    == CONTROL_SOCKETS
-                        .iter()
-                        .filter(|entry| entry.requires_block_seal())
-                        .count(),
-        )?;
+        self.verify_paths(tools.uses_ubuntu26_layout())?;
+        if self.sockets.is_empty() {
+            return Ok(());
+        }
         verify_host_namespace()?;
         for seal in &self.sockets {
             check(seal.chmod_attempted)?;
             seal.verify_owned(SEALED)?;
+            if seal.path == acpi::PATH {
+                check(!runner_path_writable(
+                    tools,
+                    Path::new(seal.path).as_os_str(),
+                    SOCKET_PROBE_TIMEOUT,
+                )?)?;
+                seal.verify_owned(SEALED)?;
+            }
         }
         verify_acls(tools, &self.sockets, SEALED)
+    }
+
+    fn verify_paths(&self, require_ubuntu26: bool) -> Result<(), LockdownError> {
+        check(
+            self.sockets
+                .iter()
+                .map(|seal| seal.path)
+                .eq(expected_paths(require_ubuntu26, acpi_present()?)),
+        )
     }
 
     pub(super) fn rollback(&mut self, tools: &TrustedExecutableSet) -> Result<bool, LockdownError> {
@@ -112,6 +160,38 @@ impl SocketSeals {
         self.sockets.clear();
         Ok(changed)
     }
+}
+
+fn acpi_present() -> Result<bool, LockdownError> {
+    match fs::symlink_metadata(acpi::PATH) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(failed()),
+    }
+}
+
+fn acpi_matches_inventory(present: bool, listeners: &[UnixListener]) -> bool {
+    let mut rows = listeners
+        .iter()
+        .filter(|row| row.name_sha256 == acpi::NAME_SHA256);
+    match rows.next() {
+        None => !present,
+        Some(row) => {
+            present && rows.next().is_none() && row.runner_reachable && reviewed_acpi_listener(row)
+        }
+    }
+}
+
+fn expected_paths(
+    require_ubuntu26: bool,
+    acpi_present: bool,
+) -> impl Iterator<Item = &'static str> {
+    acpi_present.then_some(acpi::PATH).into_iter().chain(
+        CONTROL_SOCKETS
+            .iter()
+            .filter(move |entry| require_ubuntu26 && entry.requires_block_seal())
+            .map(|entry| entry.path),
+    )
 }
 
 impl Seal {
@@ -361,6 +441,45 @@ fn exact_acls(data: &[u8], count: usize, expected: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optional_acpi_requires_filesystem_and_reviewed_inventory_to_agree() {
+        let inventory = crate::hosted_runner::hosted_runner_fingerprint_requirement()
+            .accepted
+            .local_control_inventory;
+        let mut rows = crate::local_control::accepted_local_control_snapshot(&inventory)
+            .unwrap()
+            .unix_listeners;
+        assert!(acpi_matches_inventory(true, &rows));
+        assert!(!acpi_matches_inventory(false, &rows));
+        let index = rows
+            .iter()
+            .position(|row| row.name_sha256 == acpi::NAME_SHA256)
+            .unwrap();
+        rows.push(rows[index].clone());
+        assert!(!acpi_matches_inventory(true, &rows));
+        rows.pop();
+        rows[index].runner_reachable = false;
+        assert!(!acpi_matches_inventory(true, &rows));
+        rows[index].runner_reachable = true;
+        rows[index].owners.pop();
+        assert!(!acpi_matches_inventory(true, &rows));
+        rows.remove(index);
+        assert!(acpi_matches_inventory(false, &rows));
+        assert!(!acpi_matches_inventory(true, &rows));
+    }
+
+    #[test]
+    fn optional_acpi_cannot_replace_any_required_seal_on_either_layout() {
+        for ubuntu26 in [false, true] {
+            let required: Vec<_> = expected_paths(ubuntu26, false).collect();
+            assert_eq!(required.is_empty(), !ubuntu26);
+            assert!(!required.contains(&acpi::PATH));
+            let mut all = expected_paths(ubuntu26, true);
+            assert_eq!(all.next(), Some(acpi::PATH));
+            assert!(all.eq(required));
+        }
+    }
 
     #[test]
     fn seals_require_exact_base_acl_for_every_descriptor() {

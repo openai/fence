@@ -26,11 +26,10 @@ const MAX_PROC_SELF_STAT_BYTES: u64 = 4 * 1024;
 const MAX_HOST_IDENTITY_FILE_BYTES: u64 = 256 * 1024;
 const REVIEWED_HOST_ANCESTORS: [&str; 2] = ["/etc", "/usr"];
 // Private provider entry points retain the logical sudo, visudo and test diagnostics.
-const UBUNTU26_HELPERS: [(TrustedExecutable, &str); 4] = [
+const UBUNTU26_HELPERS: [(TrustedExecutable, &str); 3] = [
     (TrustedExecutable::ClassicSudo, "4755"),
     (TrustedExecutable::ClassicVisudo, "0755"),
     (TrustedExecutable::GnuTest, "0755"),
-    (TrustedExecutable::Getfacl, "0755"),
 ];
 
 #[derive(Debug, Clone, Copy, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -406,6 +405,19 @@ impl TrustedExecutableSet {
                 );
             }
         }
+        // Both layouts need the ACL verifier when the optional ACPI socket exists.
+        if is_ubuntu26
+            || !matches!(
+                fs::symlink_metadata(crate::hosted_runner::acpi::PATH),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            )
+        {
+            let tool = TrustedExecutable::Getfacl;
+            executables.insert(
+                tool,
+                PinnedExecutable::capture(Path::new(tool.path()), ROOT_UID, ROOT_GID, 0o755)?,
+            );
+        }
         drop(standard_descriptor_reservations);
         let set = Self {
             executables,
@@ -447,6 +459,14 @@ impl TrustedExecutableSet {
                     runner_searchable: true,
                 }
             }));
+        }
+        if self.executables.contains_key(&TrustedExecutable::Getfacl) {
+            let path = TrustedExecutable::Getfacl.path();
+            paths.push(AcceptedTrustedExecutableV2 {
+                path,
+                canonical_target: path,
+                mode: "0755",
+            });
         }
         (paths, directories)
     }
