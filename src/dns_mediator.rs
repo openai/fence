@@ -2521,18 +2521,24 @@ fn observe_local_control(
 
 fn verify_pre_activation_local_control(
     executables: &TrustedExecutableSet,
+    lockdown: &mut SystemLockdownControl,
 ) -> Result<LocalControlSnapshot, DnsMediationError> {
     let accepted = executables
         .reviewed_local_control_inventory()
         .map_err(|error| DnsMediationError::new(error.code, error.message))?;
     let expected = accepted_local_control_snapshot(&accepted).map_err(local_control_error)?;
+    let check = Some(StartupCheck::InitialInventory);
     let observed = observe_local_control(
         executables,
         &NoCurrentFenceOwner,
         MissingOwnerRetry::Reviewed(&expected),
-        Some(StartupCheck::InitialInventory),
+        check,
     );
-    verify_reviewed_local_control_snapshot(&expected, &observed).map_err(local_control_error)?;
+    verify_reviewed_local_control_snapshot(&expected, &observed, check)
+        .map_err(local_control_error)?;
+    lockdown
+        .capture_acpi(&observed.snapshot.unix_listeners)
+        .map_err(lockdown_error)?;
     Ok(observed.snapshot)
 }
 
@@ -2540,7 +2546,7 @@ fn establish_local_control_baseline(
     mediation: &DnsMediationSession,
     posture: LockdownPosture,
     initial: &LocalControlSnapshot,
-    lockdown: Option<&SystemLockdownControl>,
+    lockdown: &SystemLockdownControl,
 ) -> Result<LocalControlSnapshot, DnsMediationError> {
     let accepted_inventory = mediation
         .routing
@@ -2548,19 +2554,9 @@ fn establish_local_control_baseline(
         .reviewed_local_control_inventory()
         .map_err(|error| DnsMediationError::new(error.code, error.message))?;
     let projected;
-    let initial = if posture != LockdownPosture::Audit
-        && mediation.routing.executables.uses_ubuntu26_layout()
-    {
-        lockdown
-            .ok_or_else(|| {
-                DnsMediationError::new(
-                    "local_control_inventory_incomplete",
-                    "host control sockets were not restricted",
-                )
-            })?
-            .verify_socket_seals()
-            .map_err(lockdown_error)?;
-        projected = initial.clone().without_sealed_ubuntu26_sockets();
+    let initial = if posture != LockdownPosture::Audit {
+        lockdown.verify_socket_seals().map_err(lockdown_error)?;
+        projected = initial.clone().without_sealed_sockets();
         &projected
     } else {
         initial
@@ -2574,16 +2570,13 @@ fn establish_local_control_baseline(
         }
     };
     let observed = mediation.observe_local_control(retry, Some(StartupCheck::PostLockdownBaseline));
+    let ubuntu26 = mediation.routing.executables.uses_ubuntu26_layout();
     if posture != LockdownPosture::Audit
-        && mediation.routing.executables.uses_ubuntu26_layout()
         && observed.snapshot.unix_listeners.iter().any(|listener| {
-            crate::hosted_runner::ubuntu26::CONTROL_SOCKETS
-                .iter()
-                .any(|entry| {
-                    entry.name_sha256 == listener.name_sha256 && entry.requires_block_seal()
-                })
+            crate::local_control::requires_block_seal(&listener.name_sha256, ubuntu26)
         })
     {
+        crate::local_control::report_reachable_drift(&observed, ubuntu26);
         return Err(DnsMediationError::new(
             "local_control_inventory_additive_drift",
             "an isolated host control endpoint remains reachable",
@@ -2689,7 +2682,7 @@ impl<R: RuntimeDocumentStore> DnsMediatedAuditSession<R> {
                 &mediation,
                 LockdownPosture::Audit,
                 initial_local_control,
-                None,
+                &lockdown,
             )
         })();
         let mut local_control_baseline = match setup_result {
@@ -2723,8 +2716,10 @@ impl<R: RuntimeDocumentStore> DnsMediatedAuditSession<R> {
             let _ = runtime.replace_report(&evidence);
             return Err(runtime_error(error));
         }
-        evidence.resident_health = match mediation
-            .verify_before_readiness(&mut local_control_baseline)
+        evidence.resident_health = match lockdown
+            .verify_unmodified_acpi()
+            .map_err(lockdown_error)
+            .and_then(|()| mediation.verify_before_readiness(&mut local_control_baseline))
         {
             Ok(health) => health,
             Err(error) => {
@@ -2869,6 +2864,13 @@ impl<R: RuntimeDocumentStore> DnsMediatedAuditSession<R> {
             let observed = self
                 ._mediation
                 .observe_local_control(MissingOwnerRetry::Never, None);
+            if self.lockdown.verify_unmodified_acpi().is_err() {
+                verification_succeeded = false;
+                self.record_critical(
+                    "local_control_inventory_drift",
+                    "host control socket metadata drifted after observation readiness",
+                );
+            }
             if let Err(error) = observed.verify_resident_baseline(
                 &mut self.local_control_baseline,
                 &mut self.evidence.first_failed_local_control_scan,
@@ -3087,7 +3089,7 @@ impl<R: RuntimeDocumentStore> DnsMediatedBlockSession<R> {
                 &mediation,
                 scope.lockdown_posture(),
                 initial_local_control,
-                Some(&lockdown),
+                &lockdown,
             )
         })();
         let mut local_control_baseline = match setup_result {
@@ -3585,7 +3587,7 @@ pub fn run_protected_service(config: &Path) -> Result<(), DnsMediationError> {
     lockdown
         .verify_supported_host_at(StartupCheck::InitialHost)
         .map_err(lockdown_error)?;
-    let initial_local_control = verify_pre_activation_local_control(&executables)?;
+    let initial_local_control = verify_pre_activation_local_control(&executables, &mut lockdown)?;
 
     match (plan.assurance_status, plan.container_policy) {
         (AssuranceStatus::AuditObservationOnly, None) => {
@@ -3691,7 +3693,7 @@ pub fn run_selected_profile_runtime_test_service(
     lockdown
         .verify_supported_host_at(StartupCheck::InitialHost)
         .map_err(lockdown_error)?;
-    let initial_local_control = verify_pre_activation_local_control(&executables)?;
+    let initial_local_control = verify_pre_activation_local_control(&executables, &mut lockdown)?;
     let runtime =
         TestRuntimeStore::create(runtime_root, &plan.invocation_id).map_err(runtime_error)?;
     let (materialization_submitter, materialization_requests) = materialization_request_channel();

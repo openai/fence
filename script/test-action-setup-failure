@@ -86,6 +86,30 @@ grep -Fq "Fence resident service exited while the Action was waiting for readine
 grep -Eq "^::error::Fence could not verify readiness: .*unavailable=socket_ownership; bounds=none; startup_check=$ownership_check; ownership_detail=([a-z_]+,)*identity_not_reviewed(,[a-z_]+)*,tcp_socket_check_failed,executable_unverified(,[a-z_]+)* \(local_control_inventory_unavailable\)" "$stderr" ||
   die "Action setup did not report the unreviewed owner in the expected startup check"
 
+# PID 1 is reviewed, but this additional abstract Unix listener is not.
+drift_fixture=fence-inventory-fixture
+sudo --non-interactive systemd-run --unit="$drift_fixture" --uid=runner \
+  --socket-property="ListenStream=@$drift_fixture" /usr/bin/true >/dev/null 2>&1 ||
+  die "Action drift fixture did not start"
+drift_invocation=action-startup-drift
+drift_exit=0
+INPUT_INVOCATION_ID="$drift_invocation" GITHUB_STATE="$temporary_directory/drift-state" \
+  GITHUB_STEP_SUMMARY="$summary" node action/main.cts >"$stdout" 2>"$stderr" || drift_exit=$?
+sudo --non-interactive systemctl stop "$drift_fixture.socket" >/dev/null 2>&1 ||
+  die "Action drift fixture did not stop"
+[[ "$drift_exit" == 1 && ! -e "/run/fence/$drift_invocation/ready.json" ]] ||
+  die "Action setup unexpectedly accepted an unreviewed listener"
+unknown_pair='\[\["unknown","unreviewed_key"\]\]'
+grep -Eq "^::error::Fence could not verify readiness: .*startup_check=$ownership_check; drift_detail=inventory_unix_other; unix_mismatch=$unknown_pair \(local_control_inventory_additive_drift\)" "$stderr" ||
+  die "Action setup did not report Unix inventory drift in the expected startup check"
+if grep -Fq "$drift_fixture" "$stdout" "$stderr" "$summary"; then
+  die "Action setup disclosed the drift fixture"
+fi
+echo "Startup drift diagnostic verified"
+sudo --non-interactive /usr/bin/timeout --kill-after=2 15 /usr/bin/python3 -I -S -B \
+  "$DIR/script/lib/test_manager_extra_access.py" --hosted 2>/dev/null ||
+  die "Manager diagnostic fixture verification failed"
+
 if INPUT_CONFIG='{"schema_version":1,"mode":"audit","invocation_id":"Action_Invalid","allowlist":[]}' \
   GITHUB_STATE="$state" \
   GITHUB_STEP_SUMMARY="$summary" \

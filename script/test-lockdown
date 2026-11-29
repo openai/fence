@@ -60,10 +60,10 @@ acl_fixture=""
 rollback_version=""
 if [[ "$scenario" == "rollback" ]]; then
   rollback_version="$(python3 -E -c 'import platform; print(platform.freedesktop_os_release()["VERSION_ID"])')"
+  original_sockets="$(python3 -E script/lib/socket_evidence.py rollback)"
+  [[ "$original_sockets" =~ ^[0-9a-f]{64}$ ]] || die "missing socket identity evidence before rollback"
 fi
 if [[ "$rollback_version" == "26.04" ]]; then
-  original_sockets="$(python3 -E script/lib/ubuntu26_socket_evidence.py rollback)"
-  [[ "$original_sockets" =~ ^[0-9a-f]{64}$ ]] || die "missing socket identity evidence before rollback"
   for provider in /usr/bin/sudo /usr/bin/sudo.ws; do
     "$provider" --non-interactive --reset-timestamp /usr/bin/true >/dev/null
   done
@@ -150,9 +150,11 @@ elif scenario == "rollback":
     require(rollback_error_code == "none", f"rollback error: {rollback_error_code}")
 PY
 
-if [[ "$rollback_version" == "26.04" ]]; then
-  restored_sockets="$(python3 -E script/lib/ubuntu26_socket_evidence.py rollback)"
+if [[ "$scenario" == "rollback" ]]; then
+  restored_sockets="$(python3 -E script/lib/socket_evidence.py rollback)"
   [[ "$restored_sockets" == "$original_sockets" ]] || die "socket rollback did not restore the original inodes, mounts and permissions"
+fi
+if [[ "$rollback_version" == "26.04" ]]; then
   for provider in /usr/bin/sudo /usr/bin/sudo.ws; do
     "$provider" --non-interactive --reset-timestamp /usr/bin/true >/dev/null
   done
