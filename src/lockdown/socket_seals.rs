@@ -7,7 +7,9 @@ use crate::hosted_runner::{
     ubuntu26::{CONTROL_SOCKETS, MANAGER_PATH},
 };
 use crate::local_control::{
-    MAX_UNIX_LISTENERS, SOCKET_PROBE_TIMEOUT, UnixListener, reviewed_acpi_listener,
+    MAX_UNIX_LISTENERS, SOCKET_PROBE_TIMEOUT, SealFailure,
+    SealFailure::{Acl, ExtraFile, Layout, Mode, Mount, Namespace, RunnerAccess, VisibleFile},
+    SocketFailure, UnixListener, reviewed_acpi_listener,
 };
 use std::collections::BTreeSet;
 use std::fs::{self, File, Metadata, OpenOptions, Permissions};
@@ -56,23 +58,61 @@ fn check(value: bool) -> Result<(), LockdownError> {
     value.then_some(()).ok_or_else(failed)
 }
 
+fn require(value: bool, reason: SealFailure) -> Result<(), SealFailure> {
+    value.then_some(()).ok_or(reason)
+}
+
+impl From<SealFailure> for LockdownError {
+    fn from(_: SealFailure) -> Self {
+        failed()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Stage {
+    Original,
+    Restrict,
+    Sealed,
+}
+
+impl Stage {
+    fn report(self, tools: &TrustedExecutableSet, manager: bool) -> impl Fn(&SealFailure) + Copy {
+        move |&reason| {
+            tools.record_socket_failure(match (self, manager) {
+                (Self::Original, true) => SocketFailure::ManagerOriginal(reason),
+                (Self::Original, false) => SocketFailure::SocketsOriginal(reason),
+                (Self::Restrict, true) => SocketFailure::ManagerRestrict(reason),
+                (Self::Restrict, false) => SocketFailure::SocketsRestrict(reason),
+                (Self::Sealed, true) => SocketFailure::ManagerSealed(reason),
+                (Self::Sealed, false) => SocketFailure::SocketsSealed(reason),
+            })
+        }
+    }
+}
+
 impl SocketSeals {
     pub(super) fn capture_control_sockets(
         tools: &TrustedExecutableSet,
         listeners: &[UnixListener],
     ) -> Result<Self, LockdownError> {
         let mut seals = Self::default();
-        let present = acpi_present()?;
-        check(acpi_matches_inventory(present, listeners))?;
+        let report = Stage::Original.report(tools, false);
+        let present = acpi_present().inspect_err(report)?;
+        require(acpi_matches_inventory(present, listeners), Layout).inspect_err(report)?;
         if present {
-            verify_host_namespace()?;
-            seals.sockets.push(Seal::capture(acpi::PATH, 0)?);
+            verify_host_namespace().inspect_err(report)?;
+            seals
+                .sockets
+                .push(Seal::capture(acpi::PATH, 0).inspect_err(report)?);
         }
         if let Some(files) = tools.manager_files.get() {
-            check(tools.uses_ubuntu26_layout())?;
-            verify_host_namespace()?;
-            let visible = Seal::capture(MANAGER_PATH, 0)?;
-            seals.manager_extras = visible.capture_extras(&files.visible, &files.extras)?;
+            let manager = Stage::Original.report(tools, true);
+            require(tools.uses_ubuntu26_layout(), Layout).inspect_err(manager)?;
+            verify_host_namespace().inspect_err(report)?;
+            let visible = Seal::capture(MANAGER_PATH, 0).inspect_err(manager)?;
+            seals.manager_extras = visible
+                .capture_extras(&files.visible, &files.extras)
+                .inspect_err(manager)?;
             seals.sockets.push(visible);
         }
         seals.verify_original(tools)?;
@@ -83,15 +123,17 @@ impl SocketSeals {
         &self,
         tools: &TrustedExecutableSet,
     ) -> Result<(), LockdownError> {
-        self.verify_paths(tools, false)?;
+        self.verify_paths(tools, Stage::Original, false)?;
         if self.sockets.is_empty() {
             return Ok(());
         }
-        verify_host_namespace()?;
+        verify_host_namespace().inspect_err(Stage::Original.report(tools, false))?;
         for seal in &self.sockets {
-            check(!seal.bind_attempted && seal.visible(ORIGINAL)?.1 == seal.original_mount)?;
+            let report = Stage::Original.report(tools, seal.path == MANAGER_PATH);
+            require(!seal.bind_attempted, Mount).inspect_err(report)?;
+            seal.verify_unmounted().inspect_err(report)?;
         }
-        self.verify_files(tools, ORIGINAL)
+        self.verify_files(tools, Stage::Original)
     }
 
     pub(super) fn restrict(&mut self, tools: &TrustedExecutableSet) -> Result<(), LockdownError> {
@@ -99,12 +141,14 @@ impl SocketSeals {
         if !tools.uses_ubuntu26_layout() && self.sockets.is_empty() {
             return Ok(());
         }
-        verify_host_namespace()?;
+        let report = Stage::Restrict.report(tools, false);
+        verify_host_namespace().inspect_err(report)?;
         // Capture every original before changing even one pathname or mode.
         if tools.uses_ubuntu26_layout() {
             let inventory = tools
                 .reviewed_local_control_inventory()
-                .map_err(|_| failed())?;
+                .map_err(|_| Layout)
+                .inspect_err(report)?;
             for entry in CONTROL_SOCKETS
                 .iter()
                 .filter(|entry| entry.requires_block_seal())
@@ -112,18 +156,22 @@ impl SocketSeals {
                 if entry.path == MANAGER_PATH && !self.manager_extras.is_empty() {
                     continue;
                 }
+                let report = Stage::Restrict.report(tools, entry.path == MANAGER_PATH);
                 let listener = inventory
                     .unix_listeners
                     .iter()
                     .find(|row| row.name_sha256 == entry.name_sha256)
-                    .ok_or_else(failed)?;
+                    .ok_or(Layout)
+                    .inspect_err(report)?;
                 let service_uid = listener
                     .owners
                     .iter()
                     .map(|owner| owner.uid)
                     .max()
-                    .ok_or_else(failed)?;
-                self.sockets.push(Seal::capture(entry.path, service_uid)?);
+                    .ok_or(Layout)
+                    .inspect_err(report)?;
+                self.sockets
+                    .push(Seal::capture(entry.path, service_uid).inspect_err(report)?);
             }
         }
         self.restrict_captured(tools)?;
@@ -131,55 +179,68 @@ impl SocketSeals {
     }
 
     fn restrict_captured(&mut self, tools: &TrustedExecutableSet) -> Result<(), LockdownError> {
-        self.verify_files(tools, ORIGINAL)?;
+        self.verify_files(tools, Stage::Restrict)?;
         for seal in &mut self.sockets {
             seal.bind(tools)?;
         }
         for seal in &mut self.sockets {
-            seal.verify_owned(ORIGINAL)?;
+            let report = Stage::Restrict.report(tools, seal.path == MANAGER_PATH);
+            seal.verify_owned(ORIGINAL).inspect_err(report)?;
             seal.chmod_attempted = true;
-            mode(&seal.original, SEALED)?;
+            mode(&seal.original, SEALED).inspect_err(report)?;
         }
         for extra in &mut self.manager_extras {
-            extra.restrict()?;
+            extra
+                .restrict()
+                .inspect_err(Stage::Restrict.report(tools, true))?;
         }
         Ok(())
     }
 
     pub(super) fn verify(&self, tools: &TrustedExecutableSet) -> Result<(), LockdownError> {
-        self.verify_paths(tools, tools.uses_ubuntu26_layout())?;
+        self.verify_paths(tools, Stage::Sealed, tools.uses_ubuntu26_layout())?;
         if self.sockets.is_empty() {
             return Ok(());
         }
-        verify_host_namespace()?;
+        verify_host_namespace().inspect_err(Stage::Sealed.report(tools, false))?;
         for seal in &self.sockets {
-            check(seal.chmod_attempted)?;
-            seal.verify_owned(SEALED)?;
+            let report = Stage::Sealed.report(tools, seal.path == MANAGER_PATH);
+            require(seal.chmod_attempted, Mode).inspect_err(report)?;
+            seal.verify_owned(SEALED).inspect_err(report)?;
             if seal.path == acpi::PATH {
-                check(!runner_path_writable(
+                runner_path_writable(
                     tools,
                     Path::new(seal.path).as_os_str(),
                     SOCKET_PROBE_TIMEOUT,
-                )?)?;
-                seal.verify_owned(SEALED)?;
+                )
+                .and_then(|writable| check(!writable))
+                .inspect_err(|_| report(&RunnerAccess))?;
+                seal.verify_owned(SEALED).inspect_err(report)?;
             }
         }
-        self.verify_files(tools, SEALED)
+        self.verify_files(tools, Stage::Sealed)
     }
 
     fn verify_files(
         &self,
         tools: &TrustedExecutableSet,
-        expected: u32,
+        stage: Stage,
     ) -> Result<(), LockdownError> {
+        let expected = match stage {
+            Stage::Original | Stage::Restrict => ORIGINAL,
+            Stage::Sealed => SEALED,
+        };
         let files = self
             .sockets
             .iter()
             .map(|s| &s.original)
             .chain(self.manager_extras.iter().map(|s| &s.file));
-        verify_acls(tools, files, expected)?;
+        // The combined ACL result cannot identify which backing was rejected.
+        verify_acls(tools, files, expected).inspect_err(|_| stage.report(tools, false)(&Acl))?;
         for extra in &self.manager_extras {
-            extra.verify(expected)?;
+            extra
+                .verify(expected)
+                .inspect_err(stage.report(tools, true))?;
         }
         Ok(())
     }
@@ -187,15 +248,19 @@ impl SocketSeals {
     fn verify_paths(
         &self,
         tools: &TrustedExecutableSet,
+        stage: Stage,
         require_ubuntu26: bool,
     ) -> Result<(), LockdownError> {
         let manager = !self.manager_extras.is_empty();
-        check(manager == tools.manager_files.get().is_some())?;
+        require(manager == tools.manager_files.get().is_some(), Layout)
+            .inspect_err(stage.report(tools, true))?;
+        let report = stage.report(tools, false);
         check(self.sockets.iter().map(|seal| seal.path).eq(expected_paths(
             require_ubuntu26,
-            acpi_present()?,
+            acpi_present().inspect_err(report)?,
             manager,
         )))
+        .inspect_err(|_| report(&Layout))
     }
 
     pub(super) fn rollback(&mut self, tools: &TrustedExecutableSet) -> Result<bool, LockdownError> {
@@ -224,11 +289,11 @@ impl SocketSeals {
     }
 }
 
-fn acpi_present() -> Result<bool, LockdownError> {
+fn acpi_present() -> Result<bool, SealFailure> {
     match fs::symlink_metadata(acpi::PATH) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(_) => Err(failed()),
+        Err(_) => Err(VisibleFile),
     }
 }
 
@@ -268,19 +333,20 @@ fn expected_paths(
 impl UnlinkedManager {
     // An unlinked socket can remain reachable through an alias. Check and
     // chmod the backing file itself without resolving a guessed pathname.
-    fn verify(&self, expected: u32) -> Result<(), LockdownError> {
-        let meta = self.file.metadata().map_err(|_| failed())?;
-        check(
+    fn verify(&self, expected: u32) -> Result<(), SealFailure> {
+        let meta = self.file.metadata().map_err(|_| ExtraFile)?;
+        require(
             self.restricted == (expected == SEALED)
                 && meta.file_type().is_socket()
                 && meta.nlink() == 0
                 && meta.uid() == 0
-                && meta.gid() == 0
-                && meta.mode() & 0o7777 == expected,
-        )
+                && meta.gid() == 0,
+            ExtraFile,
+        )?;
+        require(meta.mode() & 0o7777 == expected, Mode)
     }
 
-    fn restrict(&mut self) -> Result<(), LockdownError> {
+    fn restrict(&mut self) -> Result<(), SealFailure> {
         self.verify(ORIGINAL)?;
         mode(&self.file, SEALED)?;
         self.restricted = true;
@@ -306,25 +372,22 @@ impl Seal {
         &self,
         visible: &File,
         extras: &[File],
-    ) -> Result<Vec<UnlinkedManager>, LockdownError> {
-        check(
-            (1..MAX_UNIX_LISTENERS).contains(&extras.len())
-                && same_file(&self.original, visible)?
-                && mount_id(visible)? == self.original_mount,
-        )?;
+    ) -> Result<Vec<UnlinkedManager>, SealFailure> {
+        require((1..MAX_UNIX_LISTENERS).contains(&extras.len()), ExtraFile)?;
+        require(same_file(&self.original, visible)?, VisibleFile)?;
+        require(mount_id(visible)? == self.original_mount, Mount)?;
         let mut inodes = BTreeSet::from([self.identity.1]);
         extras
             .iter()
             .map(|file| {
-                let meta = file.metadata().map_err(|_| failed())?;
-                check(
-                    meta.dev() == self.identity.0
-                        && meta.ino() != 0
-                        && inodes.insert(meta.ino())
-                        && mount_id(file)? == self.original_mount,
+                let meta = file.metadata().map_err(|_| ExtraFile)?;
+                require(
+                    meta.dev() == self.identity.0 && meta.ino() != 0 && inodes.insert(meta.ino()),
+                    ExtraFile,
                 )?;
+                require(mount_id(file)? == self.original_mount, Mount)?;
                 let extra = UnlinkedManager {
-                    file: file.try_clone().map_err(|_| failed())?,
+                    file: file.try_clone().map_err(|_| ExtraFile)?,
                     restricted: false,
                 };
                 extra.verify(ORIGINAL)?;
@@ -333,20 +396,23 @@ impl Seal {
             .collect()
     }
 
-    fn capture(path: &'static str, service_uid: u32) -> Result<Self, LockdownError> {
+    fn capture(path: &'static str, service_uid: u32) -> Result<Self, SealFailure> {
         safe_parents(path, service_uid)?;
-        let parent = pin(Path::new(path).parent().ok_or_else(failed)?)?;
+        let parent = pin(Path::new(path).parent().ok_or(VisibleFile)?)?;
         let original = pin(path)?;
-        let meta = original.metadata().map_err(|_| failed())?;
-        check(
-            meta.file_type().is_socket()
-                && meta.nlink() == 1
-                && meta.mode() & 0o7777 == ORIGINAL
-                && (meta.uid() == 0 || meta.uid() == service_uid)
+        let meta = original.metadata().map_err(|_| VisibleFile)?;
+        require(
+            meta.file_type().is_socket() && meta.nlink() == 1,
+            VisibleFile,
+        )?;
+        require(meta.mode() & 0o7777 == ORIGINAL, Mode)?;
+        require(
+            (meta.uid() == 0 || meta.uid() == service_uid)
                 && (meta.gid() == 0 || meta.gid() == service_uid),
+            VisibleFile,
         )?;
         let original_mount = mount_id(&original)?;
-        check(mount_id(&parent)? == original_mount)?;
+        require(mount_id(&parent)? == original_mount, Mount)?;
         let seal = Self {
             path,
             service_uid,
@@ -358,35 +424,41 @@ impl Seal {
             owned_mount: None,
             chmod_attempted: false,
         };
-        check(seal.visible(ORIGINAL)?.1 == original_mount)?;
+        seal.verify_unmounted()?;
         Ok(seal)
     }
 
-    fn visible(&self, expected_mode: u32) -> Result<(File, u64), LockdownError> {
+    fn verify_unmounted(&self) -> Result<(), SealFailure> {
+        require(self.visible(ORIGINAL)?.1 == self.original_mount, Mount)
+    }
+
+    fn visible(&self, expected_mode: u32) -> Result<(File, u64), SealFailure> {
         safe_parents(self.path, self.service_uid)?;
-        let parent = pin(Path::new(self.path).parent().ok_or_else(failed)?)?;
+        let parent = pin(Path::new(self.path).parent().ok_or(VisibleFile)?)?;
         let current = pin(self.path)?;
         let host = pin(format!("/proc/1/root{}", self.path))?;
         let id = mount_id(&current)?;
-        check(
-            same_file(&self.parent, &parent)?
-                && mount_id(&parent)? == self.original_mount
-                && mount_id(&host)? == id,
+        require(same_file(&self.parent, &parent)?, VisibleFile)?;
+        require(
+            mount_id(&parent)? == self.original_mount && mount_id(&host)? == id,
+            Mount,
         )?;
         for file in [&self.original, &current, &host] {
-            let meta = file.metadata().map_err(|_| failed())?;
-            check(
+            let meta = file.metadata().map_err(|_| VisibleFile)?;
+            require(
                 identity(&meta) == self.identity
                     && meta.file_type().is_socket()
-                    && meta.nlink() == 1
-                    && meta.mode() & 0o7777 == expected_mode,
+                    && meta.nlink() == 1,
+                VisibleFile,
             )?;
+            require(meta.mode() & 0o7777 == expected_mode, Mode)?;
         }
         Ok((current, id))
     }
 
     fn bind(&mut self, tools: &TrustedExecutableSet) -> Result<(), LockdownError> {
-        check(self.visible(ORIGINAL)?.1 == self.original_mount)?;
+        let report = Stage::Restrict.report(tools, self.path == MANAGER_PATH);
+        self.verify_unmounted().inspect_err(report)?;
         let anchor = descriptor_path(&self.original);
         self.bind_attempted = true;
         let result = fixed_command(
@@ -395,24 +467,28 @@ impl Seal {
             &["--no-canonicalize", "--bind", "--", &anchor, &anchor],
         );
         // A killed or timed-out mount helper may already have completed the bind.
-        let (current, id) = self.visible(ORIGINAL)?;
-        if id != self.original_mount && mounted_here(self.path, id, self.original_mount)? {
+        let (current, id) = self.visible(ORIGINAL).inspect_err(report)?;
+        if id != self.original_mount
+            && mounted_here(self.path, id, self.original_mount).inspect_err(report)?
+        {
             self.owned_mount = Some((id, Some(current)));
         }
-        let output = result?;
+        let output = result.inspect_err(|_| report(&Mount))?;
         check(output.status.success() && output.stderr.is_empty() && self.owned_mount.is_some())
+            .inspect_err(|_| report(&Mount))
     }
 
-    fn verify_owned(&self, expected_mode: u32) -> Result<(), LockdownError> {
-        let (id, held) = self.owned_mount.as_ref().ok_or_else(failed)?;
+    fn verify_owned(&self, expected_mode: u32) -> Result<(), SealFailure> {
+        let (id, held) = self.owned_mount.as_ref().ok_or(Mount)?;
         let (_, visible) = self.visible(expected_mode)?;
-        check(
+        require(
             visible == *id
                 && *id != self.original_mount
                 && held
                     .as_ref()
                     .is_some_and(|file| mount_id(file).ok() == Some(*id))
                 && mounted_here(self.path, *id, self.original_mount)?,
+            Mount,
         )
     }
 
@@ -459,8 +535,8 @@ impl Seal {
     }
 }
 
-fn mode(file: &File, value: u32) -> Result<(), LockdownError> {
-    fs::set_permissions(descriptor_path(file), Permissions::from_mode(value)).map_err(|_| failed())
+fn mode(file: &File, value: u32) -> Result<(), SealFailure> {
+    fs::set_permissions(descriptor_path(file), Permissions::from_mode(value)).map_err(|_| Mode)
 }
 
 fn descriptor_path(file: &File) -> String {
@@ -471,47 +547,53 @@ fn identity(meta: &Metadata) -> (u64, u64, u32, u32) {
     (meta.dev(), meta.ino(), meta.uid(), meta.gid())
 }
 
-fn same_file(left: &File, right: &File) -> Result<bool, LockdownError> {
-    Ok(identity(&left.metadata().map_err(|_| failed())?)
-        == identity(&right.metadata().map_err(|_| failed())?))
+fn same_file(left: &File, right: &File) -> Result<bool, SealFailure> {
+    Ok(identity(&left.metadata().map_err(|_| VisibleFile)?)
+        == identity(&right.metadata().map_err(|_| VisibleFile)?))
 }
 
-fn verify_host_namespace() -> Result<(), LockdownError> {
-    let host = fs::metadata("/proc/1/ns/mnt").map_err(|_| failed())?;
-    let current = fs::metadata("/proc/self/ns/mnt").map_err(|_| failed())?;
-    check((host.dev(), host.ino()) == (current.dev(), current.ino()))
+fn verify_host_namespace() -> Result<(), SealFailure> {
+    let host = fs::metadata("/proc/1/ns/mnt").map_err(|_| Namespace)?;
+    let current = fs::metadata("/proc/self/ns/mnt").map_err(|_| Namespace)?;
+    require(
+        (host.dev(), host.ino()) == (current.dev(), current.ino()),
+        Namespace,
+    )
 }
 
-fn safe_parents(path: &str, service_uid: u32) -> Result<(), LockdownError> {
-    let parent = Path::new(path).parent().ok_or_else(failed)?;
+fn safe_parents(path: &str, service_uid: u32) -> Result<(), SealFailure> {
+    let parent = Path::new(path).parent().ok_or(VisibleFile)?;
     for ancestor in parent.ancestors() {
-        let meta = fs::symlink_metadata(ancestor).map_err(|_| failed())?;
+        let meta = fs::symlink_metadata(ancestor).map_err(|_| VisibleFile)?;
         let owner_ok = meta.uid() == 0 || ancestor == parent && meta.uid() == service_uid;
-        check(meta.is_dir() && owner_ok && meta.mode() & 0o022 == 0)?;
+        require(
+            meta.is_dir() && owner_ok && meta.mode() & 0o022 == 0,
+            VisibleFile,
+        )?;
     }
     Ok(())
 }
 
-fn pin(path: impl AsRef<Path>) -> Result<File, LockdownError> {
+fn pin(path: impl AsRef<Path>) -> Result<File, SealFailure> {
     OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)
-        .map_err(|_| failed())
+        .map_err(|_| VisibleFile)
 }
 
-fn proc_text(path: impl AsRef<Path>, limit: u64) -> Result<String, LockdownError> {
+fn proc_text(path: impl AsRef<Path>, limit: u64) -> Result<String, SealFailure> {
     let mut data = String::new();
     File::open(path)
-        .map_err(|_| failed())?
+        .map_err(|_| Mount)?
         .take(limit + 1)
         .read_to_string(&mut data)
-        .map_err(|_| failed())?;
-    check(data.len() as u64 <= limit)?;
+        .map_err(|_| Mount)?;
+    require(data.len() as u64 <= limit, Mount)?;
     Ok(data)
 }
 
-fn mount_id(file: &File) -> Result<u64, LockdownError> {
+fn mount_id(file: &File) -> Result<u64, SealFailure> {
     let info = proc_text(format!("/proc/self/fdinfo/{}", file.as_raw_fd()), 8192)?;
     let mut ids = info
         .lines()
@@ -519,12 +601,12 @@ fn mount_id(file: &File) -> Result<u64, LockdownError> {
     let id = ids
         .next()
         .and_then(|value| value.parse::<u64>().ok())
-        .ok_or_else(failed)?;
-    check(id != 0 && ids.next().is_none())?;
+        .ok_or(Mount)?;
+    require(id != 0 && ids.next().is_none(), Mount)?;
     Ok(id)
 }
 
-fn mounted_here(path: &str, id: u64, parent_id: u64) -> Result<bool, LockdownError> {
+fn mounted_here(path: &str, id: u64, parent_id: u64) -> Result<bool, SealFailure> {
     let info = proc_text("/proc/self/mountinfo", 1024 * 1024)?;
     Ok(matches_mount(&info, path, id, parent_id))
 }
@@ -661,20 +743,21 @@ mod tests {
         fs::remove_file(PATH).unwrap();
         let (new_listener, new) = bind();
         let visible = Seal::capture(PATH, 0).unwrap();
-        assert!(
+        assert_eq!(
             visible
                 .capture_extras(&old, &[new.try_clone().unwrap()])
-                .is_err()
+                .err(),
+            Some(VisibleFile)
         );
-        assert!(
-            visible
-                .capture_extras(&new, &[pin(ALIAS).unwrap()])
-                .is_err()
+        assert_eq!(
+            visible.capture_extras(&new, &[pin(ALIAS).unwrap()]).err(),
+            Some(Mount)
         );
-        assert!(
+        assert_eq!(
             visible
                 .capture_extras(&new, &[old.try_clone().unwrap(), old.try_clone().unwrap()])
-                .is_err()
+                .err(),
+            Some(ExtraFile)
         );
         let acquired = crate::local_control::fixture_manager_files(
             &tools,
@@ -698,15 +781,21 @@ mod tests {
                 );
             }
         };
-        seals.verify_files(&tools, ORIGINAL).unwrap();
+        seals.verify_files(&tools, Stage::Original).unwrap();
         verify_access(true);
         seals.restrict_captured(&tools).unwrap();
         seals.sockets[0].verify_owned(SEALED).unwrap();
-        seals.verify_files(&tools, SEALED).unwrap();
+        seals.verify_files(&tools, Stage::Sealed).unwrap();
         verify_access(false);
+        assert!(tools.socket_failure.get().is_none());
 
         mode(&old, 0o640).unwrap();
-        assert!(seals.verify_files(&tools, SEALED).is_err());
+        assert_eq!(seals.manager_extras[0].verify(SEALED), Err(Mode));
+        assert_eq!(seals.verify_files(&tools, Stage::Sealed), Err(failed()));
+        assert_eq!(
+            tools.socket_failure.get(),
+            Some(&SocketFailure::SocketsSealed(Acl))
+        );
         assert!(seals.manager_extras[0].rollback(&tools).is_err());
         assert_eq!(old.metadata().unwrap().mode() & 0o7777, 0o640);
         mode(&old, SEALED).unwrap();

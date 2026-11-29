@@ -26,12 +26,28 @@ Several categories can appear together. An ACPI category means that listener fai
 
 For `inventory_unix_other`, `unix_mismatch` can show up to eight distinct listener and rule pairs. For example, `[["login","missing_required_owner"]]` means the reviewed login listener lacked a required owner. `unexpected_owner` indicates an extra owner, and `owner_set_mismatch` covers other owner differences. `activation_rule`, `instance_count` and `unreachable` identify other failed checks. `["unknown","unreviewed_key"]` means no exact listener key matched the inventory allowed at that phase. It does not identify a service. If the list is missing, the broader failure still stands.
 
+### Socket verification
+
+Look for `socket_check` and `socket_detail` in the first Fence error. If Fence started and then failed, look for the same pair under `first_socket_failure` in the post hook. Both modes keep the first failure. A missing pair means the specific reason is unverified.
+
+| `socket_check` | How to interpret `socket_detail` |
+| --- | --- |
+| `manager_inventory` | `members_unverified` means Fence couldn't verify the whole group and its sole owner. `unexpected_group` means extra listeners appeared outside the permitted startup conditions. `owner_changed`, `listeners_changed` and `binding_changed` identify what changed. `binding_unavailable` means the kernel comparison couldn't be completed. |
+| `manager_helper` | `executable_unverified` means Fence couldn't verify the installed helper. `process_handle_denied`, `listener_handle_denied` and `backing_handle_denied` identify where the kernel denied access. The corresponding `_failed` values indicate another error. Other labels identify descriptor discovery or replacement, launch, timeout, copying or an invalid reply. |
+| `manager_files` | Fence couldn't verify a visible or backing file, its owner, mode, identity or listener cookie. `extra_linked` means an extra file still had a directory entry. |
+| `manager_original`, `manager_restrict`, `manager_sealed` | A manager file failed verification in its original state, during restriction or after restriction. The detail identifies the layout, visible file, extra file, mount or mode. |
+| `sockets_original`, `sockets_restrict`, `sockets_sealed` | A host socket check failed at the indicated stage. For example, `acl` means Fence couldn't verify the full set of access control lists. It cannot attribute that failure to the manager. |
+
+Share the job link, image build, mode, first failed step and fixed labels. A denied handle means Fence couldn't obtain proof. It doesn't tell you whether the workflow could connect. Keep the job failed and don't grant extra permissions to work around it.
+
 For `["manager","instance_count"]`, two more labels can help explain the failure.
 
 - `manager_binding` reports how many observed listeners match the visible socket after rejection. The values are `one_matches`, `multiple_match` and `none_match`. The kernel reports limited-width filesystem identifiers. A difference cannot prove that a listener was unlinked or is inaccessible.
 - `manager_owner=reviewed_only` means every observed instance had the same sole, reviewed system manager as owner. `mismatch` means the observed owners failed that check.
 
 Either label can be `unverified` when the evidence is insufficient. These labels cannot establish that the system manager restarted. Fence still stops setup regardless of the result.
+
+### Incomplete socket inventory
 
 `local_control_inventory_unavailable` means Fence could not fully inspect local services and their socket owners. Fence retries read failures within a fixed limit. At startup, it can also retry if the only missing detail is who owns a known socket. It won't accept an unexpected owner or start with incomplete checks, even in audit mode. The setup error can include the scan status, attempt count, and fixed reason codes, without process names or paths. An allowlist change will not fix this error.
 

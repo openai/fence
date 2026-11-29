@@ -71,7 +71,7 @@ Not sure what your workflow needs? Start with audit mode:
 
 Audit mode shows what Fence would block while leaving network, `sudo`, and Docker access available. For example, if DNS requests exceed the user wildcard hostname limit, audit forwards them and reports what block mode would deny. It may still restore root ownership of `/etc` and `/usr`. Use the job summary to build your allowlist, then switch back to block mode.
 
-On Ubuntu 26.04, the system manager can hold several listeners for the same socket name. Fence verifies the owner and tracks each backing file. Both block modes restrict every file, including ones without a name. Audit checks the original permissions without changing them. This layout requires the image's verified Perl executable and kernel support for obtaining the file handles. If Fence can't verify the whole group, startup fails.
+On Ubuntu 26.04, the system manager can hold several listeners for the same socket name. Fence verifies the owner and tracks each backing file. Both block modes restrict every file, including ones without a name. Audit checks the original permissions without changing them. This layout requires the image's verified Perl executable and kernel support for obtaining the file handles. If Fence can't verify the whole group, startup fails. Look for `socket_check` and `socket_detail` in the Actions error or post hook. The [troubleshooting guide](docs/troubleshooting.md#socket-verification) explains these labels.
 
 When the Ubuntu ACPI event socket is present, Fence verifies its two owners, `systemd` and `acpid`. Both block modes deny the workflow access to the socket. Audit preserves access. A change to either owner fails verification.
 

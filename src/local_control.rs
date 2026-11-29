@@ -1647,8 +1647,9 @@ pub(crate) fn observe_local_control_inventory(
     );
     if ubuntu26
         && verify_complete_local_control_observation(&observed).is_ok()
-        && verify_manager_group(&mut observed.snapshot, tools, startup_check).is_none()
+        && let Err(failure) = verify_manager_group(&mut observed.snapshot, tools, startup_check)
     {
+        tools.record_socket_failure(failure);
         // Leave a rejected startup count intact for the existing fixed diagnostic.
         // Loss or replacement after capture must also fail comparisons to a live baseline.
         if tools.manager_files.get().is_some()
@@ -2990,33 +2991,88 @@ fn acquisition_io(error: std::io::Error) -> AcquisitionError {
 // are fixed. Descriptor numbers and identities travel over a private pair.
 const MANAGER_PINS: &str = r#"
 alarm 2;
+sub reject { syswrite(STDOUT, $_[0]); exit 1; }
+sub denied { $_[0] == 1 || $_[0] == 13 } # EPERM or EACCES
 my $n = sysread(STDIN, my $request, 4096);
-exit 1 unless $n && $n < 4096 && $request =~ /\n\z/;
+reject('?') unless $n && $n < 4096 && $request =~ /\n\z/;
 my $pidfd = syscall(434, $owner, 0); # pidfd_open
-exit 1 unless $pidfd >= 3;
+reject(denied($!) ? 'P' : 'p') if $pidfd < 0;
+reject('?') unless $pidfd >= 3;
 my $reply = '';
 for (split /\n/, $request) {
-    exit 1 unless /\A([0-9]+) ([0-9]+) ([0-9]+)\z/;
+    reject('?') unless /\A([0-9]+) ([0-9]+) ([0-9]+)\z/;
     my ($fd, $dev, $ino) = (0 + $1, $2, $3);
     my $listener = syscall(438, $pidfd, $fd, 0); # pidfd_getfd
-    exit 1 unless $listener >= 3;
+    reject(denied($!) ? 'L' : 'l') if $listener < 0;
+    reject('?') unless $listener >= 3;
     my @s = stat("/proc/self/fd/$listener");
-    exit 1 unless @s && -S _ && $s[0] eq $dev && $s[1] eq $ino;
+    unless (@s && -S _ && $s[0] eq $dev && $s[1] eq $ino) {
+        syscall(3, 0 + $listener);
+        reject(@s ? 'D' : 'S');
+    }
     my $file = syscall(16, 0 + $listener, 0x89e0, 0); # ioctl SIOCUNIXFILE
-    exit 1 unless syscall(3, 0 + $listener) == 0 && $file >= 3;
+    my $error = 0 + $!;
+    my $closed = syscall(3, 0 + $listener);
+    reject(denied($error) ? 'B' : 'b') if $file < 0;
+    reject('?') unless $closed == 0 && $file >= 3;
     $reply .= pack("L<", $file);
 }
-exit 1 unless syscall(3, $pidfd) == 0;
+reject('?') unless syscall(3, $pidfd) == 0;
 exit 1 unless syswrite(STDOUT, $reply) == length($reply);
 exit 1 unless sysread(STDIN, my $ack, 2) == 1;
 exit($ack eq '1' ? 0 : 1);
 "#;
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum HelperFailure {
+    ExecutableUnverified,
+    DescriptorScanFailed,
+    DescriptorChanged,
+    SpawnFailed,
+    Timeout,
+    ProtocolError,
+    ProcessHandleDenied,
+    ProcessHandleFailed,
+    ListenerHandleDenied,
+    ListenerHandleFailed,
+    BackingHandleDenied,
+    BackingHandleFailed,
+    BackingCopyFailed,
+}
+
+impl HelperFailure {
+    // Only single-byte failure records are meaningful. A complete pin reply
+    // contains at least two four-byte descriptors.
+    fn from_reply(reply: &[u8]) -> Self {
+        match reply {
+            b"P" => Self::ProcessHandleDenied,
+            b"p" => Self::ProcessHandleFailed,
+            b"L" => Self::ListenerHandleDenied,
+            b"l" => Self::ListenerHandleFailed,
+            b"B" => Self::BackingHandleDenied,
+            b"b" => Self::BackingHandleFailed,
+            b"D" => Self::DescriptorChanged,
+            b"S" => Self::DescriptorScanFailed,
+            _ => Self::ProtocolError,
+        }
+    }
+
+    fn channel(error: std::io::Error) -> Self {
+        match error.kind() {
+            ErrorKind::TimedOut | ErrorKind::WouldBlock => Self::Timeout,
+            _ => Self::ProtocolError,
+        }
+    }
+}
+
 fn pin_manager_files(
     tools: &TrustedExecutableSet,
     inodes: &BTreeSet<u64>,
-) -> Option<BTreeMap<u64, File>> {
-    let mut cmd = tools.manager_pin_command().ok()?;
+) -> Result<BTreeMap<u64, File>, HelperFailure> {
+    let mut cmd = tools
+        .manager_pin_command()
+        .map_err(|_| HelperFailure::ExecutableUnverified)?;
     cmd.args(["-e", "my $owner = 1;", "-e", MANAGER_PINS]);
     manager_files_from(&mut cmd, 1, inodes)
 }
@@ -3025,7 +3081,11 @@ fn manager_files_from(
     cmd: &mut std::process::Command,
     owner: u32,
     inodes: &BTreeSet<u64>,
-) -> Option<BTreeMap<u64, File>> {
+) -> Result<BTreeMap<u64, File>, HelperFailure> {
+    use HelperFailure::{
+        BackingCopyFailed, DescriptorChanged, DescriptorScanFailed, ProtocolError, SpawnFailed,
+        Timeout,
+    };
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixDatagram;
     use std::process::Stdio;
@@ -3033,53 +3093,73 @@ fn manager_files_from(
         || !(2..=MAX_UNIX_LISTENERS).contains(&inodes.len())
         || inodes.contains(&0)
     {
-        return None;
+        return Err(ProtocolError);
     }
     let deadline = Instant::now() + SOCKET_PROBE_TIMEOUT;
-    let remaining = || deadline.checked_duration_since(Instant::now());
+    let remaining = || {
+        deadline
+            .checked_duration_since(Instant::now())
+            .ok_or(Timeout)
+    };
     let dir = PathBuf::from(format!("/proc/{owner}/fd"));
     let mut source = BTreeMap::new();
-    for (index, entry) in fs::read_dir(&dir).ok()?.enumerate() {
-        if index >= MAX_FILE_DESCRIPTORS_PER_PROCESS || remaining().is_none() {
-            return None;
+    let entries = fs::read_dir(&dir).map_err(|_| DescriptorScanFailed)?;
+    for (index, entry) in entries.enumerate() {
+        remaining()?;
+        if index >= MAX_FILE_DESCRIPTORS_PER_PROCESS {
+            return Err(DescriptorScanFailed);
         }
-        let entry = entry.ok()?;
-        let target = fs::read_link(entry.path()).ok()?;
+        let entry = entry.map_err(|_| DescriptorScanFailed)?;
+        let target = fs::read_link(entry.path()).map_err(|_| DescriptorScanFailed)?;
         if let Some(ino) = socket_inode_from_target(target.as_os_str())
             && inodes.contains(&ino)
         {
-            let fd = entry.file_name().to_str()?.parse::<u32>().ok()?;
-            let meta = fs::metadata(entry.path()).ok()?;
+            let fd = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok())
+                .ok_or(DescriptorScanFailed)?;
+            let meta = fs::metadata(entry.path()).map_err(|_| DescriptorScanFailed)?;
             if !meta.file_type().is_socket() || meta.ino() != ino {
-                return None;
+                return Err(DescriptorChanged);
             }
             source.entry(ino).or_insert((fd, meta.dev()));
         }
     }
     if source.len() != inodes.len() {
-        return None;
+        return Err(DescriptorScanFailed);
     }
     let mut request = Vec::new();
     for (ino, (fd, dev)) in &source {
-        writeln!(request, "{fd} {dev} {ino}").ok()?;
+        writeln!(request, "{fd} {dev} {ino}").map_err(|_| ProtocolError)?;
     }
-    let (local, remote) = UnixDatagram::pair().ok()?;
+    let (local, remote) = UnixDatagram::pair().map_err(HelperFailure::channel)?;
     let mut child = cmd
-        .stdin(OwnedFd::from(remote.try_clone().ok()?))
+        .stdin(OwnedFd::from(
+            remote.try_clone().map_err(HelperFailure::channel)?,
+        ))
         .stdout(OwnedFd::from(remote))
         .stderr(Stdio::null())
         .spawn()
-        .ok()?;
+        .map_err(|_| SpawnFailed)?;
     let pins = (|| {
-        local.set_write_timeout(Some(remaining()?)).ok()?;
-        if local.send(&request).ok()? != request.len() {
-            return None;
-        }
-        local.set_read_timeout(Some(remaining()?)).ok()?;
+        let send = |bytes: &[u8]| {
+            local
+                .set_write_timeout(Some(remaining()?))
+                .map_err(HelperFailure::channel)?;
+            if local.send(bytes).map_err(HelperFailure::channel)? != bytes.len() {
+                return Err(ProtocolError);
+            }
+            Ok(())
+        };
+        send(&request)?;
+        local
+            .set_read_timeout(Some(remaining()?))
+            .map_err(HelperFailure::channel)?;
         let mut reply = [0; 4 * MAX_UNIX_LISTENERS + 1];
-        let size = local.recv(&mut reply).ok()?;
+        let size = local.recv(&mut reply).map_err(HelperFailure::channel)?;
         if size != 4 * source.len() {
-            return None;
+            return Err(HelperFailure::from_reply(&reply[..size]));
         }
         let mut pins = BTreeMap::new();
         for ((ino, (original, dev)), bytes) in
@@ -3087,7 +3167,7 @@ fn manager_files_from(
         {
             let fd = u32::from_le_bytes(*bytes);
             if fd < 3 {
-                return None;
+                return Err(ProtocolError);
             }
             // Follow only this child's procfd to keep the identical object
             // even when there is no directory entry left for it.
@@ -3095,33 +3175,54 @@ fn manager_files_from(
                 .read(true)
                 .custom_flags(libc::O_PATH | libc::O_CLOEXEC)
                 .open(format!("/proc/{}/fd/{fd}", child.id()))
-                .ok()?;
-            let after = fs::metadata(dir.join(original.to_string())).ok()?;
-            if !file.metadata().ok()?.file_type().is_socket()
-                || !after.file_type().is_socket()
-                || (after.dev(), after.ino()) != (dev, ino)
+                .map_err(|_| BackingCopyFailed)?;
+            let after =
+                fs::metadata(dir.join(original.to_string())).map_err(|_| DescriptorScanFailed)?;
+            if !after.file_type().is_socket() || (after.dev(), after.ino()) != (dev, ino) {
+                return Err(DescriptorChanged);
+            }
+            if !file
+                .metadata()
+                .map_err(|_| BackingCopyFailed)?
+                .file_type()
+                .is_socket()
             {
-                return None;
+                return Err(BackingCopyFailed);
             }
             pins.insert(ino, file);
         }
-        local.set_write_timeout(Some(remaining()?)).ok()?;
-        if local.send(b"1").ok()? != 1 {
-            return None;
-        }
+        send(b"1")?;
         loop {
             remaining()?;
-            if let Some(status) = child.try_wait().ok()? {
-                return status.success().then_some(pins);
+            if let Some(status) = child.try_wait().map_err(|_| ProtocolError)? {
+                return status.success().then_some(pins).ok_or(ProtocolError);
             }
             thread::sleep(Duration::from_millis(1));
         }
     })();
-    if pins.is_none() {
+    if pins.is_err() {
         let _ = child.kill();
         let _ = child.wait();
     }
     pins
+}
+
+#[test]
+fn manager_helper_rejects_incomplete_or_unknown_failures() {
+    use HelperFailure::{DescriptorChanged, DescriptorScanFailed, ProtocolError, Timeout};
+
+    assert_eq!(HelperFailure::from_reply(b"D"), DescriptorChanged);
+    assert_eq!(HelperFailure::from_reply(b"S"), DescriptorScanFailed);
+    for reply in [b"".as_slice(), b"?", b"X", b"LL", b"B\0\0\0"] {
+        assert_eq!(HelperFailure::from_reply(reply), ProtocolError);
+    }
+    for kind in [ErrorKind::WouldBlock, ErrorKind::TimedOut] {
+        assert_eq!(HelperFailure::channel(kind.into()), Timeout);
+    }
+    assert_eq!(
+        HelperFailure::channel(ErrorKind::BrokenPipe.into()),
+        ProtocolError
+    );
 }
 
 #[cfg(test)]
@@ -3192,6 +3293,33 @@ fn manager_adapter_pins_rebound_fixture() {
         executable_inode: 2,
     };
     let pins = manager_files_from(&mut cmd, std::process::id(), &ids).unwrap();
+    // Inject errors into the same helper, targeting only this fixture's sockets.
+    use HelperFailure::*;
+    for (call, denied, failed) in [
+        (434, ProcessHandleDenied, ProcessHandleFailed),
+        (438, ListenerHandleDenied, ListenerHandleFailed),
+        (16, BackingHandleDenied, BackingHandleFailed),
+    ] {
+        for (errno, expected) in [
+            (libc::EPERM, denied),
+            (libc::EACCES, denied),
+            (libc::EIO, failed),
+        ] {
+            let mut injected = tools.manager_pin_command().unwrap();
+            let prelude = format!(
+                "my $owner = getppid(); BEGIN {{ *CORE::GLOBAL::syscall = sub {{ \
+                if ($_[0] == {call}) {{ $! = {errno}; return -1; }} CORE::syscall(@_) }} }}"
+            );
+            injected.args(["-e", &prelude, "-e", MANAGER_PINS]);
+            let failure = manager_files_from(&mut injected, owner.pid, &ids)
+                .err()
+                .unwrap();
+            assert_eq!(failure, expected);
+            if failure == ListenerHandleDenied {
+                tools.record_socket_failure(SocketFailure::ManagerHelper(failure));
+            }
+        }
+    }
     let proof = |bindings| {
         let copies = pins
             .iter()
@@ -3199,22 +3327,41 @@ fn manager_adapter_pins_rebound_fixture() {
             .collect();
         ManagerFiles::from_files(&owner, bindings, copies, fs::metadata(&path).unwrap())
     };
-    assert!(proof(bindings.clone()).is_none()); // A second linked name.
+    let error = proof(bindings.clone()).unwrap_err();
+    assert_eq!(error, FileFailure::ExtraLinked);
+    tools.record_socket_failure(SocketFailure::ManagerFiles(error));
+    // A later error must not overwrite the first diagnostic or change the proof.
+    assert_eq!(
+        serde_json::to_value(tools.socket_failure.get()).unwrap(),
+        serde_json::json!({"socket_check":"manager_helper","socket_detail":"listener_handle_denied"})
+    );
     fs::remove_file(alias).unwrap();
-    assert!(proof(bindings.clone()).is_some());
+    assert!(proof(bindings.clone()).is_ok());
     assert!(kernel_bindings(&path, &ids).unwrap() == bindings);
     let mut invalid = bindings.clone();
     invalid.get_mut(&inode(&old)).unwrap().cookie = bindings[&inode(&current)].cookie;
-    assert!(proof(invalid).is_none());
+    assert_eq!(proof(invalid).unwrap_err(), FileFailure::CookieInvalid);
     let mut invalid = bindings.clone();
     invalid.get_mut(&inode(&old)).unwrap().inode = bindings[&inode(&current)].inode;
-    assert!(proof(invalid).is_none());
+    assert_eq!(
+        proof(invalid).unwrap_err(),
+        FileFailure::BackingIdentityMismatch
+    );
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        proof(bindings.clone()).unwrap_err(),
+        FileFailure::BackingModeMismatch
+    );
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
     for (listener, expected, links) in [(&old, old_file, 0), (&current, current_file, 1)] {
         let meta = pins[&inode(listener)].metadata().unwrap();
         assert!((meta.dev(), meta.ino(), meta.nlink()) == (expected.dev(), expected.ino(), links));
     }
     drop(old);
-    assert!(manager_files_from(&mut cmd, std::process::id(), &ids).is_none());
+    assert_eq!(
+        manager_files_from(&mut cmd, owner.pid, &ids).err(),
+        Some(DescriptorScanFailed)
+    );
     fs::remove_file(path).unwrap();
     fs::remove_dir(dir).unwrap();
 }
@@ -3269,19 +3416,89 @@ fn manager_members<'a>(
     .then(|| (owner, members.keys().copied().collect()))
 }
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum InventoryFailure {
+    MembersUnverified,
+    OwnerChanged,
+    ListenersChanged,
+    UnexpectedGroup,
+    BindingUnavailable,
+    BindingChanged,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum FileFailure {
+    VisibleFileUnverified,
+    BackingUnavailable,
+    BackingIdentityMismatch,
+    BackingOwnerMismatch,
+    BackingModeMismatch,
+    ExtraLinked,
+    CookieInvalid,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SealFailure {
+    Layout,
+    Namespace,
+    VisibleFile,
+    ExtraFile,
+    Mount,
+    Mode,
+    Acl,
+    RunnerAccess,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+#[serde(
+    tag = "socket_check",
+    content = "socket_detail",
+    rename_all = "snake_case"
+)]
+pub(crate) enum SocketFailure {
+    ManagerInventory(InventoryFailure),
+    ManagerHelper(HelperFailure),
+    ManagerFiles(FileFailure),
+    ManagerOriginal(SealFailure),
+    ManagerRestrict(SealFailure),
+    ManagerSealed(SealFailure),
+    SocketsOriginal(SealFailure),
+    SocketsRestrict(SealFailure),
+    SocketsSealed(SealFailure),
+}
+
+impl TrustedExecutableSet {
+    pub(crate) fn record_socket_failure(&self, failure: SocketFailure) {
+        if self.socket_failure.set(failure).is_ok() {
+            let diagnostic = serde_json::json!({ "fence_socket_failure": failure });
+            let _ = writeln!(std::io::stderr().lock(), "{diagnostic}");
+        }
+    }
+}
+
 impl ManagerFiles {
     fn capture(
         tools: &TrustedExecutableSet,
         owner: &ProcessPin,
         inodes: &BTreeSet<u64>,
-    ) -> Option<Self> {
+    ) -> Result<Self, SocketFailure> {
+        use SocketFailure::{ManagerHelper, ManagerInventory};
         let path = ubuntu26::MANAGER_PATH;
-        let bindings = kernel_bindings(path, inodes)?;
-        let files = pin_manager_files(tools, inodes)?;
-        if !files.keys().eq(bindings.keys()) || kernel_bindings(path, inodes)? != bindings {
-            return None;
+        let bindings = kernel_bindings(path, inodes)
+            .ok_or(ManagerInventory(InventoryFailure::BindingUnavailable))?;
+        let files = pin_manager_files(tools, inodes).map_err(ManagerHelper)?;
+        if !files.keys().eq(bindings.keys()) {
+            return Err(SocketFailure::ManagerFiles(
+                FileFailure::BackingIdentityMismatch,
+            ));
         }
-        Self::from_files(owner, bindings, files, fs::symlink_metadata(path).ok()?)
+        verify_bindings(&bindings, kernel_bindings(path, inodes)).map_err(ManagerInventory)?;
+        let named = fs::symlink_metadata(path)
+            .map_err(|_| SocketFailure::ManagerFiles(FileFailure::VisibleFileUnverified))?;
+        Self::from_files(owner, bindings, files, named).map_err(SocketFailure::ManagerFiles)
     }
 
     fn from_files(
@@ -3289,49 +3506,68 @@ impl ManagerFiles {
         bindings: BTreeMap<u64, Binding>,
         files: BTreeMap<u64, File>,
         named: fs::Metadata,
-    ) -> Option<Self> {
-        if !(2..=MAX_UNIX_LISTENERS).contains(&files.len())
-            || !files.keys().eq(bindings.keys())
-            || !named.file_type().is_socket()
-            || named.nlink() != 1
-        {
-            return None;
+    ) -> Result<Self, FileFailure> {
+        if !(2..=MAX_UNIX_LISTENERS).contains(&files.len()) || !files.keys().eq(bindings.keys()) {
+            return Err(FileFailure::BackingIdentityMismatch);
+        }
+        if !named.file_type().is_socket() || named.nlink() != 1 {
+            return Err(FileFailure::VisibleFileUnverified);
         }
         let mut visible = None;
         let mut extras = Vec::new();
         let mut identities = BTreeSet::new();
         let mut cookies = BTreeSet::new();
         for (id, file) in files {
-            let binding = bindings.get(&id)?;
-            let meta = file.metadata().ok()?;
-            if !meta.file_type().is_socket()
-                || meta.uid() != 0
-                || meta.gid() != 0
-                || meta.mode() & 0o7777 != 0o666
-                || meta.dev() != named.dev()
+            let binding = bindings
+                .get(&id)
+                .ok_or(FileFailure::BackingIdentityMismatch)?;
+            let meta = file
+                .metadata()
+                .map_err(|_| FileFailure::BackingUnavailable)?;
+            if !meta.file_type().is_socket() {
+                return Err(FileFailure::BackingIdentityMismatch);
+            }
+            if meta.uid() != 0 || meta.gid() != 0 {
+                return Err(FileFailure::BackingOwnerMismatch);
+            }
+            if meta.mode() & 0o7777 != 0o666 {
+                return Err(FileFailure::BackingModeMismatch);
+            }
+            if meta.dev() != named.dev()
                 || meta.dev() != binding.device
                 || meta.ino() != u64::from(binding.inode)
                 || !identities.insert(meta.ino())
-                || !cookies.insert(binding.cookie)
-                || matches!(binding.cookie, 0 | u64::MAX)
             {
-                return None;
+                return Err(FileFailure::BackingIdentityMismatch);
+            }
+            if !cookies.insert(binding.cookie) || matches!(binding.cookie, 0 | u64::MAX) {
+                return Err(FileFailure::CookieInvalid);
             }
             if meta.ino() == named.ino() && meta.nlink() == 1 {
                 visible = Some(file);
             } else if meta.nlink() == 0 {
                 extras.push(file);
             } else {
-                return None;
+                return Err(FileFailure::ExtraLinked);
             }
         }
-        Some(Self {
+        Ok(Self {
             owner: owner.clone(),
             bindings,
-            visible: visible?,
+            visible: visible.ok_or(FileFailure::VisibleFileUnverified)?,
             extras,
         })
     }
+}
+
+fn verify_bindings(
+    pinned: &BTreeMap<u64, Binding>,
+    live: Option<BTreeMap<u64, Binding>>,
+) -> Result<(), InventoryFailure> {
+    if live.as_ref().ok_or(InventoryFailure::BindingUnavailable)? != pinned {
+        return Err(InventoryFailure::BindingChanged);
+    }
+    Ok(())
 }
 
 // Run only after two complete, matching samples. Never replace a captured
@@ -3340,26 +3576,37 @@ fn verify_manager_group(
     snapshot: &mut LocalControlSnapshot,
     tools: &TrustedExecutableSet,
     check: Option<StartupCheck>,
-) -> Option<()> {
+) -> Result<(), SocketFailure> {
+    use SocketFailure::ManagerInventory;
     let mut rows = snapshot
         .unix_listeners
         .iter()
         .enumerate()
         .filter(|(_, row)| row.name_sha256 == ubuntu26::MANAGER_SHA256);
     let Some((index, row)) = rows.next() else {
-        return tools.manager_files.get().is_none().then_some(());
+        return if tools.manager_files.get().is_none() {
+            Ok(())
+        } else {
+            Err(ManagerInventory(InventoryFailure::ListenersChanged))
+        };
     };
     if rows.next().is_some() {
-        return None;
+        return Err(ManagerInventory(InventoryFailure::MembersUnverified));
     }
-    let (owner, inodes) = manager_members(snapshot, row)?;
+    let (owner, inodes) = manager_members(snapshot, row)
+        .ok_or(ManagerInventory(InventoryFailure::MembersUnverified))?;
     if let Some(files) = tools.manager_files.get() {
-        if owner != &files.owner
-            || !files.bindings.keys().eq(inodes.iter())
-            || files.bindings != kernel_bindings(ubuntu26::MANAGER_PATH, &inodes)?
-        {
-            return None;
+        if owner != &files.owner {
+            return Err(ManagerInventory(InventoryFailure::OwnerChanged));
         }
+        if !files.bindings.keys().eq(inodes.iter()) {
+            return Err(ManagerInventory(InventoryFailure::ListenersChanged));
+        }
+        verify_bindings(
+            &files.bindings,
+            kernel_bindings(ubuntu26::MANAGER_PATH, &inodes),
+        )
+        .map_err(ManagerInventory)?;
     } else if inodes.len() > 1 {
         if !row.runner_reachable
             || !matches!(
@@ -3367,12 +3614,12 @@ fn verify_manager_group(
                 Some(StartupCheck::InitialInventory | StartupCheck::InitialHost)
             )
         {
-            return None;
+            return Err(ManagerInventory(InventoryFailure::UnexpectedGroup));
         }
         tools
             .manager_files
             .set(ManagerFiles::capture(tools, owner, &inodes)?)
-            .ok()?;
+            .map_err(|_| ManagerInventory(InventoryFailure::UnexpectedGroup))?;
     }
     if inodes.len() > 1 {
         snapshot.verified_manager_count = Some(row.instances);
@@ -3380,7 +3627,7 @@ fn verify_manager_group(
     if !row.runner_reachable {
         snapshot.unix_listeners.remove(index);
     }
-    Some(())
+    Ok(())
 }
 
 fn matching_manager_bindings(path: &str, inodes: &[u64]) -> Option<usize> {
@@ -5444,6 +5691,31 @@ mod tests {
         assert_eq!(missing, "unverified");
         assert_eq!(replaced, "none_match");
         assert_eq!(stale, "unverified");
+    }
+
+    #[test]
+    fn changed_or_missing_kernel_bindings_stay_fatal_with_distinct_reasons() {
+        let pinned = BTreeMap::from([(
+            1,
+            Binding {
+                cookie: 7,
+                inode: 8,
+                device: 9,
+            },
+        )]);
+        assert_eq!(verify_bindings(&pinned, Some(pinned.clone())), Ok(()));
+        assert_eq!(
+            verify_bindings(&pinned, None),
+            Err(InventoryFailure::BindingUnavailable)
+        );
+        let mut changed = pinned.clone();
+        changed.get_mut(&1).unwrap().cookie += 1;
+        let error = verify_bindings(&pinned, Some(changed)).unwrap_err();
+        assert_eq!(error, InventoryFailure::BindingChanged);
+        assert_eq!(
+            serde_json::to_value(SocketFailure::ManagerInventory(error)).unwrap(),
+            serde_json::json!({"socket_check":"manager_inventory","socket_detail":"binding_changed"})
+        );
     }
 
     #[test]

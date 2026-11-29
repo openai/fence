@@ -367,6 +367,8 @@ pub(crate) struct TrustedExecutableSet {
     ubuntu26: Option<ubuntu26::Layout>,
     manager_helper: OnceLock<PinnedExecutable>,
     pub(crate) manager_files: OnceLock<crate::local_control::ManagerFiles>,
+    // Diagnostic only. The first failure survives rollback and later resident scans.
+    pub(crate) socket_failure: OnceLock<crate::local_control::SocketFailure>,
 }
 
 impl TrustedExecutableSet {
@@ -428,6 +430,7 @@ impl TrustedExecutableSet {
             ubuntu26,
             manager_helper: OnceLock::new(),
             manager_files: OnceLock::new(),
+            socket_failure: OnceLock::new(),
         };
         set.verify_all()
             .map_err(|_| TrustedExecutableError::unavailable())?;
@@ -1295,6 +1298,7 @@ mod tests {
             ubuntu26: None,
             manager_helper: OnceLock::new(),
             manager_files: OnceLock::new(),
+            socket_failure: OnceLock::new(),
         };
 
         let command = set

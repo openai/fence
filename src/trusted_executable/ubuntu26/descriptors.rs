@@ -155,6 +155,7 @@ mod tests {
             ubuntu26: None,
             manager_helper: OnceLock::new(),
             manager_files: OnceLock::new(),
+            socket_failure: OnceLock::new(),
         };
         assert!(set.manager_pin_command().is_err());
         set.ubuntu26 = Some(Layout(Vec::new()));
@@ -208,6 +209,7 @@ mod tests {
             ubuntu26: Some(Layout(Vec::new())),
             manager_helper: OnceLock::new(),
             manager_files: OnceLock::new(),
+            socket_failure: OnceLock::new(),
         };
         let probe = || {
             set.runner_command_with_process_stat(

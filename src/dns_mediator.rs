@@ -21,9 +21,10 @@ use crate::lifecycle::{
 use crate::local_control::{
     CurrentFenceOwner, LocalControlObservation, LocalControlScanDiagnostic, LocalControlSnapshot,
     MissingOwnerRetry, NoCurrentFenceOwner, OBSERVATION_TIMEOUT, PinnedCurrentFenceOwner,
-    SOCKET_PROBE_TIMEOUT, StartupCheck, SystemUnixSocketAccess, accepted_local_control_snapshot,
-    observe_local_control_inventory, verify_local_control_observation,
-    verify_no_additive_local_control_since, verify_reviewed_local_control_snapshot,
+    SOCKET_PROBE_TIMEOUT, SocketFailure, StartupCheck, SystemUnixSocketAccess,
+    accepted_local_control_snapshot, observe_local_control_inventory,
+    verify_local_control_observation, verify_no_additive_local_control_since,
+    verify_reviewed_local_control_snapshot,
 };
 use crate::lockdown::{
     DockerCheck, LockdownControl, LockdownPosture, SystemLockdownControl,
@@ -706,6 +707,8 @@ pub struct DnsMediatedBlockEvidence {
     pub critical_findings_truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     first_failed_local_control_scan: Option<LocalControlScanDiagnostic>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    first_socket_failure: Option<SocketFailure>,
     pub resident_health: ResidentHealth,
     pub protection_available: bool,
     pub limitations: Vec<&'static str>,
@@ -771,6 +774,8 @@ pub struct DnsMediatedAuditEvidence {
     pub critical_findings_truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     first_failed_local_control_scan: Option<LocalControlScanDiagnostic>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    first_socket_failure: Option<SocketFailure>,
     pub resident_health: ResidentHealth,
     pub protection_available: bool,
     pub limitations: Vec<&'static str>,
@@ -2939,6 +2944,13 @@ impl<R: RuntimeDocumentStore> DnsMediatedAuditSession<R> {
     fn record_critical(&mut self, code: &'static str, message: &'static str) {
         self._mediation.mark_resident_critical();
         self.evidence.resident_health = self._mediation.resident_health();
+        self.evidence.first_socket_failure = self
+            ._mediation
+            .routing
+            .executables
+            .socket_failure
+            .get()
+            .copied();
         if self.evidence.critical_findings.len() == MAX_CRITICAL_FINDINGS {
             self.evidence.critical_findings_truncated = true;
             return;
@@ -3537,6 +3549,13 @@ impl<R: RuntimeDocumentStore> DnsMediatedBlockSession<R> {
     fn record_critical(&mut self, code: &'static str, message: &'static str) {
         self._mediation.mark_resident_critical();
         self.evidence.resident_health = self._mediation.resident_health();
+        self.evidence.first_socket_failure = self
+            ._mediation
+            .routing
+            .executables
+            .socket_failure
+            .get()
+            .copied();
         if self.evidence.critical_findings.len() == MAX_CRITICAL_FINDINGS {
             self.evidence.critical_findings_truncated = true;
             return;
@@ -3772,6 +3791,7 @@ fn initial_dns_block_evidence(
         critical_findings: Vec::new(),
         critical_findings_truncated: false,
         first_failed_local_control_scan: None,
+        first_socket_failure: None,
         resident_health,
         protection_available: scope.protection_available(),
         limitations: scope.limitations(
@@ -3814,6 +3834,7 @@ fn initial_dns_audit_evidence(
         critical_findings: Vec::new(),
         critical_findings_truncated: false,
         first_failed_local_control_scan: None,
+        first_socket_failure: None,
         resident_health,
         protection_available: false,
         limitations: protected_audit_limitations(plan.runtime_hostname_policy.has_user_wildcards()),

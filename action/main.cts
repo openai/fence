@@ -19,6 +19,7 @@ const {
   readReady,
   readLauncherIntegrity,
   runtimePaths,
+  socketFailureDiagnostic,
   validateBundle,
   validatedActionRuntimeSnapshot,
   validateActionPathGuardMount,
@@ -268,16 +269,23 @@ function unixMismatchSuffix(record: Record<string, unknown>): string {
   return suffix;
 }
 
-function localControlDriftFromJournal(output: string): string | undefined {
-  const lines = output.split(/\r?\n/).filter((line) => line.includes("fence_local_control_drift"));
+function compactJournalRecord(output: string, field: string) {
+  const lines = output.split(/\r?\n/).filter((line) => line.includes(field));
   if (lines.length !== 1 || lines[0].length > 4096) return undefined;
   try {
     const document = JSON.parse(lines[0]);
-    const record = document?.fence_local_control_drift;
     // The native record is compact JSON. Round-trip it to reject duplicate keys.
-    if (!record || Object.keys(document).length !== 1 ||
-      Object.keys(record).some((key) => !["startup_check", "drift_detail", "unix_mismatch", "manager_binding", "manager_owner"].includes(key)) ||
-      JSON.stringify(document) !== lines[0]) return undefined;
+    if (Object.keys(document).length === 1 && JSON.stringify(document) === lines[0]) return document[field];
+  } catch {
+    // Missing or ambiguous evidence leaves the original fatal error intact.
+  }
+  return undefined;
+}
+
+function localControlDriftFromJournal(output: string): string | undefined {
+  const record = compactJournalRecord(output, "fence_local_control_drift");
+  if (record && Object.keys(record).every((key) =>
+    ["startup_check", "drift_detail", "unix_mismatch", "manager_binding", "manager_owner"].includes(key))) {
     const { startup_check, drift_detail } = record;
     if (!STARTUP_DRIFT_CHECKS.has(startup_check) || !Array.isArray(drift_detail) ||
       drift_detail.length === 0 || drift_detail.length > INVENTORY_DRIFT_DETAILS.size ||
@@ -291,8 +299,6 @@ function localControlDriftFromJournal(output: string): string | undefined {
       const suffix = drift_detail.includes("inventory_unix_other") ? unixMismatchSuffix(record) : "";
       return `startup_check=${startup_check}; drift_detail=${drift_detail.join(",")}${suffix}`;
     }
-  } catch {
-    // Missing or ambiguous evidence leaves the original fatal error intact.
   }
   return undefined;
 }
@@ -451,6 +457,13 @@ function reportedStartupFailure(output: string): { code: string; reason: string 
       break;
     default:
       return undefined;
+  }
+  if (code.startsWith("local_control_inventory_") || code === "unsupported_host_fingerprint" ||
+    code === "lockdown_command_timeout" || code === "lockdown_command_output_too_large") {
+    const socket = socketFailureDiagnostic(compactJournalRecord(output, "fence_socket_failure"));
+    if (socket) {
+      detail = `${detail ? `${detail}; ` : ""}socket_check=${socket.socket_check}; socket_detail=${socket.socket_detail}`;
+    }
   }
   return { code, reason: `${reason}${detail ? `: ${detail}` : ""} (${code})` };
 }
