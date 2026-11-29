@@ -73,7 +73,7 @@ Audit mode shows what Fence would block while leaving network, `sudo`, and Docke
 
 When the Ubuntu ACPI event socket is present, Fence verifies its two owners, `systemd` and `acpid`. Both block modes deny the workflow access to the socket. Audit preserves access. A change to either owner fails verification.
 
-On supported runners, Fence accepts normal Ubuntu UUID service activation (for example, by `az version`) in audit and block modes. Incomplete socket observations or unexpected owners still fail the job.
+On supported runners, Fence accepts normal Ubuntu UUID service activation (for example, by `az version`) in audit and block modes. Incomplete socket observations or unexpected owners still fail the job. For startup inventory failures, [troubleshooting](docs/troubleshooting.md) explains the listener and rule labels Fence can report.
 
 ## GitHub Artifacts And Pages 📦
 

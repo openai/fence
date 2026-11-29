@@ -99,7 +99,8 @@ sudo --non-interactive systemctl stop "$drift_fixture.socket" >/dev/null 2>&1 ||
   die "Action drift fixture did not stop"
 [[ "$drift_exit" == 1 && ! -e "/run/fence/$drift_invocation/ready.json" ]] ||
   die "Action setup unexpectedly accepted an unreviewed listener"
-grep -Eq "^::error::Fence could not verify readiness: .*startup_check=$ownership_check; drift_detail=inventory_unix_other \(local_control_inventory_additive_drift\)" "$stderr" ||
+unknown_pair='\[\["unknown","unreviewed_key"\]\]'
+grep -Eq "^::error::Fence could not verify readiness: .*startup_check=$ownership_check; drift_detail=inventory_unix_other; unix_mismatch=$unknown_pair \(local_control_inventory_additive_drift\)" "$stderr" ||
   die "Action setup did not report Unix inventory drift in the expected startup check"
 if grep -Fq "$drift_fixture" "$stdout" "$stderr" "$summary"; then
   die "Action setup disclosed the drift fixture"

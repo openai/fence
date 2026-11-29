@@ -723,7 +723,11 @@ pub(crate) fn verify_reviewed_local_control_snapshot(
     verify_complete_local_control_observation(observed)?;
     if !reviewed_inventory_subset(accepted, &observed.snapshot, Owners::Required) {
         if let Some(check) = startup_check {
-            report_drift(check, inventory_drift_detail(accepted, &observed.snapshot));
+            report_drift(inventory_drift_diagnostic(
+                check,
+                accepted,
+                &observed.snapshot,
+            ));
         }
         return Err(verification_error(
             LocalControlVerificationErrorKind::Drift(LocalControlDriftKind::Added),
@@ -879,12 +883,7 @@ fn unix_listeners_are_subset(
                             item.instances == 1
                                 && (reviewed_activation_listener(item)
                                     || owners.missing(item.ownership_complete, &item.owners))
-                        } else if (ubuntu26
-                            && expected.name_sha256 == crate::hosted_runner::SYSTEM_BUS_NAME_SHA256)
-                            || ubuntu26::CONTROL_SOCKETS
-                                .iter()
-                                .any(|entry| entry.name_sha256 == expected.name_sha256)
-                        {
+                        } else if exact_unix_owners(&expected.name_sha256, ubuntu26) {
                             item.instances == 1
                                 && owners.match_exact(
                                     item.ownership_complete,
@@ -909,6 +908,13 @@ fn unix_listeners_are_subset(
         .map(|item| u64::from(item.instances))
         .sum::<u64>()
         <= MAX_UNIX_LISTENERS as u64
+}
+
+fn exact_unix_owners(digest: &str, ubuntu26: bool) -> bool {
+    (ubuntu26 && digest == crate::hosted_runner::SYSTEM_BUS_NAME_SHA256)
+        || ubuntu26::CONTROL_SOCKETS
+            .iter()
+            .any(|entry| entry.name_sha256 == digest)
 }
 
 pub(crate) fn reviewed_acpi_listener(listener: &UnixListener) -> bool {
@@ -1641,8 +1647,7 @@ enum DriftDetail {
     ReachableUnknown,
 }
 
-fn report_drift(check: StartupCheck, detail: BTreeSet<DriftDetail>) {
-    let diagnostic = drift_diagnostic(check, detail);
+fn report_drift(diagnostic: serde_json::Value) {
     let _ = writeln!(std::io::stderr().lock(), "{diagnostic}");
 }
 
@@ -1654,11 +1659,13 @@ fn drift_diagnostic(check: StartupCheck, detail: BTreeSet<DriftDetail>) -> serde
 
 // Only a complete snapshot already rejected by the subset check gets here.
 // Reuse its predicates on all groups so a second mismatch isn't hidden.
-fn inventory_drift_detail(
+fn inventory_drift_diagnostic(
+    check: StartupCheck,
     accepted: &LocalControlSnapshot,
     observed: &LocalControlSnapshot,
-) -> BTreeSet<DriftDetail> {
+) -> serde_json::Value {
     let mut detail = BTreeSet::new();
+    let mut mismatches = BTreeSet::new();
     if !root_container_processes_are_subset(
         &observed.root_container_processes,
         &accepted.root_container_processes,
@@ -1683,7 +1690,7 @@ fn inventory_drift_detail(
     if !unix_subset(&observed.unix_listeners) {
         // A duplicate expected key would reject *every* individual row.
         if contains_duplicate_unix_key(&accepted.unix_listeners) {
-            return BTreeSet::from([DriftDetail::InventoryUnknown]);
+            return drift_diagnostic(check, BTreeSet::from([DriftDetail::InventoryUnknown]));
         }
         let before = detail.len();
         for row in &observed.unix_listeners {
@@ -1691,23 +1698,79 @@ fn inventory_drift_detail(
                 detail.insert(if row.name_sha256 == acpi::NAME_SHA256 {
                     DriftDetail::InventoryUnixAcpi
                 } else {
+                    mismatches.insert(unix_mismatch(accepted, row));
                     DriftDetail::InventoryUnixOther
                 });
             }
         }
         // Duplicate observed keys and aggregate bounds can fail the set alone.
         if detail.len() == before {
-            return BTreeSet::from([DriftDetail::InventoryUnknown]);
+            return drift_diagnostic(check, BTreeSet::from([DriftDetail::InventoryUnknown]));
         }
     }
-    detail
+    let mut diagnostic = drift_diagnostic(check, detail);
+    if (1..=MAX_UNIX_MISMATCHES).contains(&mismatches.len())
+        && !mismatches.contains(&None)
+        && !contains_duplicate_unix_key(&observed.unix_listeners)
+    {
+        diagnostic["fence_local_control_drift"]["unix_mismatch"] = serde_json::json!(mismatches);
+    }
+    diagnostic
+}
+
+const MAX_UNIX_MISMATCHES: usize = 8;
+
+// Called only for individual rejected non-ACPI rows. Never serialize the
+// observed key or owner, or name a listener based on a partial key match.
+fn unix_mismatch(
+    accepted: &LocalControlSnapshot,
+    row: &UnixListener,
+) -> Option<(&'static str, &'static str)> {
+    if !row.ownership_complete || contains_duplicate_owner_key(&row.owners) {
+        return None;
+    }
+    let Some(expected) = accepted
+        .unix_listeners
+        .iter()
+        .find(|e| same_unix_key(row, e))
+    else {
+        return Some(("unknown", "unreviewed_key"));
+    };
+    if contains_duplicate_owner_key(&expected.owners) {
+        return None;
+    }
+    let label = crate::hosted_runner::unix_listener_label(&expected.name_sha256)?;
+    let exact = exact_unix_owners(&expected.name_sha256, accepted.ubuntu26);
+    let snap = snapd_socket(&expected.name_sha256);
+    let rule = if row.instances == 0
+        || row.instances as usize > MAX_UNIX_LISTENERS
+        || ((exact || snap) && row.instances != 1)
+    {
+        "instance_count"
+    } else if !row.runner_reachable {
+        "unreachable"
+    } else if snap || expected.name_sha256 == UUIDD_SOCKET_NAME_SHA256 {
+        "activation_rule"
+    } else if exact
+        && row.owners.len() < expected.owners.len()
+        && row.owners.iter().all(|o| expected.owners.contains(o))
+    {
+        "missing_required_owner"
+    } else if row.owners.len() > expected.owners.len()
+        && expected.owners.iter().all(|o| row.owners.contains(o))
+    {
+        "unexpected_owner"
+    } else {
+        "owner_set_mismatch"
+    };
+    Some((label, rule))
 }
 
 pub(crate) fn report_reachable_drift(observed: &LocalControlObservation, ubuntu26: bool) {
-    report_drift(
+    report_drift(drift_diagnostic(
         StartupCheck::PostLockdownBaseline,
         reachable_drift_detail(observed, ubuntu26),
-    );
+    ));
 }
 
 fn reachable_drift_detail(
@@ -4570,8 +4633,12 @@ mod tests {
             .pop()
             .unwrap();
         assert_eq!(
-            inventory_drift_detail(&expected, &observed.snapshot),
-            BTreeSet::from([DriftDetail::InventoryTcp, DriftDetail::InventoryUnixOther]),
+            inventory_drift_diagnostic(check, &expected, &observed.snapshot),
+            serde_json::json!({"fence_local_control_drift": {
+                "startup_check": "initial_inventory",
+                "drift_detail": ["inventory_tcp", "inventory_unix_other"],
+                "unix_mismatch": [["login", "missing_required_owner"]]
+            }}),
         );
         expected.root_container_processes.clear();
         expected
@@ -4583,11 +4650,119 @@ mod tests {
             assert_eq!(error.code, "local_control_inventory_additive_drift");
         }
         assert_eq!(
-            drift_diagnostic(check, inventory_drift_detail(&expected, &observed.snapshot)),
+            inventory_drift_diagnostic(check, &expected, &observed.snapshot),
             serde_json::json!({"fence_local_control_drift": {
                 "startup_check": "initial_inventory",
-                "drift_detail": ["inventory_container", "inventory_tcp", "inventory_unix_acpi", "inventory_unix_other"]
+                "drift_detail": ["inventory_container", "inventory_tcp", "inventory_unix_acpi", "inventory_unix_other"],
+                "unix_mismatch": [["login", "missing_required_owner"]]
             }})
+        );
+    }
+
+    fn drift_pairs(
+        expected: &LocalControlSnapshot,
+        observed: &LocalControlSnapshot,
+    ) -> serde_json::Value {
+        inventory_drift_diagnostic(StartupCheck::InitialInventory, expected, observed)
+            ["fence_local_control_drift"]["unix_mismatch"].clone()
+    }
+
+    #[test]
+    fn unix_mismatch_distinguishes_exact_owner_changes_from_allowed_subsets() {
+        use crate::hosted_runner::SYSTEM_BUS_NAME_SHA256;
+        let expected = ubuntu26_observation().snapshot;
+        let mut actual = expected.clone();
+        actual
+            .unix_listeners
+            .retain(|row| row.name_sha256 == SYSTEM_BUS_NAME_SHA256);
+        let bus = actual.unix_listeners[0].clone();
+        let mut extra = bus.owners[0].clone();
+        extra.executable_basename = "private-owner".into();
+        let assert_rule = |observed: &LocalControlSnapshot, rule| {
+            assert_eq!(
+                drift_pairs(&expected, observed),
+                serde_json::json!([["system_bus", rule]])
+            );
+        };
+        actual.unix_listeners[0].owners.push(extra);
+        assert_rule(&actual, "unexpected_owner");
+        actual.unix_listeners[0].owners.remove(0);
+        assert_rule(&actual, "owner_set_mismatch");
+        actual.unix_listeners[0].owners.pop();
+        assert_rule(&actual, "missing_required_owner");
+        let mut subset = expected.clone();
+        subset.ubuntu26 = false;
+        assert!(drift_pairs(&subset, &actual).is_null());
+        actual.unix_listeners[0] = bus;
+        actual.unix_listeners[0].owners[0].processes += 1;
+        assert_rule(&actual, "owner_set_mismatch");
+        actual.unix_listeners[0].instances += 1;
+        assert_rule(&actual, "instance_count");
+        actual.unix_listeners[0].instances = 1;
+        actual.unix_listeners[0].runner_reachable = false;
+        assert_rule(&actual, "unreachable");
+    }
+
+    #[test]
+    fn unix_mismatch_checks_activation_alternatives_and_never_labels_a_partial_key() {
+        let expected = accepted_observation().snapshot;
+        let mut active = active_uuid_observation();
+        assert!(drift_pairs(&expected, &active.snapshot).is_null());
+        active
+            .snapshot
+            .unix_listeners
+            .iter_mut()
+            .find(|row| row.name_sha256 == SNAPD.socket_name_sha256[0])
+            .unwrap()
+            .owners[0]
+            .processes += 1;
+        assert_eq!(
+            drift_pairs(&expected, &active.snapshot),
+            serde_json::json!([["snapd", "activation_rule"]])
+        );
+        uuid_listener(&mut active).owners[1].processes += 1;
+        let mut wrong = uuid_listener(&mut active).clone();
+        wrong.socket_type = UnixSocketType::Seqpacket;
+        active.snapshot.unix_listeners.push(wrong.clone());
+        wrong.name_sha256 = "private-key".into();
+        active.snapshot.unix_listeners.push(wrong);
+        assert_eq!(
+            drift_pairs(&expected, &active.snapshot),
+            serde_json::json!([
+                ["snapd", "activation_rule"],
+                ["unknown", "unreviewed_key"],
+                ["uuidd", "activation_rule"]
+            ])
+        );
+        uuid_listener(&mut active).ownership_complete = false;
+        assert!(drift_pairs(&expected, &active.snapshot).is_null());
+    }
+
+    #[test]
+    fn unix_mismatch_omits_ambiguous_or_oversized_lists_without_hiding_drift() {
+        let expected = ubuntu26_observation().snapshot;
+        let mut actual = expected.clone();
+        actual
+            .unix_listeners
+            .retain(|row| row.name_sha256 != acpi::NAME_SHA256);
+        for row in &mut actual.unix_listeners {
+            row.runner_reachable = false;
+        }
+        let check = StartupCheck::InitialInventory;
+        let fallback = drift_diagnostic(check, BTreeSet::from([DriftDetail::InventoryUnixOther]));
+        assert_eq!(
+            inventory_drift_diagnostic(check, &expected, &actual),
+            fallback
+        );
+        actual.unix_listeners.truncate(MAX_UNIX_MISMATCHES);
+        assert_eq!(
+            drift_pairs(&expected, &actual).as_array().unwrap().len(),
+            MAX_UNIX_MISMATCHES
+        );
+        actual.unix_listeners.push(actual.unix_listeners[0].clone());
+        assert_eq!(
+            inventory_drift_diagnostic(check, &expected, &actual),
+            fallback
         );
     }
 
@@ -4611,8 +4786,11 @@ mod tests {
                 Owners::Required
             ));
             assert_eq!(
-                inventory_drift_detail(reference, actual),
-                BTreeSet::from([DriftDetail::InventoryUnknown])
+                inventory_drift_diagnostic(StartupCheck::InitialInventory, reference, actual),
+                drift_diagnostic(
+                    StartupCheck::InitialInventory,
+                    BTreeSet::from([DriftDetail::InventoryUnknown])
+                )
             );
         }
     }
