@@ -3306,11 +3306,12 @@ fn manager_adapter_pins_rebound_fixture() {
             (libc::EIO, failed),
         ] {
             let mut injected = tools.manager_pin_command().unwrap();
-            let prelude = format!(
-                "my $owner = getppid(); BEGIN {{ *CORE::GLOBAL::syscall = sub {{ \
-                if ($_[0] == {call}) {{ $! = {errno}; return -1; }} CORE::syscall(@_) }} }}"
-            );
-            injected.args(["-e", &prelude, "-e", MANAGER_PINS]);
+            let prefix = format!("syscall({call},");
+            let (before, args) = MANAGER_PINS.split_once(&prefix).unwrap();
+            let (_, after) = args.split_once(')').unwrap();
+            assert!(!after.contains(&prefix));
+            let helper = format!("{before}do {{ $! = {errno}; -1 }}{after}");
+            injected.args(["-e", "my $owner = getppid();", "-e", &helper]);
             let failure = manager_files_from(&mut injected, owner.pid, &ids)
                 .err()
                 .unwrap();
