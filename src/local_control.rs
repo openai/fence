@@ -3082,9 +3082,10 @@ fn manager_files_from(
             return None;
         }
         let mut pins = BTreeMap::new();
-        for ((ino, (original, dev)), bytes) in source.into_iter().zip(reply[..size].chunks_exact(4))
+        for ((ino, (original, dev)), bytes) in
+            source.into_iter().zip(reply[..size].as_chunks::<4>().0)
         {
-            let fd = u32::from_le_bytes(bytes.try_into().ok()?);
+            let fd = u32::from_le_bytes(*bytes);
             if fd < 3 {
                 return None;
             }
@@ -3123,16 +3124,48 @@ fn manager_files_from(
     pins
 }
 
+#[cfg(test)]
+fn fixture_pin_command(tools: &TrustedExecutableSet) -> std::process::Command {
+    let mut cmd = tools.manager_pin_command().unwrap();
+    cmd.args(["-e", "my $owner = getppid();", "-e", MANAGER_PINS]);
+    cmd
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_manager_files(
+    tools: &TrustedExecutableSet,
+    path: &str,
+    listeners: [&std::os::unix::net::UnixListener; 2],
+) -> ManagerFiles {
+    use std::os::fd::AsRawFd;
+    let inodes = listeners
+        .iter()
+        .map(|s| {
+            fs::metadata(format!("/proc/self/fd/{}", s.as_raw_fd()))
+                .unwrap()
+                .ino()
+        })
+        .collect();
+    let bindings = kernel_bindings(path, &inodes).unwrap();
+    let owner = ProcessPin {
+        pid: std::process::id(),
+        start_time_ticks: 1,
+        executable_device: 1,
+        executable_inode: 2,
+    };
+    let files = manager_files_from(&mut fixture_pin_command(tools), owner.pid, &inodes).unwrap();
+    ManagerFiles::from_files(&owner, bindings, files, fs::metadata(path).unwrap()).unwrap()
+}
+
 #[test]
 #[ignore = "requires a disposable privileged Ubuntu 26.04 runner"]
 fn manager_adapter_pins_rebound_fixture() {
     use std::os::fd::AsRawFd;
-    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     use std::os::unix::net::UnixListener;
 
-    let tools = crate::trusted_executable::TrustedExecutableSet::capture_reviewed_hosted().unwrap();
-    let mut cmd = tools.manager_pin_command().unwrap();
-    cmd.args(["-e", "my $owner = getppid();", "-e", MANAGER_PINS]);
+    let tools = TrustedExecutableSet::capture_reviewed_hosted().unwrap();
+    let mut cmd = fixture_pin_command(&tools);
     let dir = format!("/dev/shm/fence-manager-{}", std::process::id());
     fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
     let path = format!("{dir}/socket");
@@ -3141,7 +3174,6 @@ fn manager_adapter_pins_rebound_fixture() {
             .unwrap()
             .ino()
     };
-    use std::os::unix::fs::PermissionsExt;
     let old = UnixListener::bind(&path).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
     let alias = format!("{dir}/alias");

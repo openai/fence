@@ -649,7 +649,7 @@ mod tests {
             mode(&file, ORIGINAL).unwrap();
             (listener, file)
         };
-        let (_old, old) = bind();
+        let (old_listener, old) = bind();
         File::create_new(ALIAS).unwrap();
         let output = fixed_command(
             &tools,
@@ -659,7 +659,7 @@ mod tests {
         .unwrap();
         assert!(output.status.success());
         fs::remove_file(PATH).unwrap();
-        let (_new, new) = bind();
+        let (new_listener, new) = bind();
         let visible = Seal::capture(PATH, 0).unwrap();
         assert!(
             visible
@@ -676,8 +676,13 @@ mod tests {
                 .capture_extras(&new, &[old.try_clone().unwrap(), old.try_clone().unwrap()])
                 .is_err()
         );
+        let acquired = crate::local_control::fixture_manager_files(
+            &tools,
+            PATH,
+            [&old_listener, &new_listener],
+        );
         let manager_extras = visible
-            .capture_extras(&new, &[old.try_clone().unwrap()])
+            .capture_extras(&acquired.visible, &acquired.extras)
             .unwrap();
         let mut seals = SocketSeals {
             sockets: vec![visible],
