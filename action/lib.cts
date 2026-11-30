@@ -686,7 +686,17 @@ function readJsonBounded(file: string, maximumBytes: number, description: string
   if (stat.size > maximumBytes) {
     fail(`${description} exceeds its size limit`);
   }
-  return JSON.parse(fs.readFileSync(file, "utf8"));
+  const raw = fs.readFileSync(file, "utf8");
+  const document = JSON.parse(raw);
+  if (description === "Fence report" && document?.first_socket_failure && document.resident_health?.status === "critical") {
+    // JSON.parse keeps the last duplicate key. Suppress ambiguous optional details only.
+    try {
+      validateStrictJsonTokens(raw);
+    } catch {
+      document.first_socket_failure = null;
+    }
+  }
+  return document;
 }
 
 function readReady(file: string): any {
@@ -1539,6 +1549,37 @@ function localControlScanDiagnostic(value: any) {
     status: value.status, attempts: value.attempts,
     unavailable_inputs: [...value.unavailable_inputs], bounds_exceeded: [...value.bounds_exceeded],
   };
+}
+
+const MANAGER_SEAL_DETAILS = ["layout", "visible_file", "extra_file", "mount", "mode"];
+const SOCKET_SEAL_DETAILS = ["layout", "namespace", "visible_file", "mount", "mode", "acl"];
+const SOCKET_FAILURE_DETAILS = new Map<string, string[]>([
+  ["manager_helper", [
+    "executable_unverified", "descriptor_scan_failed", "descriptor_changed", "spawn_failed", "timeout", "protocol_error",
+    "process_handle_denied", "process_handle_failed", "listener_handle_denied", "listener_handle_failed",
+    "backing_handle_denied", "backing_handle_failed", "backing_copy_failed",
+  ]],
+  ["manager_inventory", [
+    "members_unverified", "owner_changed", "listeners_changed", "unexpected_group", "binding_unavailable", "binding_changed",
+  ]],
+  ["manager_files", [
+    "visible_file_unverified", "backing_unavailable", "backing_identity_mismatch", "backing_owner_mismatch",
+    "backing_mode_mismatch", "extra_linked", "cookie_invalid",
+  ]],
+  ["manager_original", MANAGER_SEAL_DETAILS],
+  ["manager_restrict", MANAGER_SEAL_DETAILS],
+  ["manager_sealed", MANAGER_SEAL_DETAILS],
+  ["sockets_original", SOCKET_SEAL_DETAILS],
+  ["sockets_restrict", SOCKET_SEAL_DETAILS],
+  ["sockets_sealed", [...SOCKET_SEAL_DETAILS, "runner_access"]],
+]);
+
+function socketFailureDiagnostic(value: any) {
+  if (!value || Object.keys(value).length !== 2 ||
+    !Object.hasOwn(value, "socket_check") || !Object.hasOwn(value, "socket_detail")) return undefined;
+  const { socket_check, socket_detail } = value;
+  if (!SOCKET_FAILURE_DETAILS.get(socket_check)?.includes(socket_detail)) return undefined;
+  return { socket_check, socket_detail };
 }
 
 function rejectCriticalFindings(findings: readonly unknown[]): void {
@@ -3150,6 +3191,7 @@ module.exports = {
   readLauncherIntegrity,
   launcherIntegrityDocument,
   localControlScanDiagnostic,
+  socketFailureDiagnostic,
   rejectCriticalFindings,
   registeredActionPathGuardPaths,
   resultsStorageWarnings,

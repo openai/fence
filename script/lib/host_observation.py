@@ -238,6 +238,14 @@ SNAPD_ACTIVATION = json.loads(SNAPD_RULE_PATH.read_text(encoding="utf-8"))
 SYSTEMD_EXECUTABLE = "/usr/lib/systemd/systemd"
 SNAPD_EXECUTABLE = SNAPD_ACTIVATION["executable"]
 SNAPD_SOCKET_NAMES = frozenset(SNAPD_ACTIVATION["socket_name_sha256"])
+ACPID_SOCKET_PATH = "/run/acpid.socket"
+ACPID_SOCKET_NAME = hashlib.sha256(b"fence-unix-name-v1\0" + ACPID_SOCKET_PATH.encode()).hexdigest()
+ACPID_EXECUTABLE = "/usr/sbin/acpid"
+ACPID_CGROUP = "/system.slice/acpid.service"
+SOCKET_DAEMONS = {
+    **dict.fromkeys(SNAPD_SOCKET_NAMES, (SNAPD_EXECUTABLE, SNAPD_ACTIVATION["cgroup"])),
+    ACPID_SOCKET_NAME: (ACPID_EXECUTABLE, ACPID_CGROUP),
+}
 UBUNTU26_ROOT_SERVICES = {
     "/usr/lib/systemd/systemd-logind": "/system.slice/systemd-logind.service",
     "/usr/sbin/sshd": "/system.slice/ssh.service",
@@ -565,8 +573,10 @@ def _process_start_time(process_root):
     return int(remaining[19])
 
 
-def _snap_activation_executable(target, pid, live):
-    if target != SNAPD_EXECUTABLE and not (pid == "1" and target == SYSTEMD_EXECUTABLE):
+def _socket_owner_executable(target, pid, live):
+    if target not in (SNAPD_EXECUTABLE, ACPID_EXECUTABLE) and not (
+        pid == "1" and target == SYSTEMD_EXECUTABLE
+    ):
         return None
     path = pathlib.Path(target)
     try:
@@ -604,7 +614,7 @@ def _process_observation(process_root):
         "executable_inode": executable_metadata.st_ino,
         "executable_basename": basename,
         "canonical_executable": _reviewed_executable_path(executable_path),
-        "_snap_activation_executable": _snap_activation_executable(
+        "_socket_owner_executable": _socket_owner_executable(
             executable_target, process_root.name, executable_metadata
         ),
         "_executable_path_fingerprint": hashlib.sha256(
@@ -632,7 +642,7 @@ def _same_process(first, second):
             "executable_inode",
             "executable_basename",
             "canonical_executable",
-            "_snap_activation_executable",
+            "_socket_owner_executable",
             "_executable_path_fingerprint",
         )
     )
@@ -666,7 +676,7 @@ def _socket_inode(target):
     return int(match.group(1))
 
 
-def _scan_process_owners(proc_root, relevant_listener_inodes, ubuntu26=False, snap_inodes=()):
+def _scan_process_owners(proc_root, relevant_listener_inodes, ubuntu26=False, daemon_inodes=None):
     bounds = set()
     unavailable = set()
     owners = {}
@@ -677,9 +687,11 @@ def _scan_process_owners(proc_root, relevant_listener_inodes, ubuntu26=False, sn
     fds_seen = 0
     process_entries = []
 
-    def record_vanished_snap_holder(held, uid, reason):
+    daemon_inodes = daemon_inodes or {}
+
+    def record_vanished_socket_holder(held, uid, reason):
         # A surviving PID 1 descriptor alone cannot prove the listener was idle.
-        affected = held.intersection(snap_inodes)
+        affected = held.intersection(daemon_inodes)
         if affected:
             unavailable.add(reason)
             unresolved_owner_inodes.update(affected)
@@ -742,7 +754,7 @@ def _scan_process_owners(proc_root, relevant_listener_inodes, ubuntu26=False, sn
                     if inode is not None and inode in relevant_listener_inodes:
                         socket_inodes.add(inode)
         except FileNotFoundError:
-            record_vanished_snap_holder(socket_inodes, before["uid"], "process_fd_scan")
+            record_vanished_socket_holder(socket_inodes, before["uid"], "process_fd_scan")
             continue
         except OSError:
             unavailable.add("process_fd_scan")
@@ -759,7 +771,7 @@ def _scan_process_owners(proc_root, relevant_listener_inodes, ubuntu26=False, sn
         try:
             after = _process_observation(process_root_path)
         except FileNotFoundError:
-            record_vanished_snap_holder(socket_inodes, before["uid"], "process_identity_drift")
+            record_vanished_socket_holder(socket_inodes, before["uid"], "process_identity_drift")
             continue
         except (OSError, UnicodeDecodeError, ValueError):
             unavailable.add("process_identity_drift")
@@ -800,13 +812,13 @@ def _scan_process_owners(proc_root, relevant_listener_inodes, ubuntu26=False, sn
         for inode in socket_inodes:
             socket_identity = identity
             complete = identity_complete
-            if inode in snap_inodes:
-                verified = before["_snap_activation_executable"]
-                is_daemon = verified == SNAPD_EXECUTABLE and before_cgroup[0] == SNAPD_ACTIVATION["cgroup"]
+            if inode in daemon_inodes:
+                verified = before["_socket_owner_executable"]
+                is_daemon = (verified, before_cgroup[0]) == daemon_inodes[inode]
                 is_manager = verified == SYSTEMD_EXECUTABLE and before_cgroup[0] == "/init.scope"
                 complete = before["uid"] == 0 and cgroup_reviewed and (is_manager or is_daemon)
                 if complete and is_daemon:
-                    socket_identity = {**identity, "canonical_executable": SNAPD_EXECUTABLE}
+                    socket_identity = {**identity, "canonical_executable": verified}
             key = _owner_key(socket_identity)
             owner = owners.setdefault(inode, {}).setdefault(
                 key,
@@ -959,18 +971,20 @@ def _socket_ownership_complete(
     )
 
 
-def _snapd_daemon_owner(owner):
+def _socket_daemon_owner(owner, daemon):
+    executable, cgroup = daemon
     return (
-        owner["canonical_executable"] == SNAPD_EXECUTABLE
-        and owner["executable_basename"] == "snapd"
-        and owner["unified_cgroup"] == SNAPD_ACTIVATION["cgroup"]
+        owner["canonical_executable"] == executable
+        and owner["executable_basename"] == os.path.basename(executable)
+        and owner["unified_cgroup"] == cgroup
         and owner["uid"] == 0
     )
 
 
 def _unix_owners_reviewed(listener):
     owners = listener["owners"]
-    if listener["name_sha256"] not in SNAPD_SOCKET_NAMES:
+    daemon = SOCKET_DAEMONS.get(listener["name_sha256"])
+    if daemon is None:
         return bool(owners) and all(_owner_identity_reviewed(owner) for owner in owners)
     managers = [
         owner for owner in owners
@@ -978,11 +992,12 @@ def _unix_owners_reviewed(listener):
         and owner["executable_basename"] == "systemd" and owner["uid"] == 0
         and owner["unified_cgroup"] == "/init.scope" and owner["processes"] == 1
     ]
-    daemons = [owner for owner in owners if _snapd_daemon_owner(owner)]
+    daemons = [owner for owner in owners if _socket_daemon_owner(owner, daemon)]
     return (
         listener["socket_type"] == "stream" and listener["name_kind"] == "filesystem"
         and listener["runner_reachable"] and listener.get("instances", 1) == 1
         and len(managers) == 1 and sum(owner["processes"] for owner in daemons) <= 1
+        and (listener["name_sha256"] != ACPID_SOCKET_NAME or len(daemons) == 1)
         and len(owners) == 1 + len(daemons)
     )
 
@@ -992,7 +1007,7 @@ def _check_snapd_owner_pins(listeners):
     daemon_pins = {
         pin
         for listener in snap
-        for owner in listener["owners"] if _snapd_daemon_owner(owner)
+        for owner in listener["owners"] if _socket_daemon_owner(owner, SOCKET_DAEMONS[listener["name_sha256"]])
         for pin in owner["_process_pins"]
     }
     unique = len({listener["name_sha256"] for listener in snap}) == len(snap)
@@ -1197,10 +1212,10 @@ def _collect_snapshot(
     relevant_listener_inodes = {
         row["inode"] for row in unix_rows if row["name_kind"] != "unnamed"
     } | {row["inode"] for row in tcp_rows}
-    snap_inodes = {
-        row["inode"] for row in unix_rows
+    daemon_inodes = {
+        row["inode"]: SOCKET_DAEMONS[row["name_sha256"]] for row in unix_rows
         if row["socket_type"] == "stream" and row["name_kind"] == "filesystem"
-        and row["name_sha256"] in SNAPD_SOCKET_NAMES
+        and row["name_sha256"] in SOCKET_DAEMONS
     }
     (
         owners,
@@ -1211,7 +1226,7 @@ def _collect_snapshot(
         process_unavailable,
         _,
         _,
-    ) = _scan_process_owners(proc_root, relevant_listener_inodes, ubuntu26, snap_inodes)
+    ) = _scan_process_owners(proc_root, relevant_listener_inodes, ubuntu26, daemon_inodes)
     unavailable = set(table_unavailable) | set(process_unavailable)
 
     unix_listeners = []
@@ -1305,6 +1320,9 @@ def _collect_snapshot(
     unreachable_unix.sort(key=_excluded_unix_sort_key)
     unresolved_unix_private.sort(key=_excluded_unix_sort_key)
     _check_snapd_owner_pins(unix_listeners)
+    acpi = [row for row in unix_listeners if row["name_sha256"] == ACPID_SOCKET_NAME]
+    for row in acpi:
+        row["ownership_complete"] &= len(acpi) == 1 and _unix_owners_reviewed(row)
     unix_listeners.sort(
         key=lambda item: (
             item["socket_type"],
@@ -1506,15 +1524,15 @@ def _summarize_public_snapshot(snapshot):
         for listener in snapshot["tcp_listeners"]
         for owner in listener["owners"]
     )
-    snap_names = [
+    daemon_names = [
         listener["name_sha256"] for listener in snapshot["unix_listeners"]
-        if listener["name_sha256"] in SNAPD_SOCKET_NAMES
+        if listener["name_sha256"] in SOCKET_DAEMONS
     ]
     ownership_complete = (
         reachability_complete
         and unavailable.isdisjoint(ownership_failures)
         and identities_reviewed
-        and len(set(snap_names)) == len(snap_names)
+        and len(set(daemon_names)) == len(daemon_names)
         and all(
             listener["ownership_complete"]
             for listener in [
@@ -2119,7 +2137,7 @@ def validate_schema4_observation(observation):
     return observation
 
 
-def _validate_owner(owner, ubuntu26=False, snap_listener=False):
+def _validate_owner(owner, ubuntu26=False, daemon=None):
     expected = {
         "uid",
         "executable_basename",
@@ -2144,7 +2162,7 @@ def _validate_owner(owner, ubuntu26=False, snap_listener=False):
         ubuntu26 and _ubuntu26_service_owner(
             owner["uid"], owner["executable_basename"], executable, owner["unified_cgroup"]
         )
-    ) and not (snap_listener and _snapd_daemon_owner(owner)):
+    ) and not (daemon and _socket_daemon_owner(owner, daemon)):
         raise ValueError("local control owner executable is invalid")
     if owner["unified_cgroup"] != UNREVIEWED_CGROUP and not reviewed_cgroup(
         owner["unified_cgroup"]
@@ -2157,11 +2175,11 @@ def _validate_owner(owner, ubuntu26=False, snap_listener=False):
         raise ValueError("local control owner process state is invalid")
 
 
-def _validate_owner_list(owners, ubuntu26=False, snap_listener=False):
+def _validate_owner_list(owners, ubuntu26=False, daemon=None):
     if not isinstance(owners, list) or len(owners) > MAX_SOCKET_OWNERS:
         raise ValueError("local control owner set is invalid")
     for owner in owners:
-        _validate_owner(owner, ubuntu26, snap_listener)
+        _validate_owner(owner, ubuntu26, daemon)
     if sum(owner["processes"] for owner in owners) > MAX_PROCESSES:
         raise ValueError("local control owner process count exceeded its bound")
     if owners != sorted(owners, key=_owner_sort_key):
@@ -2303,11 +2321,12 @@ def _validate_public_snapshot(snapshot, ubuntu26=False):
             or not _is_integer(listener["instances"], 1)
         ):
             raise ValueError("local control Unix listener value is invalid")
-        snap_listener = (
-            listener["name_sha256"] in SNAPD_SOCKET_NAMES
-            and listener["socket_type"] == "stream" and listener["name_kind"] == "filesystem"
+        daemon = (
+            SOCKET_DAEMONS.get(listener["name_sha256"])
+            if listener["socket_type"] == "stream" and listener["name_kind"] == "filesystem"
+            else None
         )
-        _validate_owner_list(listener["owners"], ubuntu26, snap_listener)
+        _validate_owner_list(listener["owners"], ubuntu26, daemon)
         if listener["ownership_complete"] and not _unix_owners_reviewed(listener):
             raise ValueError("local control Unix listener ownership is invalid")
         unix_keys.append(
@@ -2535,7 +2554,7 @@ class HostObservationTests(unittest.TestCase):
             "executable_inode": inode,
             "executable_basename": basename,
             "canonical_executable": executable,
-            "_snap_activation_executable": None,
+            "_socket_owner_executable": None,
             "_executable_path_fingerprint": hashlib.sha256(
                 b"fence-executable-path-v1\0" + os.fsencode(executable)
             ).hexdigest(),
@@ -2989,11 +3008,12 @@ class HostObservationTests(unittest.TestCase):
                             with self.assertRaises(ValueError):
                                 _validate_owner(owner, False)
 
-    def test_snap_activation_checks_the_live_file_and_ancestors(self):
+    def test_socket_owners_check_the_live_file_and_ancestors(self):
         live = os.stat_result((stat.S_IFREG | 0o755, 15, 22, 1, 0, 0, 0, 0, 0, 0))
         directory = os.stat_result((stat.S_IFDIR | 0o755, 6, 22, 1, 0, 0, 0, 0, 0, 0))
         for path, pid, expected in (
             (SNAPD_EXECUTABLE, "72", SNAPD_EXECUTABLE),
+            (ACPID_EXECUTABLE, "72", ACPID_EXECUTABLE),
             (SYSTEMD_EXECUTABLE, "1", SYSTEMD_EXECUTABLE),
             (SYSTEMD_EXECUTABLE, "2", None),
             (SNAPD_EXECUTABLE + " (deleted)", "72", None),
@@ -3003,7 +3023,7 @@ class HostObservationTests(unittest.TestCase):
                 pathlib.Path, "lstat", autospec=True,
                 side_effect=lambda entry: live if str(entry) == path else directory,
             ):
-                self.assertEqual(_snap_activation_executable(path, pid, live), expected)
+                self.assertEqual(_socket_owner_executable(path, pid, live), expected)
         for field, value, ancestor in (
             (0, stat.S_IFLNK | 0o755, False), (0, stat.S_IFREG | 0o775, False),
             (1, 16, False), (2, 23, False), (4, 1001, False), (5, 1001, False),
@@ -3024,7 +3044,7 @@ class HostObservationTests(unittest.TestCase):
             with self.subTest(field=field, value=value, ancestor=ancestor), mock.patch.object(
                 pathlib.Path, "lstat", autospec=True, side_effect=metadata,
             ):
-                self.assertIsNone(_snap_activation_executable(SNAPD_EXECUTABLE, "72", live))
+                self.assertIsNone(_socket_owner_executable(SNAPD_EXECUTABLE, "72", live))
 
     def test_snap_activation_requires_the_same_daemon_on_reviewed_listeners(self):
         manager = self._private_owner(pin=(1, 50, 1, 2))
@@ -3049,24 +3069,56 @@ class HostObservationTests(unittest.TestCase):
         self.assertEqual(inventory["status"], "unavailable")
         self.assertNotIn("_process_pins", json.dumps(validate_local_control_inventory(inventory)))
 
-    def test_verified_snap_daemon_identity_is_local_to_the_reviewed_inodes(self):
+    def test_acpi_requires_both_reviewed_owners_on_one_listener(self):
+        manager = self._private_owner(pin=(1, 50, 1, 2))
+        daemon = self._private_owner(
+            pin=(72, 100, 1, 3), basename="acpid", executable=ACPID_EXECUTABLE,
+            cgroup=ACPID_CGROUP,
+        )
+        listener = {
+            "_socket_inode": 42, "socket_type": "stream", "name_kind": "filesystem",
+            "name_sha256": ACPID_SOCKET_NAME, "runner_reachable": True,
+            "ownership_complete": True, "owners": [daemon, manager],
+        }
+        inventory = observe_local_control_inventory(
+            sample=lambda: self._private_snapshot(unix_listeners=[listener]),
+            sleeper=lambda _: None,
+        )
+        for ubuntu26 in (False, True):
+            snapshot = validate_local_control_inventory(inventory, ubuntu26)["snapshot"]
+            self.assertTrue(snapshot["ownership_complete"])
+            self.assertNotIn("_process_pins", json.dumps(snapshot))
+        for changes in (
+            {"owners": [manager]}, {"owners": [daemon]}, {"owners": [daemon, daemon, manager]},
+            {"owners": [{**daemon, "unified_cgroup": "/init.scope"}, manager]},
+            {"owners": [{**daemon, "uid": 1}, manager]},
+            {"owners": [{**daemon, "processes": 2}, manager]},
+            {"instances": 2}, {"socket_type": "seqpacket"}, {"name_kind": "abstract"},
+            {"name_sha256": next(iter(SNAPD_SOCKET_NAMES))}, {"name_sha256": "0" * 64},
+        ):
+            self.assertFalse(_unix_owners_reviewed({**listener, **changes}))
+
+    def test_verified_daemon_identity_is_local_to_the_reviewed_inodes(self):
         with tempfile.TemporaryDirectory() as temp:
             root = pathlib.Path(temp)
             service = root / "72"
             (service / "fd").mkdir(parents=True)
-            (service / "cgroup").write_text(f"0::{SNAPD_ACTIVATION['cgroup']}\n")
             (service / "fd/3").symlink_to("socket:[42]")
             (service / "fd/4").symlink_to("socket:[43]")
-            seen = self._process_observation_fixture(basename="snapd", executable=UNREVIEWED_EXECUTABLE_PATH)
-            for verified in (None, SNAPD_EXECUTABLE):
-                seen["_snap_activation_executable"] = verified
-                with mock.patch.object(os.sys.modules[__name__], "_process_observation", return_value=seen):
-                    by_inode, *_ = _scan_process_owners(root, {42, 43}, snap_inodes={42})
-                expected = verified or UNREVIEWED_EXECUTABLE_PATH
-                for inode, executable in ((42, expected), (43, UNREVIEWED_EXECUTABLE_PATH)):
-                    owner, = by_inode[inode].values()
-                    self.assertEqual(owner["canonical_executable"], executable)
-                    self.assertEqual(owner["_identity_complete"], executable == SNAPD_EXECUTABLE)
+            for path, unit in set(SOCKET_DAEMONS.values()):
+                (service / "cgroup").write_text(f"0::{unit}\n")
+                seen = self._process_observation_fixture(
+                    basename=os.path.basename(path), executable=UNREVIEWED_EXECUTABLE_PATH,
+                )
+                for verified in (None, path):
+                    seen["_socket_owner_executable"] = verified
+                    with mock.patch.object(os.sys.modules[__name__], "_process_observation", return_value=seen):
+                        by_inode, *_ = _scan_process_owners(root, {42, 43}, daemon_inodes={42: (path, unit)})
+                    expected = verified or UNREVIEWED_EXECUTABLE_PATH
+                    for inode, executable in ((42, expected), (43, UNREVIEWED_EXECUTABLE_PATH)):
+                        owner, = by_inode[inode].values()
+                        self.assertEqual(owner["canonical_executable"], executable)
+                        self.assertEqual(owner["_identity_complete"], executable == path)
 
     def test_public_host_strings_are_reviewed_or_reduced(self):
         self.assertEqual(public_runner_group_name("docker"), "docker")
@@ -3160,7 +3212,7 @@ class HostObservationTests(unittest.TestCase):
     def test_vanished_coholder_cannot_turn_a_partial_snap_observation_into_idle(self):
         helper = os.sys.modules[__name__]
         manager = self._process_observation_fixture()
-        manager["_snap_activation_executable"] = SYSTEMD_EXECUTABLE
+        manager["_socket_owner_executable"] = SYSTEMD_EXECUTABLE
         coholder = self._process_observation_fixture(basename="other", executable=UNREVIEWED_EXECUTABLE_PATH)
         name = b"/run/snapd.socket"
         row = {"socket_type": "stream", "name_kind": "filesystem", "name_sha256": _unix_name(name)[1],
@@ -3201,7 +3253,7 @@ class HostObservationTests(unittest.TestCase):
                 coholder["uid"] = uid
                 with mock.patch.object(os, "scandir", side_effect=disappear_after_descriptors), \
                      mock.patch.object(helper, "_process_observation", side_effect=[manager, manager, coholder]):
-                    scan = _scan_process_owners(root, {42, 43}, snap_inodes={42})
+                    scan = _scan_process_owners(root, {42, 43}, daemon_inodes={42: (SNAPD_EXECUTABLE, SNAPD_ACTIVATION["cgroup"])})
                 self.assertEqual(scan[1], {42})
                 self.assertEqual(scan[2], {42} if uid == 0 else set())
                 self.assertEqual(scan[5], {"process_fd_scan"})

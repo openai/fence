@@ -25,6 +25,7 @@ const {
   rejectCriticalFindings,
   resultsStorageWarnings,
   runtimePaths,
+  socketFailureDiagnostic,
   summaryLines,
   validateBundle,
   validateActionPathGuardMount,
@@ -97,7 +98,7 @@ const FAILURE_CRITICAL_CODES = new Set([
 type EvidenceSource = "resident" | "dns";
 type PostEvidencePaths = { ready: string; report: string; dnsReport: string };
 
-function postFailureDiagnostic(evidence: any, source: EvidenceSource, now = Date.now(), scanOnly = false): string | undefined {
+function postFailureDiagnostic(evidence: any, source: EvidenceSource, now = Date.now(), detailOnly = false): string | undefined {
   const health = evidence?.resident_health;
   const verifiedAt = health?.last_successful_verification_unix_milliseconds;
   const sequence = health?.verification_sequence;
@@ -107,13 +108,18 @@ function postFailureDiagnostic(evidence: any, source: EvidenceSource, now = Date
   const findings = Array.isArray(evidence?.critical_findings) && evidence.critical_findings.length <= MAX_CRITICAL_FINDINGS
     ? evidence.critical_findings
     : null;
-  // A full, truncated list need not retain the finding for the first failed scan.
-  const scan = source === "resident" && health?.status === "critical" && findings && (
+  // A full, truncated list need not retain the finding for the first failed check.
+  const criticalResident = source === "resident" && health?.status === "critical" && findings !== null;
+  const inventoryFailure = criticalResident && (
     findings.some((finding: any) =>
       FAILURE_CRITICAL_CODES.has(finding?.code) && finding.code.startsWith("local_control_inventory_")) ||
     (findings.length === MAX_CRITICAL_FINDINGS && evidence.critical_findings_truncated === true)
-  ) ? localControlScanDiagnostic(evidence.first_failed_local_control_scan) : undefined;
-  if (scanOnly && !scan) return undefined;
+  );
+  const scan = inventoryFailure ? localControlScanDiagnostic(evidence.first_failed_local_control_scan) : undefined;
+  const socket = inventoryFailure || (criticalResident && findings.some((finding: any) =>
+    ["dns_block_sudo_drift", "dns_block_container_drift", "dns_audit_container_drift"].includes(finding?.code)))
+    ? socketFailureDiagnostic(evidence.first_socket_failure) : undefined;
+  if (detailOnly && !scan && !socket) return undefined;
   return `Fence failure diagnostic (unverified): ${JSON.stringify({
     source,
     reported_resident_status: ["healthy", "critical", "starting"].includes(health?.status) ? health.status : "unavailable",
@@ -126,12 +132,13 @@ function postFailureDiagnostic(evidence: any, source: EvidenceSource, now = Date
     critical_findings_truncated: typeof evidence?.critical_findings_truncated === "boolean"
       ? evidence.critical_findings_truncated : null,
     first_failed_local_control_scan: scan,
+    first_socket_failure: socket,
   })}`;
 }
 
-function emitPostFailureDiagnostic(evidence: any, source: EvidenceSource, scanOnly = false): void {
+function emitPostFailureDiagnostic(evidence: any, source: EvidenceSource, detailOnly = false): void {
   try {
-    const diagnostic = postFailureDiagnostic(evidence, source, Date.now(), scanOnly);
+    const diagnostic = postFailureDiagnostic(evidence, source, Date.now(), detailOnly);
     if (diagnostic) log.info(diagnostic);
   } catch {
     // Diagnostics must never replace the original validation failure.
@@ -341,7 +348,7 @@ function verifyFinalEvidence(report: any, paths: PostEvidencePaths): void {
     }
     publishPostEvidence(report, dnsEvidence, paths);
   } catch (error) {
-    // The settled resident may have a scan to explain even when a later evidence check failed first.
+    // The settled resident may explain a failed check even when later evidence is unavailable.
     emitPostFailureDiagnostic(report, "resident", true);
     throw error;
   }
