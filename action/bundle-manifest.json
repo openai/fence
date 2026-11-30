@@ -1,0 +1,14 @@
+{
+  "artifact_name": "fence_v0.13.3_linux-amd64",
+  "artifact_sha256": "bbccf218b79ac2621568246bb2086eaba15ca51af3886fdf3fd13ad9d90502f6",
+  "bundle_path": "action/bin/fence",
+  "release_channel": "stable",
+  "release_tag": "v0.13.3",
+  "release_url": "https://github.com/openai/fence/releases/tag/v0.13.3",
+  "repository": "openai/fence",
+  "schema_version": 4,
+  "signer_digest": "609932fce6f42ac2419207afd651a91aee1b0ef7",
+  "signer_workflow": "openai/fence/.github/workflows/release.yml",
+  "source_commit": "609932fce6f42ac2419207afd651a91aee1b0ef7",
+  "source_ref": "refs/heads/main"
+}
