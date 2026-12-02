@@ -405,7 +405,8 @@ if INPUT_CONFIG='{"schema_version":1,"mode":"block","invocation_id":"action-runt
   die "Action setup unexpectedly accepted an unresolvable required hostname"
 fi
 
-grep -Fq "::error::Fence could not verify readiness: DNS rules for required hostnames could not be prepared (dns_block_prehydration_failed)" "$stderr"
+grep -Eq '^::error::Fence could not verify readiness: DNS rules for required hostnames could not be prepared: cloud=(azure|aws); dns_probe=pass \(dns_block_prehydration_failed\)' "$stderr" ||
+  die "required-host failure did not retain the verified cloud and successful DNS probe"
 grep -q "Fence resident service exited while the Action was waiting for readiness" "$stdout"
 grep -q "Fence resident error code: dns_block_prehydration_failed" "$stdout"
 if grep -q "Fence timed out waiting for readiness" "$stdout"; then
