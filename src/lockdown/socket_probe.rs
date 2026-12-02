@@ -296,13 +296,56 @@ mod tests {
         Instant::now() + OBSERVATION_TIMEOUT
     }
 
-    #[test]
-    fn mixed_gnu_predicates_require_every_operand_even_at_the_bound() {
-        let test = if Path::new("/usr/bin/gnutest").exists() {
+    fn gnu_test(checks: &[Predicate<'_>], until: Instant) -> Result<bool, LockdownError> {
+        let mut command = Command::new(if Path::new("/usr/bin/gnutest").exists() {
             "/usr/bin/gnutest"
         } else {
             "/usr/bin/test"
-        };
+        });
+        append_predicates(&mut command, checks);
+        quiet_test::run(command, until)
+    }
+
+    #[test]
+    fn two_full_snapshots_prove_every_writable_socket_in_two_launches() {
+        let root = Fixture::new();
+        let paths: Vec<_> = (0..MAX_UNIX_LISTENERS)
+            .map(|i| root.0.join(i.to_string()))
+            .collect();
+        let _listeners: Vec<_> = paths
+            .iter()
+            .map(|path| {
+                let listener = UnixListener::bind(path).unwrap();
+                fs::set_permissions(path, fs::Permissions::from_mode(0o666)).unwrap();
+                listener
+            })
+            .collect();
+        let cutoff = deadline();
+        let mut launches = 0;
+        for _ in 0..2 {
+            let rows: Vec<_> = paths
+                .iter()
+                .map(|p| (p.as_os_str(), identity(p.as_os_str())))
+                .collect();
+            let access = inspect(&rows, cutoff, |checks, until| {
+                launches += 1;
+                assert!(
+                    checks
+                        .iter()
+                        .copied()
+                        .eq(paths.iter().map(|p| (p.as_os_str(), true)))
+                );
+                gnu_test(checks, until)
+            })
+            .unwrap();
+            assert_eq!(access.len(), MAX_UNIX_LISTENERS);
+            assert!(access.iter().all(|a| matches!(a, Access::Reachable { .. })));
+        }
+        assert_eq!(launches, 2);
+    }
+
+    #[test]
+    fn mixed_gnu_predicates_require_every_operand_even_at_the_bound() {
         let root = Fixture::new();
         let absent = root.0.join("absent -a ! -w");
         let mut checks: Vec<_> = (0..MAX_UNIX_LISTENERS)
@@ -314,11 +357,7 @@ mod tests {
                 }
             })
             .collect();
-        let run = |checks: &[Predicate<'_>]| {
-            let mut command = Command::new(test);
-            append_predicates(&mut command, checks);
-            quiet_test::run(command, deadline()).unwrap()
-        };
+        let run = |checks: &[Predicate<'_>]| gnu_test(checks, deadline()).unwrap();
         assert!(run(&checks));
         for i in [0, 1, MAX_UNIX_LISTENERS / 2, MAX_UNIX_LISTENERS - 1] {
             checks[i].1 = !checks[i].1;
