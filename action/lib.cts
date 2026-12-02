@@ -185,6 +185,9 @@ const RESIDENT_EVIDENCE_MAX_FUTURE_SKEW_MILLISECONDS = 5 * 1000;
 const RESIDENT_VERIFICATION_INTERVAL_SECONDS = 5;
 // Match the native local-control scan budget and closed diagnostic enums.
 const LOCAL_CONTROL_SCAN_ATTEMPTS = 3;
+const SOCKET_PROBE_FAILURES = new Set([
+  "probe_timeout", "scan_deadline", "launch", "invalid_result", "identity_unavailable", "identity_changed",
+]);
 const LOCAL_CONTROL_UNAVAILABLE_INPUTS = new Set([
   "cgroup_identity", "ipv4_table", "ipv6_table", "malformed_rows", "proc", "proc_scan",
   "process_fd_readlink", "process_fd_scan", "process_identity", "process_identity_drift",
@@ -691,12 +694,16 @@ function readJsonBounded(file: string, maximumBytes: number, description: string
   }
   const raw = fs.readFileSync(file, "utf8");
   const document = JSON.parse(raw);
-  if (description === "Fence report" && document?.first_socket_failure && document.resident_health?.status === "critical") {
+  if (description === "Fence report" && document?.resident_health?.status === "critical" &&
+    (document.first_socket_failure || document.first_failed_local_control_scan?.socket_probe_failure)) {
     // JSON.parse keeps the last duplicate key. Suppress ambiguous optional details only.
     try {
       validateStrictJsonTokens(raw);
     } catch {
       document.first_socket_failure = null;
+      if (document.first_failed_local_control_scan?.socket_probe_failure) {
+        delete document.first_failed_local_control_scan.socket_probe_failure;
+      }
     }
   }
   return document;
@@ -1548,9 +1555,12 @@ function localControlScanDiagnostic(value: any) {
   // An unstable pair keeps the final sample's reasons. A matching pair has one fixed status.
   const pairedStatus = value.unavailable_inputs.length ? "unavailable" : value.bounds_exceeded.length ? "bounds_exceeded" : "stable";
   if (value.status !== "unstable" && value.status !== pairedStatus) return undefined;
+  const probeFailed = value.unavailable_inputs.includes("unix_reachability") &&
+    value.unavailable_inputs.includes("socket_ownership") && SOCKET_PROBE_FAILURES.has(value.socket_probe_failure);
   return {
     status: value.status, attempts: value.attempts,
     unavailable_inputs: [...value.unavailable_inputs], bounds_exceeded: [...value.bounds_exceeded],
+    ...(probeFailed ? { socket_probe_failure: value.socket_probe_failure } : {}),
   };
 }
 

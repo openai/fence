@@ -1,0 +1,104 @@
+#!/usr/bin/python3 -I
+"""Keep unprivileged CPU contention across Action startup and resident verification."""
+
+import json
+import os
+import platform
+import pwd
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+
+def require(condition, reason):
+    if not condition:
+        raise SystemExit(reason)
+
+
+def wait_for(predicate, seconds):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.2)
+    raise SystemExit("CPU pressure fixture did not make progress in time")
+
+
+def burn(counter, stop):
+    # Count CPU time, not elapsed wall time. Bound each worker even if the job is cancelled.
+    signal.alarm(120)
+    with counter.open("xb", buffering=0) as progress:
+        while not stop.exists():
+            tick = time.process_time() + 0.1
+            while time.process_time() < tick:
+                pass
+            progress.write(b".")
+    counter.unlink()
+
+
+def verify(mode, progress, initial):
+    runtime = Path("/run/fence") / f"action-cpu-pressure-{mode}"
+    ready = json.loads((runtime / "ready.json").read_bytes())["resident_health"]
+
+    def sequence():
+        report = json.loads((runtime / "report.json").read_bytes())
+        health = report["resident_health"]
+        require(report["mode"] == mode and health["resident_pid"] == ready["resident_pid"]
+                and health["status"] == "healthy" and report["network_verification_status"] == "verified"
+                and not report["critical_findings"], "unhealthy resident under CPU pressure")
+        return health["verification_sequence"]
+
+    after_startup = progress()
+    require(all(b > a for a, b in zip(initial, after_startup, strict=True)), "no CPU pressure during startup")
+    start = sequence()
+    wait_for(lambda: sequence() >= start + 2, 30)
+    require(all(b > a for a, b in zip(after_startup, progress(), strict=True)), "no CPU pressure during verification")
+
+
+def main():
+    require(sys.platform == "linux" and platform.machine() == "x86_64" and os.geteuid() != 0
+            and pwd.getpwuid(os.geteuid()).pw_name == "runner" and os.environ.get("CI") == "true"
+            and os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted",
+            "CPU pressure checks require a disposable GitHub-hosted Linux x64 runner")
+    root = Path(os.environ["RUNNER_TEMP"]) / "fence-cpu-pressure"
+    stop = root / "stop"
+    baseline = root / "baseline"
+    # Oversubscribe the available CPUs by one on standard hosted runners.
+    cpus = len(os.sched_getaffinity(0))
+    require(1 <= cpus <= 16, "unexpected CPU capacity for the pressure fixture")
+    counters = [root / str(i) for i in range(cpus + 1)]
+
+    def progress():
+        return [counter.stat().st_size for counter in counters]
+
+    args = sys.argv[1:]
+    if len(args) == 2 and args[0] == "worker":
+        burn(counters[int(args[1])], stop)
+        return
+    if args == ["start"]:
+        root.mkdir(mode=0o700)
+        try:
+            for i in range(len(counters)):
+                subprocess.Popen([sys.executable, "-I", __file__, "worker", str(i)], start_new_session=True,
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            wait_for(lambda: all(path.exists() and path.stat().st_size for path in counters), 10)
+            baseline.write_text(json.dumps(progress()))
+        except BaseException:
+            stop.touch()
+            raise
+        print("CPU pressure active before Fence startup")
+        return
+    require(args in (["verify", "block"], ["verify", "audit"]), "unexpected CPU pressure operation")
+    try:
+        verify(args[1], progress, json.loads(baseline.read_bytes()))
+    finally:
+        stop.touch()
+        wait_for(lambda: not any(path.exists() for path in counters), 5)
+    print("Verified startup and two resident checks under CPU pressure")
+
+
+if __name__ == "__main__":
+    sys.excepthook = lambda *_: print("CPU pressure evidence unavailable", file=sys.stderr)
+    main()
