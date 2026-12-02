@@ -36,18 +36,7 @@ done
 target_root="$RUNNER_TEMP/fence-lockdown-target-$scenario"
 mkdir -p "$target_root"
 export CARGO_TARGET_DIR="$target_root"
-cargo test --frozen --test lockdown --no-run
-
-shopt -s nullglob
-test_binaries=()
-for candidate in "$target_root"/debug/deps/lockdown-*; do
-  if [[ -f "$candidate" && -x "$candidate" ]]; then
-    test_binaries+=("$candidate")
-  fi
-done
-if [[ "${#test_binaries[@]}" -ne 1 ]]; then
-  die "expected exactly one compiled lockdown evidence test binary"
-fi
+test_binary="$(build_integration_test lockdown)"
 
 suffix="${GITHUB_RUN_ID:-run}-${GITHUB_RUN_ATTEMPT:-attempt}"
 invocation="lockdown-${scenario}-${suffix}"
@@ -106,7 +95,7 @@ sudo /usr/bin/systemd-run \
   "--setenv=FENCE_LOCKDOWN_INVOCATION=$invocation" \
   "--setenv=FENCE_LOCKDOWN_SCENARIO=$scenario" \
   "${test_environment[@]}" \
-  "${test_binaries[0]}" --ignored --exact lockdown_service_worker --nocapture
+  "$test_binary" --ignored --exact lockdown_service_worker --nocapture
 
 python3 -E - "$scenario" "$report" "$runtime_root/$invocation/ready.json" "/run/fence/$invocation/ready.json" <<'PY'
 import sys

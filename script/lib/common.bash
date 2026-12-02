@@ -1,5 +1,31 @@
 # Shared Bash helpers for repo scripts.
 
+# Cargo's build directory layout changes across toolchains. Select only the
+# requested integration test and keep privileged execution inside its target.
+build_integration_test() {
+  local name="$1"
+  cargo test --frozen --test "$name" --no-run --message-format=json-render-diagnostics |
+    python3 -I -c '
+import json, os, pathlib, sys
+
+name, target = sys.argv[1:]
+matches = [
+    item["executable"] for item in map(json.loads, sys.stdin)
+    if item.get("reason") == "compiler-artifact"
+    and item["target"]["kind"] == ["test"] and item["target"]["name"] == name
+    and item["profile"]["test"] is True and item.get("executable")
+]
+if len(matches) != 1:
+    raise SystemExit("expected exactly one compiled integration test")
+binary = pathlib.Path(matches[0])
+root = pathlib.Path(target).resolve(strict=True)
+if (not binary.is_absolute() or binary.resolve(strict=True) != binary
+        or root not in binary.parents or not binary.is_file() or not os.access(binary, os.X_OK)):
+    raise SystemExit("invalid integration test executable")
+print(binary)
+' "$name" "$CARGO_TARGET_DIR"
+}
+
 sha256_file() {
   local file="$1"
   if command -v shasum >/dev/null 2>&1; then
