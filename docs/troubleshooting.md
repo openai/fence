@@ -51,6 +51,14 @@ Either label can be `unverified` when the evidence is insufficient. These labels
 
 `local_control_inventory_unavailable` means Fence could not fully inspect local services and their socket owners. Fence retries read failures within a fixed limit. At startup, it can also retry if the only missing detail is who owns a known socket. It won't accept an unexpected owner or start with incomplete checks, even in audit mode. The setup error can include the scan status, attempt count, and fixed reason codes, without process names or paths. An allowlist change will not fix this error.
 
+If both `unix_reachability` and `socket_ownership` are unavailable, Fence couldn't verify runner access. That alone doesn't prove a timeout or an unexpected owner. Look for `socket_probe_failure` in the setup error or under `first_failed_local_control_scan` in the post hook.
+
+- `probe_timeout` means the snapshot's two-second access budget ran out. `scan_deadline` means the observation's shared five-second cutoff applied first.
+- `launch` means Fence couldn't prepare or start the access check. `invalid_result` means the check didn't produce a consistent, silent result.
+- `identity_unavailable` means Fence couldn't establish the socket's identity. `identity_changed` means it couldn't confirm that the same file and permissions remained in place.
+
+If the label is missing, the cause is unverified. The age of the last successful resident check doesn't measure how long a probe ran.
+
 When the samples match, socket ownership is the only unavailable input, and the scan stays within its bounds, `startup_check` names the check that stopped setup. The `ownership_detail` field can include more than one reason.
 
 - `no_owner_observed` means Fence found a listener but could not identify any owner.

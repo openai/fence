@@ -1573,6 +1573,40 @@ test("local control diagnostics expose only bounded fixed reason codes", () => {
   assert.equal(localControlDiagnosticFromJournal(line({ ...diagnostic, extra: "x".repeat(4096) })), undefined);
 });
 
+test("startup and post expose only recognized socket probe failures for unavailable reachability", () => {
+  const scan = {
+    status: "unavailable", attempts: 2, unavailable_inputs: ["socket_ownership", "unix_reachability"], bounds_exceeded: [],
+  };
+  const line = (value: object) => JSON.stringify({ fence_local_control: value });
+  const post = (value: object) => JSON.parse(postFailureDiagnostic({
+    resident_health: { status: "critical" },
+    critical_findings: [{ code: "local_control_inventory_unavailable" }],
+    first_failed_local_control_scan: value,
+  }, "resident").split(": ")[1]).first_failed_local_control_scan;
+  const summary = localControlDiagnosticFromJournal(line(scan));
+  for (const socket_probe_failure of [
+    "probe_timeout", "scan_deadline", "launch", "invalid_result", "identity_unavailable", "identity_changed",
+  ]) {
+    const value = { ...scan, socket_probe_failure };
+    assert.equal(localControlDiagnosticFromJournal(line(value)), `${summary}; socket_probe_failure=${socket_probe_failure}`);
+    assert.deepEqual(post(value), value);
+  }
+  for (const socket_probe_failure of [null, 1, ["launch"], {}, "/private/path", "launch\n::error::injected"]) {
+    const value = { ...scan, socket_probe_failure };
+    assert.equal(localControlDiagnosticFromJournal(line(value)), summary);
+    assert.deepEqual(post(value), scan);
+  }
+  for (const unavailable_inputs of [["socket_ownership"], ["unix_reachability"], ["proc_scan"]]) {
+    const other = { ...scan, unavailable_inputs };
+    const value = { ...other, socket_probe_failure: "launch" };
+    assert.equal(localControlDiagnosticFromJournal(line(value)), localControlDiagnosticFromJournal(line(other)));
+    assert.deepEqual(post(value), other);
+  }
+  const duplicate = line({ ...scan, socket_probe_failure: "launch" })
+    .replace('"socket_probe_failure"', '"socket_probe_failure":"probe_timeout","socket_probe_failure"');
+  assert.equal(localControlDiagnosticFromJournal(duplicate), summary);
+});
+
 test("startup socket ownership details require a recognized check and compatible reasons", () => {
   const scan = { status: "unavailable", attempts: 1, unavailable_inputs: ["socket_ownership"], bounds_exceeded: [] };
   const summary = "status=unavailable; attempts=1; unavailable=socket_ownership; bounds=none";
@@ -5259,7 +5293,10 @@ for (const base of [report, auditReport]) {
     writeRootOwnedTestReadiness(t, paths.ready, healthy);
     fs.writeFileSync(paths.dnsReport, JSON.stringify(dnsEvidenceFor(healthy)));
     assert.doesNotMatch(captureStdout(() => verifyFinalEvidence(healthy, paths)), /Fence failure diagnostic/);
-    const scan = { status: "unavailable", attempts: 3, unavailable_inputs: ["proc_scan", "socket_ownership"], bounds_exceeded: [] };
+    const scan = {
+      status: "unavailable", attempts: 3, unavailable_inputs: ["proc_scan", "socket_ownership", "unix_reachability"],
+      bounds_exceeded: [], socket_probe_failure: "probe_timeout",
+    };
     const critical = {
       ...base,
       resident_health: { ...health, status: "critical" },
@@ -5287,6 +5324,13 @@ for (const base of [report, auditReport]) {
     const prefix = "Fence failure diagnostic (unverified): ";
     assert.ok(fresh.indexOf(records[0]) < fresh.indexOf(prefix));
     const socket = { socket_check: base.mode === "block" ? "manager_sealed" : "manager_original", socket_detail: "extra_file" };
+    const ambiguousScan = JSON.stringify({ ...critical, first_failed_local_control_scan: scan })
+      .replace('"socket_probe_failure"', '"socket_probe_failure":"fixture_binary_sentinel","socket_probe_failure"');
+    fs.writeFileSync(paths.report, ambiguousScan);
+    const ambiguous = readJsonBounded(paths.report, MAX_REPORT_BYTES, "Fence report");
+    const suppressed = captureStdout(() => assert.throws(() => verifyFinalEvidence(settle(ambiguous), paths), criticalError));
+    assert.match(suppressed, /first_failed_local_control_scan/);
+    assert.doesNotMatch(suppressed, /socket_probe_failure|fixture_binary_sentinel/);
     const socketOnly = JSON.stringify({ ...critical, first_socket_failure: socket });
     for (const raw of [
       socketOnly, socketOnly.replace('"socket_detail"', '"socket_detail":"fixture_binary_sentinel","socket_detail"'),

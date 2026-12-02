@@ -1,4 +1,8 @@
+mod quiet_test;
+mod socket_probe;
 mod socket_seals;
+
+pub(crate) use socket_probe::SystemUnixSocketAccess;
 
 use crate::hosted_runner::{
     AcceptedHostedRunnerFactsV3, AcceptedPermissionAncestorV2, AcceptedTrustedExecutableV2,
@@ -6,8 +10,8 @@ use crate::hosted_runner::{
 };
 use crate::lifecycle::validate_test_service_context;
 use crate::local_control::{
-    MissingOwnerRetry, NoCurrentFenceOwner, OBSERVATION_TIMEOUT, PinnedCurrentFenceOwner,
-    SOCKET_PROBE_TIMEOUT, StartupCheck, SystemUnixSocketAccess, UnixListener,
+    LocalControlObservation, LocalControlScanDiagnostic, LocalControlVerificationError,
+    MissingOwnerRetry, NoCurrentFenceOwner, PinnedCurrentFenceOwner, StartupCheck, UnixListener,
     accepted_local_control_snapshot, observe_local_control_inventory,
     verify_reviewed_local_control_observation, verify_reviewed_local_control_snapshot,
 };
@@ -54,6 +58,7 @@ pub struct LockdownError {
     // Only emitted at the protected startup boundary. Never consulted by a check or retry.
     fingerprint: Option<FingerprintFailure>,
     phase: FingerprintPhase,
+    failed_scan: Option<Box<(LocalControlScanDiagnostic, &'static str)>>,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
@@ -146,7 +151,31 @@ impl LockdownError {
             message: message.into(),
             fingerprint: None,
             phase: FingerprintPhase::Other,
+            failed_scan: None,
         }
+    }
+
+    pub(crate) fn from_failed_scan(
+        error: LocalControlVerificationError,
+        observed: &LocalControlObservation,
+    ) -> Self {
+        Self {
+            failed_scan: Some(Box::new((observed.diagnostic(), error.message))),
+            ..Self::new(error.code, error.message)
+        }
+    }
+
+    // The container absence check can reject an earlier scan than the regular resident check.
+    pub(crate) fn retain_failed_scan(
+        self,
+        first: &mut Option<LocalControlScanDiagnostic>,
+    ) -> Option<(&'static str, &'static str)> {
+        if first.is_some() {
+            return None;
+        }
+        let (scan, message) = *self.failed_scan?;
+        *first = Some(scan);
+        Some((self.code, message))
     }
 
     fn at_check(mut self, failure: FingerprintFailure) -> Self {
@@ -949,16 +978,7 @@ pub fn run_lockdown_acl_rejection_test_service(
 fn verify_test_local_control_inventory(
     executables: &TrustedExecutableSet,
 ) -> Result<Vec<UnixListener>, LockdownError> {
-    let deadline = Instant::now() + OBSERVATION_TIMEOUT;
-    let socket_access = SystemUnixSocketAccess::new(|path: &OsStr| {
-        let remaining = deadline.checked_duration_since(Instant::now())?;
-        let timeout = remaining.min(SOCKET_PROBE_TIMEOUT);
-        if timeout.is_zero() {
-            None
-        } else {
-            runner_path_writable(executables, path, timeout).ok()
-        }
-    });
+    let socket_access = SystemUnixSocketAccess::new(executables);
     let observed = observe_local_control_inventory(
         Path::new("/proc"),
         &socket_access,
@@ -1048,6 +1068,7 @@ fn verify_runner_access_probes(executables: &TrustedExecutableSet) -> Result<(),
     {
         return Err(unsupported_fingerprint().at_check(FingerprintFailure::AccessControl));
     }
+    socket_probe::verify_controls(executables)?;
     let (trusted, ancestors) = executables.reviewed_access_layout();
     let plan = runner_access_probe_plan(
         &trusted,
@@ -2104,16 +2125,7 @@ fn verify_container_runtime_unavailable(
         }
     }
     verify_container_sockets_unavailable(executables)?;
-    let deadline = Instant::now() + OBSERVATION_TIMEOUT;
-    let socket_access = SystemUnixSocketAccess::new(|path: &OsStr| {
-        let remaining = deadline.checked_duration_since(Instant::now())?;
-        let timeout = remaining.min(SOCKET_PROBE_TIMEOUT);
-        if timeout.is_zero() {
-            None
-        } else {
-            runner_path_writable(executables, path, timeout).ok()
-        }
-    });
+    let socket_access = SystemUnixSocketAccess::new(executables);
     let fence_owner = PinnedCurrentFenceOwner::capture(Path::new("/proc"))
         .map_err(|error| LockdownError::new(error.code, error.message))?;
     let host = hosted_runner_fingerprint_requirement().accepted;
@@ -2138,7 +2150,7 @@ fn verify_container_runtime_unavailable(
         startup_check,
     );
     verify_reviewed_local_control_snapshot(&accepted, &observed, startup_check)
-        .map_err(|error| LockdownError::new(error.code, error.message))?;
+        .map_err(|error| LockdownError::from_failed_scan(error, &observed))?;
     if !observed.snapshot.root_container_processes.is_empty() {
         return Err(LockdownError::new(
             "container_lockdown_failed",
@@ -2160,7 +2172,11 @@ fn verify_container_sockets_unavailable(
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Ok(metadata) if metadata.file_type().is_socket() => {
                 if unix_socket_has_listener(Path::new(path))?
-                    && runner_path_writable(executables, OsStr::new(path), SOCKET_PROBE_TIMEOUT)?
+                    && runner_path_writable(
+                        executables,
+                        OsStr::new(path),
+                        socket_probe::ACCESS_TIMEOUT,
+                    )?
                 {
                     return Err(LockdownError::new(
                         "container_lockdown_failed",
@@ -2198,26 +2214,7 @@ pub(crate) fn runner_path_writable(
     // An invocation failure can also exit 1. Require the successful predicate
     // for each access verdict, under one deadline.
     confirmed_runner_writability(|negate| {
-        let mut command = executables
-            .runner_command(TrustedExecutable::Test, &[])
-            .map_err(|_| unsupported_fingerprint())?;
-        if negate {
-            command.arg("!");
-        }
-        command.arg("-w").arg(path);
-        let remaining = deadline
-            .checked_duration_since(Instant::now())
-            .ok_or_else(unsupported_fingerprint)?;
-        if remaining.is_zero() {
-            return Err(unsupported_fingerprint());
-        }
-        clean_test_result(run_fixed_command_with_timeout(
-            command,
-            &[],
-            remaining,
-            TrustedExecutable::Test,
-            CommandPrincipal::Runner,
-        )?)
+        socket_probe::run_predicates(executables, &[(path, !negate)], deadline)
     })
 }
 

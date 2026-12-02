@@ -1,4 +1,5 @@
 //! Protect the original socket inode and its host pathname through readiness.
+use super::socket_probe::ACCESS_TIMEOUT;
 use super::{
     LockdownError, TrustedExecutable, TrustedExecutableSet, fixed_command, runner_path_writable,
 };
@@ -7,7 +8,7 @@ use crate::hosted_runner::{
     ubuntu26::{CONTROL_SOCKETS, MANAGER_PATH},
 };
 use crate::local_control::{
-    MAX_UNIX_LISTENERS, SOCKET_PROBE_TIMEOUT, SealFailure,
+    MAX_UNIX_LISTENERS, SealFailure,
     SealFailure::{Acl, ExtraFile, Layout, Mode, Mount, Namespace, RunnerAccess, VisibleFile},
     SocketFailure, UnixListener, reviewed_acpi_listener,
 };
@@ -209,13 +210,9 @@ impl SocketSeals {
             require(seal.chmod_attempted, Mode).inspect_err(report)?;
             seal.verify_owned(SEALED).inspect_err(report)?;
             if seal.path == acpi::PATH {
-                runner_path_writable(
-                    tools,
-                    Path::new(seal.path).as_os_str(),
-                    SOCKET_PROBE_TIMEOUT,
-                )
-                .and_then(|writable| check(!writable))
-                .inspect_err(|_| report(&RunnerAccess))?;
+                runner_path_writable(tools, Path::new(seal.path).as_os_str(), ACCESS_TIMEOUT)
+                    .and_then(|writable| check(!writable))
+                    .inspect_err(|_| report(&RunnerAccess))?;
                 seal.verify_owned(SEALED).inspect_err(report)?;
             }
         }
@@ -776,7 +773,7 @@ mod tests {
             assert!(same_file(&old, &pin(ALIAS).unwrap()).unwrap());
             for path in [PATH, ALIAS] {
                 assert_eq!(
-                    runner_path_writable(&tools, Path::new(path).as_os_str(), SOCKET_PROBE_TIMEOUT)
+                    runner_path_writable(&tools, Path::new(path).as_os_str(), ACCESS_TIMEOUT)
                         .unwrap(),
                     writable
                 );

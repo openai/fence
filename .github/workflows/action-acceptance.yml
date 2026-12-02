@@ -236,6 +236,17 @@ jobs:
             snapd: idle
             mode: audit
             invocation_id: action-snapd-audit
+          - name: cpu-pressure-block
+            lifecycle: standard
+            pressure: true
+            mode: block
+            invocation_id: action-cpu-pressure-block
+            container_policy: disable
+          - name: cpu-pressure-audit
+            lifecycle: audit
+            pressure: true
+            mode: audit
+            invocation_id: action-cpu-pressure-audit
     timeout-minutes: 8
     runs-on: ${{ matrix.runner }}
 
@@ -293,6 +304,11 @@ jobs:
             exit 1
           fi
 
+      - name: start bounded CPU pressure before activation
+        id: pressure
+        if: matrix.scenario.pressure
+        run: script/test-socket-pressure start
+
       - name: activate bundled Fence agent
         uses: ./
         with:
@@ -333,6 +349,10 @@ jobs:
           FENCE_GITHUB_ARTIFACT_ID: ${{ steps.github-artifact-upload.outputs.artifact-id }}
           FENCE_GITHUB_ARTIFACT_DIGEST: ${{ steps.github-artifact-upload.outputs.artifact-digest }}
         run: script/test-action-acceptance "${{ matrix.scenario.lifecycle || matrix.scenario.name }}" "${{ matrix.scenario.invocation_id }}"
+
+      - name: verify two resident checks under CPU pressure
+        if: ${{ always() && steps.pressure.outcome == 'success' }}
+        run: script/test-socket-pressure verify "${{ matrix.scenario.mode }}"
 
       - name: verify snapd ownership across resident checks
         if: matrix.scenario.snapd
