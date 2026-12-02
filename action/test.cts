@@ -41,6 +41,7 @@ const {
   validateLauncherIntegrity,
   validateProtectedActionRuntime,
   validateReadOnlyActionMount,
+  validateDnsCloud,
   validateDnsEvidence,
   validateReady,
   validateReport,
@@ -95,6 +96,7 @@ function structuredReportLine(currentReport: any, dnsEvidence: any = undefined):
 
 const report = {
   runtime_evidence_schema_version: 5,
+  cloud: "azure",
   status: "protected_host_block",
   mode: "block",
   allow_github_artifacts: false,
@@ -150,6 +152,7 @@ function dnsEvidenceFor(
 ): Record<string, unknown> {
   return {
     runtime_evidence_schema_version: 5,
+    cloud: currentReport.cloud,
     status: currentReport.status,
     mode: currentReport.mode,
     allow_github_artifacts: currentReport.allow_github_artifacts,
@@ -207,6 +210,7 @@ function githubArtifactReport(
 function readinessFor(currentReport: any): Record<string, unknown> {
   return {
     runtime_evidence_schema_version: 5,
+    cloud: currentReport.cloud,
     status: currentReport.readiness_status,
     mode: currentReport.mode,
     allow_github_artifacts: currentReport.allow_github_artifacts,
@@ -1291,6 +1295,8 @@ test("setup explains recognized failures without guessing at missing or unrelate
     [failure("dns_block_prehydration_failed"), /DNS rules for required hostnames could not be prepared/],
     ...[
       "unsupported_host_fingerprint", "local_control_inventory_additive_drift", "local_control_inventory_unreviewed_reduction",
+      "cloud_dns_unavailable", "cloud_identity_unverified", "cloud_identity_changed",
+      "local_hostname_unverified", "local_hostname_conflict", "local_hostname_changed",
       "local_control_inventory_drift", "resident_worker_start_timeout", "resident_worker_start_failed", "resident_worker_unhealthy",
       "runner_worker_identity_unavailable", "runner_worker_identity_ambiguous",
     ].map((code) => [failure(code), new RegExp("\\(" + code + "\\)\\. Keep this job failed")] as const),
@@ -1316,6 +1322,63 @@ test("setup explains recognized failures without guessing at missing or unrelate
     assert.match(error, /^::error::Fence could not verify readiness: no recognized startup reason was available/);
     assert.doesNotMatch(error + output, /dns_proxy_bind_failed|private_fixture_value|injected|target changed|FENCE_REPORT_JSON/);
   }
+});
+
+test("startup fingerprint and cloud diagnostics reject ambiguous or unrelated evidence", () => {
+  const status = { status: 0, error: false, stdout: "" };
+  const sensitive = "private_fixture_value\n::error::injected";
+  const fingerprint = (value: unknown) => JSON.stringify({ fence_host_fingerprint: value });
+  const cloud = (value: unknown) => JSON.stringify({ fence_cloud: value });
+  const errorFor = (lines: string, code = "unsupported_host_fingerprint") => {
+    const error = JSON.stringify({ schema_version: 1, command: "run", status: "error", error: { code, message: sensitive } });
+    let message = "";
+    const output = captureStdout(() => {
+      message = captureStderr(() => emitCapturedServiceDiagnostics("fence-example.service", status,
+        { ...status, stdout: `${lines}\n${error}` }));
+    });
+    assert.ok(message.includes(`(${code}). Keep this job failed.`));
+    assert.ok(output.includes(`Fence resident error code: ${code}`));
+    assert.doesNotMatch(message + output, /private_fixture_value|injected/);
+    return message;
+  };
+  const record = { startup_check: "setup_host", fingerprint_check: "runner_access", fingerprint_detail: "unexpected_stderr" };
+  const observed = { cloud: "aws", dns_probe: "pass" };
+  const valid = fingerprint(record);
+  const probe = cloud(observed);
+  assert.match(errorFor(`${valid}\n${probe}`),
+    /startup_check=setup_host; fingerprint_check=runner_access; fingerprint_detail=unexpected_stderr; cloud=aws; dns_probe=pass/);
+  for (const [startup_check, fingerprint_check, fingerprint_detail] of [
+    ["initial_host", "host_identity", "unverified"], ["initial_host", "trusted_executables", "unverified"],
+    ["initial_host", "runner_identity", "unverified"], ["initial_host", "runner_groups", "missing_required"],
+    ["initial_host", "runner_groups", "unreviewed"], ["docker_dns", "docker", "availability"],
+    ["setup_host", "docker", "query_failed"], ["setup_host", "docker", "workloads_present"],
+    ["sudo_verification", "sudo_policy", "changed"], ["container_verification", "control_sockets", "unverified"],
+    ["setup_host", "runner_access", "unexpected_exit"], ["setup_host", "runner_access", "permission_mismatch"],
+    ["setup_host", "runner_access", "identity_changed"], ["other", "other", "unverified"],
+  ]) {
+    const text = errorFor(fingerprint({ startup_check, fingerprint_check, fingerprint_detail }));
+    assert.ok(text.includes(`startup_check=${startup_check}; fingerprint_check=${fingerprint_check}; fingerprint_detail=${fingerprint_detail}`));
+  }
+  const generic = errorFor("");
+  for (const invalid of [
+    fingerprint(null), fingerprint(sensitive), fingerprint({ ...record, startup_check: sensitive }),
+    fingerprint({ ...record, fingerprint_check: "docker" }), fingerprint({ ...record, fingerprint_detail: sensitive }),
+    fingerprint({ fingerprint_check: "runner_access", fingerprint_detail: "unexpected_stderr" }),
+    fingerprint({ ...record, extra: sensitive }), JSON.stringify({ fence_host_fingerprint: record, extra: sensitive }),
+    valid.replace('"startup_check"', '"startup_check":"initial_host","startup_check"'),
+    valid.slice(0, -1), `${valid}\n${valid}`, `${valid}\n${valid.slice(0, -1)}`,
+  ]) assert.equal(errorFor(invalid), generic);
+  assert.equal(errorFor(valid, "dns_block_prehydration_failed"), errorFor("", "dns_block_prehydration_failed"));
+  const unavailable = cloud({ cloud: "azure", dns_probe: "unavailable" });
+  assert.match(errorFor(unavailable, "cloud_dns_unavailable"), /cloud=azure; dns_probe=unavailable/);
+  assert.match(errorFor(probe, "dns_block_prehydration_failed"), /cloud=aws; dns_probe=pass/);
+  assert.equal(errorFor(probe, "cloud_identity_unverified"), errorFor("", "cloud_identity_unverified"));
+  assert.equal(errorFor(probe, "cloud_dns_unavailable"), errorFor("", "cloud_dns_unavailable"));
+  for (const invalid of [
+    unavailable, cloud(null), cloud({ cloud: "aws" }), cloud({ ...observed, cloud: "gcp" }),
+    cloud({ ...observed, dns_probe: sensitive }), cloud({ ...observed, cloud: sensitive }), cloud({ ...observed, extra: sensitive }),
+    probe.replace('"cloud"', '"cloud":"azure","cloud"'), probe.slice(0, -1), `${probe}\n${probe}`,
+  ]) assert.equal(errorFor(invalid), generic);
 });
 
 test("startup socket diagnostics append only one fixed pair to a related fatal error", () => {
@@ -2238,6 +2301,7 @@ test("rejects swapped or decreasing reports during bounded evidence settlement",
     counters: { total_violations: 4, sampled_violations: 3 },
   };
   const invalidSnapshots: Array<[any, RegExp]> = [
+    [{ ...initial, cloud: "aws" }, /identity changed/],
     [{ ...initial, policy_hash: "d".repeat(64) }, /identity changed/],
     [{ ...initial, resident_health: residentHealth({ resident_pid: 9000 }) }, /identity changed/],
     [{ ...initial, counters: { total_violations: 3, sampled_violations: 3 } }, /counters decreased/],
@@ -2543,6 +2607,33 @@ test("never exceeds the fixed evidence reread count when a monotonic clock stall
   assert.equal(pauses, 4);
 });
 
+test("setup and post require one reviewed cloud across readiness, resident and DNS evidence", () => {
+  for (const base of [report, auditReport]) {
+    for (const cloud of ["aws", "azure"]) {
+      const current = { ...base, cloud };
+      const ready = readinessFor(current);
+      const dns = dnsEvidenceFor(current);
+      assert.equal(validateReport(current), current);
+      assert.equal(validateReady(ready, current), ready);
+      assert.equal(validateReady(ready, current, "post"), ready);
+      validateDnsCloud(dns, current);
+      assert.equal(validateDnsEvidence(dns, current), dns);
+      const wrongCloud = cloud === "aws" ? "azure" : "aws";
+      for (const invalid of [undefined, null, "", "gcp", "AWS", ["aws"], "private_fixture_value\n::error::injected", wrongCloud]) {
+        if (invalid !== wrongCloud) {
+          assert.throws(() => validateReport({ ...current, cloud: invalid }), /reviewed hosted-runner profile/);
+        }
+        const mismatched = { ...ready, cloud: invalid };
+        assert.throws(() => validateReady(mismatched, current), /readiness identity/);
+        assert.throws(() => validateReady(mismatched, current, "post"), /readiness identity/);
+        const invalidDns = { ...dns, cloud: invalid };
+        assert.throws(() => validateDnsCloud(invalidDns, current), /DNS cloud does not match/);
+        assert.throws(() => validateDnsEvidence(invalidDns, current), /DNS cloud does not match/);
+      }
+    }
+  }
+});
+
 test("validates stable runtime evidence", () => {
   validateReport(report);
   const dnsEvidence = dnsEvidenceFor(report);
@@ -2581,6 +2672,7 @@ test("validates stable runtime evidence", () => {
   }), unexpectedDocker), /worker set/);
   validateReady({
     runtime_evidence_schema_version: 5,
+    cloud: report.cloud,
     status: "ready",
     mode: report.mode,
     allow_github_artifacts: false,
@@ -2595,6 +2687,7 @@ test("validates stable runtime evidence", () => {
   }, report);
   validateReady({
     runtime_evidence_schema_version: 5,
+    cloud: report.cloud,
     status: "ready",
     mode: report.mode,
     allow_github_artifacts: false,
@@ -3791,6 +3884,23 @@ test("reports runner-authorized results storage without suggesting its hostname 
   assert.deepEqual(shared.suggested_allowlist, [ordinary]);
   const unknown = parsedStructuredNetworkReport(audit, { observations: [] });
   assert.deepEqual(unknown.suggested_allowlist, [`ip ${address} tcp 443`]);
+});
+
+test("never suggests overrides for private cloud services or root-only DNS", () => {
+  const ips = ["169.254.169.254", "169.254.169.253", "fd00:ec2::254", "fd00:ec2::253", "::ffff:169.254.169.254", "168.63.129.16"];
+  const findings = ips.map((remote_address) => ({
+    classification: "would_block", protocol: "udp", remote_port: 53, remote_address,
+  }));
+  const aws = { ...auditReport, cloud: "aws", findings };
+  const dns = { observations: [{
+    hostname: "reserved.example.com", query_type: "a", occurrences: 1, resolved_addresses: ips, policy_classification: "outside_policy",
+  }] };
+  assert.deepEqual(parsedStructuredNetworkReport(aws).suggested_allowlist, []);
+  assert.deepEqual(parsedStructuredNetworkReport(aws, dns).suggested_allowlist, []);
+  const azure = { ...auditReport, cloud: "azure", findings: [findings[5]] };
+  assert.deepEqual(parsedStructuredNetworkReport(azure).suggested_allowlist, []);
+  const unrelated = { ...aws, findings: [{ ...findings[0], remote_address: "192.0.2.77" }] };
+  assert.deepEqual(parsedStructuredNetworkReport(unrelated).suggested_allowlist, ["ip 192.0.2.77 udp 53"]);
 });
 
 test("reports root-only WireServer attempts without suggesting an allowlist override", () => {
@@ -5292,6 +5402,9 @@ test("bounds failure diagnostics and excludes arbitrary evidence", () => {
   const line = postFailureDiagnostic(input, "resident", 100_000);
   assert.ok(Buffer.byteLength(line) < 2048);
   assert.match(line, /dns_audit_network_drift/);
+  const changedCloud = postFailureDiagnostic({ critical_findings: [{ code: "cloud_identity_changed", message: secret }] }, "resident", 100_000);
+  assert.match(changedCloud, /cloud_identity_changed/);
+  assert.doesNotMatch(changedCloud, /private_fixture_value/);
   const diagnostic = JSON.parse(line.slice(line.indexOf(": ") + 2));
   assert.equal(diagnostic.critical_codes.length, MAX_STRUCTURED_CRITICAL_CODES);
   assert.equal(diagnostic.critical_codes_omitted, MAX_CRITICAL_FINDINGS - MAX_STRUCTURED_CRITICAL_CODES);

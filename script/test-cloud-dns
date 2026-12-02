@@ -1,0 +1,461 @@
+#!/usr/bin/env python3
+"""Hosted diagnostic. Compare fixed upstreams, then replay DNS in a private VM namespace.
+
+Only fixed public GitHub A questions reach the network. The local hostname and
+sudo output stay private. This script does not select or configure production DNS.
+"""
+import json
+import os
+import pathlib
+import platform
+import re
+import secrets
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+AZURE = "168.63.129.16"
+AWS = "169.254.169.253"
+AZURE_TAG = "7783-7084-3265-9085-8269-3286-77"
+NAMES = {
+    "status": b"\x10results-receiver\x07actions\x11githubusercontent\x03com\0",
+    "api": b"\x03api\x06github\x03com\0",
+}
+QUESTION = NAMES["api"] + b"\0\x01\0\x01"
+ANSWER = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 30, 4) + b"\xc0\x00\x02\x01"
+
+
+def check(condition):
+    if not condition:
+        raise ValueError("unexpected probe evidence")
+
+
+def classify(vendor, chassis, board):
+    azure = chassis == AZURE_TAG
+    aws = bool(re.fullmatch(r"i-(?:[0-9a-f]{8}|[0-9a-f]{17})", board))
+    if vendor == "Microsoft Corporation" and azure and not aws:
+        return "azure"
+    if vendor == "Amazon EC2" and aws and not azure:
+        return "aws"
+    return "unknown"
+
+
+def cloud():
+    def read(name):
+        try:
+            return (pathlib.Path("/sys/class/dmi/id") / name).read_text(encoding="ascii").strip()
+        except FileNotFoundError:
+            return ""
+
+    return classify(read("sys_vendor"), read("chassis_asset_tag"), read("board_asset_tag"))
+
+
+def dns_name(data, pos):
+    # Bound expanded lengths and pointer hops. Reject loops/forward pointers.
+    labels = []
+    end = None
+    for _ in range(128):
+        size = data[pos]
+        if size == 0:
+            return b".".join(labels), end or pos + 1
+        if size & 0xC0 == 0xC0:
+            pointer = ((size & 0x3F) << 8) | data[pos + 1]
+            check(12 <= pointer < pos)
+            end = end or pos + 2
+            pos = pointer
+        else:
+            check(0 < size <= 63 and pos + 1 + size <= len(data))
+            labels.append(data[pos+1:pos+1+size].lower())
+            pos += 1 + size
+            check(sum(len(label) + 1 for label in labels) <= 254)
+    raise ValueError("invalid DNS name")
+
+
+def answer_status(response, txid, question):
+    # A successful UDP send or a reply containing an unrelated A record proves
+    # nothing. Require the echoed question and an A rooted in its CNAME chain.
+    try:
+        rid, flags, questions, answers, _, _ = struct.unpack_from("!6H", response)
+        check(rid == txid and flags & 0xFA00 == 0x8000 and questions == 1)
+        check(response[12:12+len(question)] == question)
+        if flags & 15:
+            return "error_reply"
+        if answers == 0:
+            return "no_answer"
+        check(answers <= 64)
+        wanted, _ = dns_name(response, 12)
+        pos = 12 + len(question)
+        addresses = set()
+        aliases = {}
+        for _ in range(answers):
+            owner, pos = dns_name(response, pos)
+            kind, klass, _, size = struct.unpack_from("!HHIH", response, pos)
+            pos += 10
+            check(klass == 1 and pos + size <= len(response))
+            if kind == 1:
+                check(size == 4 and owner not in aliases)
+                addresses.add(owner)
+            elif kind == 5:
+                target, end = dns_name(response, pos)
+                check(end == pos + size and owner not in aliases and owner not in addresses)
+                aliases[owner] = target
+            else:
+                return "invalid"
+            pos += size
+        for _ in range(16):
+            if wanted in addresses:
+                return "answer" if addresses == {wanted} and not aliases else "invalid"
+            if wanted not in aliases:
+                return "invalid"
+            wanted = aliases.pop(wanted)
+    except (IndexError, ValueError, struct.error):
+        return "invalid"
+    return "invalid"
+
+
+def upstream(address, name):
+    # No configured resolver, search suffix, fallback, metadata, or other ports.
+    check(address in (AZURE, AWS))
+    txid = secrets.randbits(16)
+    question = NAMES[name] + b"\0\x01\0\x01"
+    query = struct.pack("!6H", txid, 0x0100, 1, 0, 0, 0) + question
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(2)
+        try:
+            sock.connect((address, 53))
+            sock.send(query)
+            return answer_status(sock.recv(4096), txid, question)
+        except socket.timeout:
+            return "timeout"
+        except OSError:
+            return "unreachable"
+
+
+def clean_probe(result):
+    # Same ordering as lockdown::clean_test_result. No content is logged.
+    if result.stderr:
+        if b"unable to resolve host" in result.stderr:
+            return "access_stderr_resolve"
+        return "access_stderr_other"
+    if result.stdout:
+        return "access_stdout"
+    return {0: "clean_allowed", 1: "clean_denied"}.get(result.returncode, "access_exit")
+
+
+def replay():
+    # Defend against accidental root invocation on the host. The bind mounts,
+    # UTS changes and synthetic DNS socket must never leak out of this namespace.
+    check(os.geteuid() == 0)
+    for name in ("mnt", "net", "uts"):
+        check(os.stat("/proc/self/ns/" + name).st_ino != os.stat("/proc/1/ns/" + name).st_ino)
+    check(" shared:" not in pathlib.Path("/proc/self/mountinfo").read_text())
+
+    def command(*argv):
+        subprocess.run(argv, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+
+    command("/usr/bin/mount", "-t", "tmpfs", "-o", "size=1m,mode=0700", "tmpfs", "/tmp")
+    command("/usr/sbin/ip", "link", "set", "lo", "up")
+    if os.path.isdir("/run/nscd"):
+        command("/usr/bin/mount", "-t", "tmpfs", "tmpfs", "/run/nscd")
+
+    def overlay(name, target, contents):
+        source = pathlib.Path("/tmp") / name
+        source.write_text(contents, encoding="ascii")
+        command("/usr/bin/mount", "--bind", str(source), target)
+
+    # Keep the real hosts file for the first comparison. Force the hosts lookup
+    # to files + DNS so it cannot escape to a host daemon via its Unix socket.
+    nss = pathlib.Path("/etc/nsswitch.conf").read_text(encoding="ascii")
+    nss, count = re.subn(r"(?m)^hosts:.*$", "hosts: files dns", nss)
+    check(count == 1)
+    overlay("nss", "/etc/nsswitch.conf", nss)
+    target = os.path.realpath("/etc/resolv.conf")
+    check(target in ("/etc/resolv.conf", "/run/systemd/resolve/stub-resolv.conf", "/run/systemd/resolve/resolv.conf"))
+    has_search = any(
+        line.split()[:1] in (["domain"], ["search"]) and any(token != "." for token in line.split()[1:])
+        for line in pathlib.Path(target).read_text(encoding="ascii").splitlines()
+    )
+    short = "." not in socket.gethostname()
+    print("native_short=" + ("yes" if short else "no") + " native_search=" + ("yes" if has_search else "no"), flush=True)
+    resolver_text = "nameserver 127.0.0.1\noptions attempts:1 timeout:2\n"
+    overlay("resolver", target, resolver_text)
+
+    classic = os.path.exists("/usr/bin/sudo.ws")
+    sudo = "/usr/bin/sudo.ws" if classic else "/usr/bin/sudo"
+    test = "/usr/bin/gnutest" if classic else "/usr/bin/test"
+    fixture = {"state": "healthy", "queries": 0}
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("127.0.0.1", 53))
+
+    def serve():
+        while True:
+            data, peer = sock.recvfrom(1024)
+            # The only clients here are glibc and sudo. Always echo their exact
+            # question, dropping any EDNS extension. AAAA gets NODATA on success.
+            end = data.index(b"\0", 12) + 5
+            question = data[12:end]
+            fixture["queries"] += 1
+            state = fixture["state"]
+            # The search control answers only a synthetic suffix. This tests an
+            # independent failure mode even when the selected upstream is healthy.
+            flags = 0x8180
+            if state == "servfail":
+                flags = 0x8182
+            elif state == "refused":
+                flags = 0x8185
+            elif state == "suffix_only" and not question[:-4].endswith(b"\x05fence\x07invalid\0"):
+                flags = 0x8183
+            answer = ANSWER if flags == 0x8180 and question[-4:] == b"\0\x01\0\x01" else b""
+            reply = data[:2] + struct.pack("!5H", flags, 1, bool(answer), 0, 0)
+            sock.sendto(reply + question + answer, peer)
+
+    threading.Thread(target=serve, daemon=True).start()
+
+    def trial(layout, state):
+        fixture["state"] = state
+        try:
+            socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
+            lookup = "answer"
+        except socket.gaierror:
+            lookup = "unresolved"
+        before = fixture["queries"]
+        with open(test, "rb") as descriptor:
+            result = subprocess.run(
+                [sudo, "--non-interactive", "--user", "runner", "--", "/proc/self/fd/0", "-x", "/usr/bin/true"],
+                stdin=descriptor, capture_output=True, timeout=5, env={"PATH": "/usr/sbin:/usr/bin", "LC_ALL": "C"},
+            )
+        evidence = clean_probe(result)
+        queried = "yes" if fixture["queries"] > before else "no"
+        print(f"layout={layout} dns={state} lookup={lookup} sudo_dns_query={queried} fingerprint={evidence}", flush=True)
+        return lookup, queried, evidence
+
+    # Preserve the actual UTS hostname and host aliases for the first two trials.
+    # The fixture then forces a DNS-dependent hostname as a positive control.
+    native_ok = trial("native_files", "healthy")
+    native_bad = trial("native_files", "servfail")
+    native_block = trial("native_files", "refused")
+    print("native_block_sudo=" + native_block[2], flush=True)
+    native_reproduced = native_ok[2] == "clean_allowed" and native_bad[1:] == ("yes", "access_stderr_resolve")
+    print("native_dns_to_sudo=" + ("reproduced" if native_reproduced else "not_reproduced"), flush=True)
+    command("/usr/bin/hostname", "fence-test")
+    overlay("hosts", "/etc/hosts", "127.0.0.1 localhost\n::1 localhost\n")
+    healthy = trial("forced_dns", "healthy")
+    failed = trial("forced_dns", "servfail")
+    refused = trial("forced_dns", "refused")
+    restored = trial("forced_dns", "healthy")
+    check(healthy == restored and healthy[0] == "answer" and healthy[2] == "clean_allowed")
+    check(failed[0] == refused[0] == "unresolved")
+    reproduced = failed[1:] == ("yes", "access_stderr_resolve")
+    print("dns_to_sudo=" + ("reproduced" if reproduced else "not_reproduced"), flush=True)
+
+    # A short DNS-dependent name can rely on the old search list. Avoid putting
+    # any observed suffix on the wire, even in the isolated namespace.
+    overlay("with-search", target, resolver_text + "search fence.invalid\n")
+    with_search = trial("with_search", "suffix_only")
+    overlay("without-search", target, resolver_text)
+    without_search = trial("without_search", "suffix_only")
+    check(with_search[0] == "answer" and without_search[0] == "unresolved")
+    changed = with_search[2] == "clean_allowed" and without_search[1:] == ("yes", "access_stderr_resolve")
+    print("search_to_sudo=" + ("reproduced" if changed else "not_reproduced"), flush=True)
+
+    # A loopback alias in a private hosts view restores hostname resolution
+    # without letting the provider or a public resolver see the hostname.
+    overlay("alias", "/etc/hosts", "127.0.0.1 localhost\n127.0.1.1 fence-test\n::1 localhost\n")
+    pinned = trial("alias_only", "refused")
+    check(pinned == ("answer", "no", "clean_allowed"))
+
+
+def hosted_runner():
+    check(os.environ.get("CI") == "true" and os.environ.get("GITHUB_ACTIONS") == "true")
+    check(os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted" and platform.system() == "Linux")
+    check(platform.machine() == "x86_64" and os.geteuid() != 0)
+
+
+def run():
+    hosted_runner()
+    provider = cloud()
+    check(provider in ("azure", "aws"))
+    selected_ok = True
+    for name in NAMES:
+        legacy = upstream(AZURE, name)
+        selected = upstream(AWS, name) if provider == "aws" else legacy
+        print(f"cloud={provider} root={name} legacy_dns={legacy} selected_dns={selected}", flush=True)
+        selected_ok &= selected == "answer"
+    # The child receives only this tracked program. Do not pass workflow inputs,
+    # materialize a workspace script as root, or log raw sudo stderr.
+    subprocess.run(
+        ["/usr/bin/sudo", "-n", "/usr/bin/unshare", "--mount", "--net", "--uts",
+         "--propagation", "private", "--", "/usr/bin/python3", "-I", "-S", "-", "--isolated"],
+        input=pathlib.Path(__file__).read_bytes(), stderr=subprocess.DEVNULL, timeout=45, check=True,
+    )
+    check(selected_ok)
+
+
+def short_label(hostname):
+    host = hostname.lower()
+    if (host == "localhost" or not hostname.isascii() or not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", host)
+            or re.fullmatch(r"(?:[0-9]+|0x[0-9a-f]+)", host)):
+        return None
+    return host
+
+
+def local_alias_probe():
+    # Query the actual host label only inside standard block. No single-label
+    # host is part of this policy. A missing alias must therefore be refused
+    # locally, even on a candidate that has no alias handling. Audit forwards
+    # arbitrary questions, so it uses synthetic names in native tests instead.
+    alias = short_label(socket.gethostname())
+    if not alias:
+        print("local_alias=not_applicable")
+        return None
+    wire = bytes([len(alias)]) + alias.encode("ascii") + b"\0"
+    for name, family, rcode, answers in (
+        (wire, 1, 0, 1),
+        (wire, 28, 0, 0),
+        (b"\x08unlisted\x05fence\x07invalid\0", 1, 5, 0),
+    ):
+        query_id = secrets.randbits(16)
+        question = name + struct.pack("!HH", family, 1)
+        query = struct.pack("!6H", query_id, 0x0100, 1, 0, 0, 0) + question
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(2)
+            sock.connect(("127.0.0.1", 53))
+            sock.send(query)
+            reply = sock.recv(1024)
+        rid, flags, qd, an, ns, ar = struct.unpack_from("!6H", reply)
+        check(rid == query_id and flags & 0xFA0F == 0x8000 | rcode)
+        check((qd, an, ns, ar) == (1, answers, 0, 0))
+        end = 12 + len(question)
+        check(reply[12:end] == question)
+        if answers:
+            owner, end = dns_name(reply, end)
+            check(owner == alias.encode("ascii"))
+            check(reply[end:] == struct.pack("!HHIH", 1, 1, 0, 4) + socket.inet_aton("127.0.1.1"))
+        else:
+            check(len(reply) == end)
+    return alias
+
+
+def alias_private(alias, report, dns):
+    # Compare privately even on failure. Never print the name or any record.
+    rows = (dns["observations"] + dns["derived_cname_authorizations"] + report["materialized_allowances"])
+    return all(alias not in (row.get("source_hostname"), row.get("hostname")) for row in rows)
+
+
+def direct_finding(rows, previous, resolver, wanted):
+    return any(
+        (row.get("remote_address"), row.get("remote_port"), row.get("protocol"),
+         row.get("classification"), row.get("rule_class"))
+        == (resolver, 53, "udp", wanted, "undeclared_new_egress")
+        for row in rows[previous:]
+    )
+
+
+def policy(invocation, mode):
+    """The runner may only reach the chosen resolver through Fence in block."""
+    hosted_runner()
+    check(mode in ("block", "audit"))
+    check(re.fullmatch(r"[a-z0-9][a-z0-9-]{0,127}", invocation))
+    directory = pathlib.Path("/run/fence") / invocation
+    provider = cloud()
+    check(provider in ("azure", "aws"))
+    for filename in ("ready.json", "dns-report.json", "report.json"):
+        evidence = json.loads((directory / filename).read_bytes())
+        check(evidence["cloud"] == provider and evidence["mode"] == mode)
+    # Findings append for the lifetime of the resident. A matching event from
+    # before this probe cannot prove its traffic was handled correctly.
+    previous = len(evidence["findings"])
+    alias = local_alias_probe() if mode == "block" else None
+    resolver = AWS if provider == "aws" else AZURE
+    # Send only the public status question. Unlike a timeout, a matching
+    # rejection in the resident report positively proves the local policy.
+    status = upstream(resolver, "status")
+    wanted = "rejected" if mode == "block" else "would_block"
+    if mode == "block":
+        check(status in ("timeout", "unreachable"))
+    else:
+        check(status == "answer")
+    end = time.monotonic() + 20
+    while time.monotonic() < end:
+        report = json.loads((directory / "report.json").read_bytes())
+        check(report["cloud"] == provider and report["mode"] == mode)
+        check(report["resident_health"]["status"] == "healthy" and not report["critical_findings"])
+        if direct_finding(report["findings"], previous, resolver, wanted):
+            if alias:
+                dns = json.loads((directory / "dns-report.json").read_bytes())
+                check(alias_private(alias, report, dns))
+                print("local_alias=loopback_only unrelated=refused private=yes")
+            print(f"cloud={provider} mode={mode} direct_dns={wanted}")
+            return
+        time.sleep(0.5)
+    raise ValueError("missing direct DNS policy evidence")
+
+
+def self_test():
+    # Offline only. Never bind sockets, invoke sudo, read DMI, or touch live DNS.
+    check(classify("Amazon EC2", "", "i-12345678") == "aws")
+    check(classify("Microsoft Corporation", AZURE_TAG, "") == "azure")
+    check(classify("Amazon EC2", AZURE_TAG, "i-12345678") == "unknown")
+    check(classify("Google", "", "") == "unknown")
+    packet = struct.pack("!6H", 1, 0x8180, 1, 1, 0, 0) + QUESTION + ANSWER
+    check(answer_status(packet, 1, QUESTION) == "answer")
+    for bad in (packet[:-1], packet.replace(b"api", b"bad"), packet.replace(b"\xc0\x0c", b"\xc0\x02")):
+        check(answer_status(bad, 1, QUESTION) == "invalid")
+    check(answer_status(packet, 2, QUESTION) == "invalid")
+    check(answer_status(struct.pack("!6H", 1, 0x8182, 1, 0, 0, 0) + QUESTION, 1, QUESTION) == "error_reply")
+    check(answer_status(struct.pack("!6H", 1, 0x8180, 1, 0, 0, 0) + QUESTION, 1, QUESTION) == "no_answer")
+    alias = b"\x06target\x03com\0"
+    cname = b"\xc0\x0c" + struct.pack("!HHIH", 5, 1, 30, len(alias)) + alias
+    head = struct.pack("!6H", 1, 0x8180, 1, 2, 0, 0) + QUESTION
+    check(answer_status(head + cname + alias + ANSWER[2:], 1, QUESTION) == "answer")
+    check(answer_status(head + cname + ANSWER, 1, QUESTION) == "invalid")
+    check(answer_status(head + cname + b"\xc0\xff" + ANSWER[2:], 1, QUESTION) == "invalid")
+    for host in NAMES.values():
+        _, end = dns_name(host, 0)
+        check(end == len(host))
+    check(short_label("CI-01") == "ci-01")
+    for invalid in ("", "two.labels", "localhost", "127", "0x1a", "-bad", "bad-", "x" * 64, "bad_name"):
+        check(short_label(invalid) is None)
+    empty_dns = {"observations": [], "derived_cname_authorizations": []}
+    empty_report = {"materialized_allowances": []}
+    check(alias_private("probe", empty_report, empty_dns))
+    check(not alias_private("probe", empty_report, dict(empty_dns, observations=[{"hostname": "probe"}])))
+    check(not alias_private("probe", {"materialized_allowances": [{"source_hostname": "probe"}]}, empty_dns))
+    event = {"remote_address": AWS, "remote_port": 53, "protocol": "udp",
+             "classification": "rejected", "rule_class": "undeclared_new_egress"}
+    check(direct_finding([event], 0, AWS, "rejected"))
+    check(not direct_finding([event], 1, AWS, "rejected"))
+    check(not direct_finding([event], 0, AZURE, "rejected"))
+    check(not direct_finding([event], 0, AWS, "would_block"))
+    check(not direct_finding([dict(event, rule_class="matches_recent_hostname_policy")], 0, AWS, "rejected"))
+    check(direct_finding([event, dict(event, classification="would_block")], 1, AWS, "would_block"))
+    for code, out, err, expected in (
+        (0, b"", b"", "clean_allowed"), (1, b"", b"", "clean_denied"),
+        (0, b"", b"sudo: unable to resolve host private", "access_stderr_resolve"),
+        (0, b"", b"sensitive", "access_stderr_other"), (0, b"private", b"", "access_stdout"),
+        (7, b"", b"", "access_exit"),
+    ):
+        check(clean_probe(subprocess.CompletedProcess([], code, out, err)) == expected)
+
+
+if __name__ == "__main__":
+    try:
+        if sys.argv[1:] == ["--self-test"]:
+            self_test()
+        elif sys.argv[1:] == ["--isolated"]:
+            replay()
+        elif len(sys.argv) == 4 and sys.argv[1] == "--policy":
+            policy(sys.argv[2], sys.argv[3])
+        elif not sys.argv[1:]:
+            run()
+        else:
+            check(False)
+    except Exception:
+        # The unshare child has its stderr discarded deliberately. Emit only a
+        # fixed stage so failures of the replay cannot leak host or sudo data.
+        phase = "replay" if sys.argv[1:] == ["--isolated"] else "probe"
+        print("cloud_dns_failure=" + phase, flush=True)
+        sys.exit(1)

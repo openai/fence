@@ -282,6 +282,8 @@ require(manifest["signer_digest"] == manifest["source_commit"])
 expected_release_channel = "prerelease" if "-" in manifest["release_tag"] else "stable"
 require(manifest["release_channel"] == expected_release_channel)
 require(report["mode"] == mode)
+require(report["cloud"] in {"aws", "azure"})
+require(ready["cloud"] == dns["cloud"] == report["cloud"])
 require(report["status"] == status)
 require(report["setup_status"] == resident)
 require(report["readiness_status"] == readiness)
@@ -459,6 +461,11 @@ case "$scenario" in
     ;;
 esac
 
+case "$scenario" in
+  standard) python3 -I -S -B script/test-cloud-dns --policy "$invocation" block ;;
+  audit) python3 -I -S -B script/test-cloud-dns --policy "$invocation" audit ;;
+esac
+
 if [[ "$scenario" != "audit" ]]; then
   if [[ "$scenario" == "standard-opt-out" ]]; then
     probe_https_once https://productionresultssa19.blob.core.windows.net
@@ -555,6 +562,8 @@ else:
     dns = json.loads(dns_path.read_text(encoding="utf-8"))
 docker_routing = sys.argv[5]
 require(dns.get("docker_dns_routing") == docker_routing)
+require(report["cloud"] in {"aws", "azure"})
+require(report["cloud"] == dns["cloud"])
 if docker_routing == "local_root_resident_mediator":
     expected_workers[:0] = [
         {"name": "docker_tcp_dns", "status": "running"},

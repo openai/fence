@@ -2,6 +2,7 @@ use crate::attribution::{
     ATTRIBUTION_WORKER_NAME, AttributionCoordinator, AttributionSubmission, DnsCallerProvenance,
     DnsClientSocket, SocketProtocol, TrustedRunnerWorker, attribution_channel,
 };
+use crate::cloud::Cloud;
 use crate::config::{
     ContainerPolicy, DestinationType, MAX_EXPANDED_RULES, MAX_REPORT_BYTES,
     MAX_USER_WILDCARD_AUTHORIZATIONS, Mode, Protocol, parse_and_normalize,
@@ -33,11 +34,11 @@ use crate::lockdown::{
 use crate::nflog::NflogReader;
 use crate::nft::{
     DNS_MEDIATOR_UPSTREAM_ADDRESS, DNS_MEDIATOR_UPSTREAM_PORT, NetworkEvidenceCounters,
-    OwnedNftState, expected_dns_mediated_owned_state, render_dns_mediated_replacement_ruleset,
-    render_dns_mediated_ruleset,
+    OwnedNftState, expected_dns_mediated_owned_state_for_cloud,
+    render_dns_mediated_replacement_ruleset_for_cloud, render_dns_mediated_ruleset_for_cloud,
 };
 use crate::nft_backend::{NativeNftBackend, SystemNftExecutor};
-use crate::plan::{AssuranceStatus, EffectiveAllowance, PlanData, build_activation_plan};
+use crate::plan::{AssuranceStatus, EffectiveAllowance, PlanData, build_activation_plan_for_cloud};
 use crate::platform_profile::{
     AZURE_INSTANCE_METADATA_ADDRESS, AZURE_INSTANCE_METADATA_TCP_PORT, AZURE_WIRESERVER_ADDRESS,
     AZURE_WIRESERVER_TCP_PORTS, GITHUB_HOSTED_WORKFLOW_BOOTSTRAP_ACTIONS_SUFFIX_PATTERN,
@@ -55,15 +56,16 @@ use crate::platform_profile::{
     GITHUB_HOSTED_WORKFLOW_BOOTSTRAP_PROFILE_ID,
     GITHUB_HOSTED_WORKFLOW_BOOTSTRAP_REFRESH_INTERVAL_SECONDS,
     GITHUB_HOSTED_WORKFLOW_BOOTSTRAP_RESULTS_STORAGE_PATTERN,
-    GITHUB_HOSTED_WORKFLOW_BOOTSTRAP_UPSTREAM_DNS,
     is_optional_github_hosted_workflow_bootstrap_hostname, is_trusted_results_storage_hostname,
-    matches_results_storage_hostname, reviewed_github_hosted_workflow_bootstrap_dns_mediation_plan,
+    matches_results_storage_hostname,
+    reviewed_github_hosted_workflow_bootstrap_dns_mediation_plan_for_cloud,
 };
 use crate::runtime::{
     ProductionRuntimeStore, RuntimeDocumentStore, RuntimeError, TestRuntimeStore,
     atomic_replace_report,
 };
 use crate::trusted_executable::{TrustedExecutable, TrustedExecutableSet};
+use cloud_pin::CloudPin;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -147,7 +149,6 @@ const MAX_DNS_PACKET_BYTES: usize = 4096;
 const MAX_DNS_TCP_CLIENTS: usize = 4;
 const MAX_DNS_TCP_FRAMES_PER_CLIENT: usize = 16;
 const DNS_TCP_POLL_INTERVAL: Duration = Duration::from_millis(25);
-const UPSTREAM_DNS: &str = GITHUB_HOSTED_WORKFLOW_BOOTSTRAP_UPSTREAM_DNS;
 const HOST_DNS_BIND: &str = "127.0.0.1:53";
 const DOCKER_DNS_BIND: &str = "172.17.0.1:53";
 const HOST_UDP_BIND_TIMEOUT: Duration = Duration::from_secs(2);
@@ -501,6 +502,7 @@ impl DnsBlockRuntimeScope {
 
     fn limitations(
         self,
+        cloud: Cloud,
         allow_dynamic_githubapp_suffix: bool,
         has_user_wildcards: bool,
         allow_github_artifacts: bool,
@@ -514,6 +516,9 @@ impl DnsBlockRuntimeScope {
                 protected_degraded_block_limitations(allow_dynamic_githubapp_suffix)
             }
         };
+        if cloud == Cloud::Azure {
+            limitations.push("azure_instance_metadata_tcp_80_remains_an_egress_channel");
+        }
         limitations.extend(user_wildcard_limitations(has_user_wildcards));
         limitations.extend(github_artifact_compatibility_limitations(
             allow_github_artifacts,
@@ -571,6 +576,7 @@ pub struct DnsObservation {
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize)]
 pub struct DnsMediationEvidence {
+    pub cloud: Cloud,
     pub runtime_evidence_schema_version: u32,
     pub status: &'static str,
     pub profile_realization_id: &'static str,
@@ -675,6 +681,7 @@ pub struct DnsMaterializedAllowance {
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize)]
 pub struct DnsMediatedBlockEvidence {
+    pub cloud: Cloud,
     pub runtime_evidence_schema_version: u32,
     pub status: &'static str,
     pub mode: Mode,
@@ -716,6 +723,7 @@ pub struct DnsMediatedBlockEvidence {
 
 #[derive(Debug, Serialize)]
 struct DnsMediatedBlockState<'a> {
+    cloud: Cloud,
     runtime_evidence_schema_version: u32,
     status: &'static str,
     mode: Mode,
@@ -733,6 +741,7 @@ struct DnsMediatedBlockState<'a> {
 
 #[derive(Debug, Serialize)]
 struct DnsMediatedBlockReady<'a> {
+    cloud: Cloud,
     runtime_evidence_schema_version: u32,
     status: &'static str,
     mode: Mode,
@@ -750,6 +759,7 @@ struct DnsMediatedBlockReady<'a> {
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize)]
 pub struct DnsMediatedAuditEvidence {
+    pub cloud: Cloud,
     pub runtime_evidence_schema_version: u32,
     pub status: &'static str,
     pub mode: Mode,
@@ -783,6 +793,7 @@ pub struct DnsMediatedAuditEvidence {
 
 #[derive(Debug, Serialize)]
 struct DnsMediatedAuditState<'a> {
+    cloud: Cloud,
     runtime_evidence_schema_version: u32,
     status: &'static str,
     mode: Mode,
@@ -800,6 +811,7 @@ struct DnsMediatedAuditState<'a> {
 
 #[derive(Debug, Serialize)]
 struct DnsMediatedAuditReady<'a> {
+    cloud: Cloud,
     runtime_evidence_schema_version: u32,
     status: &'static str,
     mode: Mode,
@@ -859,6 +871,18 @@ struct DnsCnameAnswer {
 struct DnsAnswerRecords {
     addresses: Vec<DnsAddressAnswer>,
     aliases: Vec<DnsCnameAnswer>,
+}
+
+impl DnsAnswerRecords {
+    fn references(&self, local_name: &str) -> bool {
+        self.aliases
+            .iter()
+            .any(|alias| alias.target == local_name || alias.owner == local_name)
+            || self
+                .addresses
+                .iter()
+                .any(|record| record.hostname == local_name)
+    }
 }
 
 type AuthorizedHostnamePolicy = (Vec<HostnamePolicyOrigin>, Vec<HostnameTransport>);
@@ -958,6 +982,7 @@ enum DnsQueryAuthorization {
 
 #[derive(Debug, Eq, PartialEq)]
 enum DnsQueryDispatch {
+    Local(Option<Vec<u8>>),
     Forward(Vec<u8>, Option<&'static str>),
     Refused(Option<&'static str>),
     RetryableFailure(Option<&'static str>),
@@ -1048,6 +1073,8 @@ struct ActiveCnameAuthorization {
 
 #[derive(Clone)]
 struct ObservationRecorder {
+    cloud: Cloud,
+    local_name: String,
     state: Arc<Mutex<ObservationState>>,
     cname_authorizations: Arc<Mutex<CnameAuthorizationState>>,
     report_write_failed: Arc<AtomicBool>,
@@ -1288,6 +1315,7 @@ impl ObservationRecorder {
             .expect("DNS CNAME authorization lock poisoned");
         remove_expired_cname_authorizations(&mut authorizations, Instant::now());
         evidence_from_state_and_authorizations(
+            self.cloud,
             state,
             routing_status,
             self.scope,
@@ -1307,6 +1335,9 @@ impl ObservationRecorder {
         forwarded: bool,
         classification_override: Option<&'static str>,
     ) {
+        if hostname.eq_ignore_ascii_case(&self.local_name) {
+            return;
+        }
         // A DNS question can look like an IPv4 address (including forms such as 127.1).
         // Count it without retaining a name the Action cannot report as a hostname.
         let normalized = crate::config::normalize_hostname(hostname);
@@ -1360,6 +1391,13 @@ impl ObservationRecorder {
         };
         let forwardable_block_response = self.scope.is_block();
         let records = parse_dns_answer_records(packet, &hostname, query_type);
+        if hostname == self.local_name
+            || records
+                .as_ref()
+                .is_some_and(|(records, _)| records.references(&self.local_name))
+        {
+            return DnsResponseDisposition::RetryableFailure;
+        }
         let mut observed_answers = if forwardable_block_response {
             Vec::new()
         } else {
@@ -1384,6 +1422,8 @@ impl ObservationRecorder {
                 now,
                 &self.hostname_policy,
             ) {
+                Ok(response)
+                    if !cloud_materializations_allowed(self.cloud, &response.materializations) => {}
                 Ok(mut response) => {
                     if forwardable_block_response {
                         observed_answers = records.addresses;
@@ -1479,20 +1519,28 @@ impl ObservationRecorder {
         };
         // Platform permissions have their own scope (including root-only WireServer access).
         // A DNS answer pointing there is not a reason to hide a policy violation.
-        let platform_service = match (address, protocol) {
-            (AZURE_WIRESERVER_ADDRESS, Protocol::Tcp) => AZURE_WIRESERVER_TCP_PORTS.contains(&port),
-            (DNS_MEDIATOR_UPSTREAM_ADDRESS, Protocol::Udp) => port == DNS_MEDIATOR_UPSTREAM_PORT,
-            (AZURE_INSTANCE_METADATA_ADDRESS, Protocol::Tcp) => {
-                port == AZURE_INSTANCE_METADATA_TCP_PORT
-            }
-            _ => false,
-        };
+        let platform_service = self.cloud == Cloud::Azure
+            && match (address, protocol) {
+                (AZURE_WIRESERVER_ADDRESS, Protocol::Tcp) => {
+                    AZURE_WIRESERVER_TCP_PORTS.contains(&port)
+                }
+                (DNS_MEDIATOR_UPSTREAM_ADDRESS, Protocol::Udp) => {
+                    port == DNS_MEDIATOR_UPSTREAM_PORT
+                }
+                (AZURE_INSTANCE_METADATA_ADDRESS, Protocol::Tcp) => {
+                    port == AZURE_INSTANCE_METADATA_TCP_PORT
+                }
+                _ => false,
+            };
         if platform_service {
             return;
         }
         let Ok(address) = address.parse::<IpAddr>() else {
             return;
         };
+        if self.cloud == Cloud::Aws && crate::nft::is_aws_reserved_address(address) {
+            return;
+        }
         let state = self
             .cname_authorizations
             .lock()
@@ -1567,6 +1615,7 @@ impl ObservationRecorder {
         })?;
         *authorizations = CnameAuthorizationState::default();
         let evidence = evidence_from_state_and_authorizations(
+            self.cloud,
             &state,
             self.scope.active_routing_status(),
             self.scope,
@@ -2233,6 +2282,7 @@ fn resolver_mount_identity(source: &Path, target: &Path) -> ResolverMount {
 }
 
 pub struct DnsMediationSession {
+    pin: CloudPin,
     routing: DnsRouting,
     fence_owner: PinnedCurrentFenceOwner,
     recorder: ObservationRecorder,
@@ -2254,17 +2304,21 @@ struct DnsProxyRuntime {
 impl DnsMediationSession {
     fn establish(
         runtime_directory: &Path,
+        pin: CloudPin,
         executables: Arc<TrustedExecutableSet>,
         lockdown: &SystemLockdownControl,
         scope: DnsEvidenceScope,
         hostname_policy: RuntimeHostnamePolicy,
         materializations: Option<MaterializationSubmitter>,
     ) -> Result<Self, DnsMediationError> {
+        pin.verify()?;
+        let local_name = checked_local_name(&pin.hostname, &hostname_policy)?;
+        verify_cloud_dns(pin.cloud, &hostname_policy, &local_name)?;
         let docker_dns = if scope.lockdown_posture() == LockdownPosture::StandardBlock {
             DockerDns::DisabledByPolicy
         } else if lockdown
             .docker_available(StartupCheck::DockerDns)
-            .map_err(lockdown_error)?
+            .map_err(startup_lockdown_error)?
         {
             DockerDns::Mediated
         } else {
@@ -2284,6 +2338,8 @@ impl DnsMediationSession {
         )));
         let stop_workers = Arc::new(AtomicBool::new(false));
         let recorder = ObservationRecorder {
+            cloud: pin.cloud,
+            local_name,
             state: Arc::new(Mutex::new(ObservationState::default())),
             cname_authorizations: Arc::new(Mutex::new(CnameAuthorizationState::default())),
             report_write_failed: Arc::new(AtomicBool::new(false)),
@@ -2298,6 +2354,7 @@ impl DnsMediationSession {
         write_report(
             &recorder.report_path,
             &evidence_from_state_and_authorizations(
+                recorder.cloud,
                 &recorder
                     .state
                     .lock()
@@ -2330,7 +2387,9 @@ impl DnsMediationSession {
                 .expect("resident health lock poisoned");
             health.workers = supervisor.worker_health();
         }
-        let routing = match DnsRouting::activate(runtime_directory, executables, docker_dns)
+        let routing = match pin
+            .verify()
+            .and_then(|()| DnsRouting::activate(runtime_directory, executables, docker_dns))
             .inspect_err(DnsMediationError::report_resolver_startup_failure)
         {
             Ok(routing) => routing,
@@ -2346,6 +2405,7 @@ impl DnsMediationSession {
             return Err(error);
         }
         Ok(Self {
+            pin,
             routing,
             fence_owner,
             recorder,
@@ -2403,6 +2463,7 @@ impl DnsMediationSession {
         let verified = observed
             .verify_and_record_activation(baseline)
             .map_err(local_control_error)
+            .and_then(|()| self.pin.verify())
             .and_then(|()| {
                 self.routing
                     .verify_active_resolver_mount()
@@ -2543,7 +2604,7 @@ fn verify_pre_activation_local_control(
         .map_err(local_control_error)?;
     lockdown
         .capture_control_sockets(&observed.snapshot.unix_listeners)
-        .map_err(lockdown_error)?;
+        .map_err(startup_lockdown_error)?;
     Ok(observed.snapshot)
 }
 
@@ -2560,7 +2621,9 @@ fn establish_local_control_baseline(
         .map_err(|error| DnsMediationError::new(error.code, error.message))?;
     let projected;
     let initial = if posture != LockdownPosture::Audit {
-        lockdown.verify_socket_seals().map_err(lockdown_error)?;
+        lockdown
+            .verify_socket_seals()
+            .map_err(startup_lockdown_error)?;
         projected = initial.clone().without_sealed_sockets();
         &projected
     } else {
@@ -2620,13 +2683,19 @@ impl<R: RuntimeDocumentStore> DnsMediatedAuditSession<R> {
         plan: &PlanData,
         initial_local_control: &LocalControlSnapshot,
     ) -> Result<Self, DnsMediationError> {
-        let ruleset = render_dns_mediated_ruleset(Mode::Audit, &plan.effective_policy);
+        let ruleset =
+            render_dns_mediated_ruleset_for_cloud(Mode::Audit, &plan.effective_policy, plan.cloud);
         let ruleset_hash = sha256_hex(ruleset.as_bytes());
-        let expected_state = expected_dns_mediated_owned_state(Mode::Audit, &plan.effective_policy);
+        let expected_state = expected_dns_mediated_owned_state_for_cloud(
+            Mode::Audit,
+            &plan.effective_policy,
+            plan.cloud,
+        );
         let initial_health = mediation.resident_health();
         let mut evidence =
             initial_dns_audit_evidence(plan, ruleset_hash.clone(), initial_health.clone());
         if let Err(error) = runtime.write_state_exclusive(&DnsMediatedAuditState {
+            cloud: plan.cloud,
             runtime_evidence_schema_version: RUNTIME_EVIDENCE_SCHEMA_VERSION,
             status: PROTECTED_AUDIT_STATUS,
             mode: Mode::Audit,
@@ -2659,12 +2728,16 @@ impl<R: RuntimeDocumentStore> DnsMediatedAuditSession<R> {
             }
         };
         let setup_result = (|| {
-            lockdown.verify_supported_host().map_err(lockdown_error)?;
-            lockdown.verify_sudo_available().map_err(lockdown_error)?;
+            lockdown
+                .verify_supported_host()
+                .map_err(startup_lockdown_error)?;
+            lockdown
+                .verify_sudo_available()
+                .map_err(startup_lockdown_error)?;
             if mediation.routing.docker_dns == DockerDns::Mediated {
                 lockdown
                     .verify_containers_available()
-                    .map_err(lockdown_error)?;
+                    .map_err(startup_lockdown_error)?;
             }
             backend.preflight(&ruleset).map_err(backend_error)?;
             backend.apply_provisional(&ruleset).map_err(backend_error)?;
@@ -2673,11 +2746,13 @@ impl<R: RuntimeDocumentStore> DnsMediatedAuditSession<R> {
                 .verify_owned_state(&expected_state)
                 .map_err(backend_error)?;
             evidence.network_verification_status = "verified";
-            lockdown.verify_sudo_available().map_err(lockdown_error)?;
+            lockdown
+                .verify_sudo_available()
+                .map_err(startup_lockdown_error)?;
             if mediation.routing.docker_dns == DockerDns::Mediated {
                 lockdown
                     .verify_containers_available()
-                    .map_err(lockdown_error)?;
+                    .map_err(startup_lockdown_error)?;
             }
             evidence.sudo_status = "preserved_verified";
             evidence.container_status = "preserved_verified";
@@ -2723,7 +2798,7 @@ impl<R: RuntimeDocumentStore> DnsMediatedAuditSession<R> {
         }
         evidence.resident_health = match lockdown
             .verify_unmodified_sockets()
-            .map_err(lockdown_error)
+            .map_err(startup_lockdown_error)
             .and_then(|()| mediation.verify_before_readiness(&mut local_control_baseline))
         {
             Ok(health) => health,
@@ -2738,6 +2813,7 @@ impl<R: RuntimeDocumentStore> DnsMediatedAuditSession<R> {
         evidence.setup_status = "resident_observation_only";
         evidence.readiness_status = PROTECTED_AUDIT_READY_STATUS;
         let ready = DnsMediatedAuditReady {
+            cloud: plan.cloud,
             runtime_evidence_schema_version: RUNTIME_EVIDENCE_SCHEMA_VERSION,
             status: PROTECTED_AUDIT_READY_STATUS,
             mode: Mode::Audit,
@@ -2829,6 +2905,13 @@ impl<R: RuntimeDocumentStore> DnsMediatedAuditSession<R> {
         let verification_due = elapsed >= self.next_verification;
         if verification_due {
             let mut verification_succeeded = true;
+            if let Err(error) = self._mediation.pin.verify() {
+                verification_succeeded = false;
+                self.record_critical(
+                    error.code,
+                    "the trusted cloud identity changed or could not be reverified",
+                );
+            }
             if self._mediation.routing.verify_active().is_err() {
                 verification_succeeded = false;
                 self.record_critical(
@@ -2881,7 +2964,10 @@ impl<R: RuntimeDocumentStore> DnsMediatedAuditSession<R> {
                 &mut self.evidence.first_failed_local_control_scan,
             ) {
                 verification_succeeded = false;
-                self.record_critical(error.code, error.message);
+                self.record_critical(
+                    error.code,
+                    "the trusted cloud identity changed or could not be reverified",
+                );
             }
             if !self._mediation.workers_healthy() {
                 verification_succeeded = false;
@@ -2990,14 +3076,23 @@ impl<R: RuntimeDocumentStore> DnsMediatedBlockSession<R> {
         scope: DnsBlockRuntimeScope,
         initial_local_control: &LocalControlSnapshot,
     ) -> Result<Self, DnsMediationError> {
+        let cloud = mediation.pin.cloud;
         let hostname_policy = mediation.recorder.hostname_policy.clone();
-        let prehydrated = match prehydrate_exact_hostnames(&hostname_policy) {
+        let prehydrated = match prehydrate_exact_hostnames(
+            &hostname_policy,
+            cloud,
+            &mediation.recorder.local_name,
+        ) {
             Ok(materializations) => materializations,
             Err(error) => {
                 let _ = mediation.routing.rollback();
                 return Err(error.into_dns_error());
             }
         };
+        if !cloud_materializations_allowed(cloud, &prehydrated) {
+            let _ = mediation.routing.rollback();
+            return Err(reserved_answer_error());
+        }
         let mut active = BTreeMap::new();
         let merge = merge_materializations(&mut active, prehydrated, Instant::now());
         if !merge.rules_changed || !active_covers_exact_hostname_policy(&active, &hostname_policy) {
@@ -3016,9 +3111,10 @@ impl<R: RuntimeDocumentStore> DnsMediatedBlockSession<R> {
                 "DNS-mediated policy exceeded the fixed effective-rule bound before activation",
             ));
         }
-        let ruleset = render_dns_mediated_ruleset(Mode::Block, &allowances);
+        let ruleset = render_dns_mediated_ruleset_for_cloud(Mode::Block, &allowances, cloud);
         let ruleset_hash = sha256_hex(ruleset.as_bytes());
-        let expected_state = expected_dns_mediated_owned_state(Mode::Block, &allowances);
+        let expected_state =
+            expected_dns_mediated_owned_state_for_cloud(Mode::Block, &allowances, cloud);
         let initial_health = mediation.resident_health();
         let mut evidence = initial_dns_block_evidence(
             plan,
@@ -3029,6 +3125,7 @@ impl<R: RuntimeDocumentStore> DnsMediatedBlockSession<R> {
             initial_health.clone(),
         );
         if let Err(error) = runtime.write_state_exclusive(&DnsMediatedBlockState {
+            cloud: plan.cloud,
             runtime_evidence_schema_version: RUNTIME_EVIDENCE_SCHEMA_VERSION,
             status: scope.evidence_status(),
             mode: Mode::Block,
@@ -3061,12 +3158,16 @@ impl<R: RuntimeDocumentStore> DnsMediatedBlockSession<R> {
             }
         };
         let setup_result = (|| {
-            lockdown.verify_supported_host().map_err(lockdown_error)?;
-            lockdown.verify_sudo_available().map_err(lockdown_error)?;
+            lockdown
+                .verify_supported_host()
+                .map_err(startup_lockdown_error)?;
+            lockdown
+                .verify_sudo_available()
+                .map_err(startup_lockdown_error)?;
             if scope.lockdown_posture() == LockdownPosture::UnsafePreserve {
                 lockdown
                     .verify_containers_available()
-                    .map_err(lockdown_error)?;
+                    .map_err(startup_lockdown_error)?;
             }
             backend.preflight(&ruleset).map_err(backend_error)?;
             backend.apply_provisional(&ruleset).map_err(backend_error)?;
@@ -3077,21 +3178,27 @@ impl<R: RuntimeDocumentStore> DnsMediatedBlockSession<R> {
             evidence.network_verification_status = "verified";
             match scope.lockdown_posture() {
                 LockdownPosture::StandardBlock => {
-                    lockdown.disable_sudo().map_err(lockdown_error)?;
-                    lockdown.disable_containers().map_err(lockdown_error)?;
-                    lockdown.verify_sudo_disabled().map_err(lockdown_error)?;
+                    lockdown.disable_sudo().map_err(startup_lockdown_error)?;
+                    lockdown
+                        .disable_containers()
+                        .map_err(startup_lockdown_error)?;
+                    lockdown
+                        .verify_sudo_disabled()
+                        .map_err(startup_lockdown_error)?;
                     lockdown
                         .verify_containers_disabled()
-                        .map_err(lockdown_error)?;
+                        .map_err(startup_lockdown_error)?;
                     evidence.sudo_status = "disabled_verified";
                     evidence.container_status = "disabled_verified";
                 }
                 LockdownPosture::UnsafePreserve => {
-                    lockdown.disable_sudo().map_err(lockdown_error)?;
-                    lockdown.verify_sudo_disabled().map_err(lockdown_error)?;
+                    lockdown.disable_sudo().map_err(startup_lockdown_error)?;
+                    lockdown
+                        .verify_sudo_disabled()
+                        .map_err(startup_lockdown_error)?;
                     lockdown
                         .verify_containers_available()
-                        .map_err(lockdown_error)?;
+                        .map_err(startup_lockdown_error)?;
                     evidence.sudo_status = "disabled_verified";
                     evidence.container_status = "preserved_unsafe";
                 }
@@ -3140,7 +3247,7 @@ impl<R: RuntimeDocumentStore> DnsMediatedBlockSession<R> {
         }
         evidence.resident_health = match lockdown
             .verify_socket_seals()
-            .map_err(lockdown_error)
+            .map_err(startup_lockdown_error)
             .and_then(|()| mediation.verify_before_readiness(&mut local_control_baseline))
         {
             Ok(health) => health,
@@ -3155,6 +3262,7 @@ impl<R: RuntimeDocumentStore> DnsMediatedBlockSession<R> {
         evidence.setup_status = scope.resident_status();
         evidence.readiness_status = scope.ready_status();
         let ready = DnsMediatedBlockReady {
+            cloud: plan.cloud,
             runtime_evidence_schema_version: RUNTIME_EVIDENCE_SCHEMA_VERSION,
             status: scope.ready_status(),
             mode: Mode::Block,
@@ -3168,6 +3276,7 @@ impl<R: RuntimeDocumentStore> DnsMediatedBlockSession<R> {
             resident_health: &evidence.resident_health,
             protection_available: scope.protection_available(),
             limitations: scope.limitations(
+                plan.cloud,
                 plan.runtime_hostname_policy.allow_dynamic_githubapp_suffix,
                 plan.runtime_hostname_policy.has_user_wildcards(),
                 plan.allow_github_artifacts,
@@ -3259,11 +3368,17 @@ impl<R: RuntimeDocumentStore> DnsMediatedBlockSession<R> {
             changed = true;
         }
 
+        let cloud = self._mediation.pin.cloud;
         let mut root_refresh_error = None;
         let mut refresh_materializations = BTreeSet::new();
         let (requests, refresh) = self.dns_work.poll(Instant::now());
         let refresh_hostname = refresh.map(|(hostname, refresh)| {
             match refresh {
+                Ok(materializations)
+                    if !cloud_materializations_allowed(cloud, &materializations) =>
+                {
+                    root_refresh_error = Some(PrehydrationError::Fatal(reserved_answer_error()));
+                }
                 Ok(materializations) => refresh_materializations.extend(materializations),
                 Err(error) => {
                     if matches!(error, PrehydrationError::Transient(_)) {
@@ -3319,15 +3434,21 @@ impl<R: RuntimeDocumentStore> DnsMediatedBlockSession<R> {
             &merge,
         );
         let verification_succeeded = if transaction_requires_verification {
-            let expected = expected_dns_mediated_owned_state(Mode::Block, &allowances);
+            let expected =
+                expected_dns_mediated_owned_state_for_cloud(Mode::Block, &allowances, cloud);
             let verified = self
                 .backend
                 .verify_or_replace_owned_state(&self.expected_state, &expected, || {
-                    render_dns_mediated_replacement_ruleset(Mode::Block, &allowances)
+                    render_dns_mediated_replacement_ruleset_for_cloud(
+                        Mode::Block,
+                        &allowances,
+                        cloud,
+                    )
                 })
                 .is_ok();
             if verified {
-                let ruleset = render_dns_mediated_ruleset(Mode::Block, &allowances);
+                let ruleset =
+                    render_dns_mediated_ruleset_for_cloud(Mode::Block, &allowances, cloud);
                 self.evidence.ruleset_hash = sha256_hex(ruleset.as_bytes());
                 self.expected_state = expected;
                 self.evidence.network_verification_status = "verified";
@@ -3430,6 +3551,13 @@ impl<R: RuntimeDocumentStore> DnsMediatedBlockSession<R> {
 
         if elapsed >= self.next_verification {
             let mut verification_succeeded = true;
+            if let Err(error) = self._mediation.pin.verify() {
+                verification_succeeded = false;
+                self.record_critical(
+                    error.code,
+                    "the trusted cloud identity changed or could not be reverified",
+                );
+            }
             if self._mediation.routing.verify_active().is_err() {
                 verification_succeeded = false;
                 self.record_critical(
@@ -3488,7 +3616,10 @@ impl<R: RuntimeDocumentStore> DnsMediatedBlockSession<R> {
                 &mut self.evidence.first_failed_local_control_scan,
             ) {
                 verification_succeeded = false;
-                self.record_critical(error.code, error.message);
+                self.record_critical(
+                    error.code,
+                    "the trusted cloud identity changed or could not be reverified",
+                );
             }
             if !self._mediation.workers_healthy() {
                 verification_succeeded = false;
@@ -3586,14 +3717,17 @@ pub fn run_protected_service(config: &Path) -> Result<(), DnsMediationError> {
             "trusted launcher configuration invocation identifier must match its runtime directory",
         ));
     }
-    let plan = build_activation_plan(normalized).map_err(config_error)?;
+    let pin = CloudPin::capture()?;
+    let plan = build_activation_plan_for_cloud(normalized, pin.cloud).map_err(config_error)?;
     if plan.platform_profile.id != GITHUB_HOSTED_WORKFLOW_BOOTSTRAP_PROFILE_ID
         || plan
             .platform_profile
             .dns_mediated_compatibility
             .as_ref()
             .is_none_or(|profile| {
-                !reviewed_github_hosted_workflow_bootstrap_dns_mediation_plan(profile)
+                !reviewed_github_hosted_workflow_bootstrap_dns_mediation_plan_for_cloud(
+                    profile, pin.cloud,
+                )
             })
     {
         return Err(DnsMediationError::new(
@@ -3605,13 +3739,14 @@ pub fn run_protected_service(config: &Path) -> Result<(), DnsMediationError> {
     let mut lockdown = SystemLockdownControl::new(Arc::clone(&executables));
     lockdown
         .verify_supported_host_at(StartupCheck::InitialHost)
-        .map_err(lockdown_error)?;
+        .map_err(startup_lockdown_error)?;
     let initial_local_control = verify_pre_activation_local_control(&executables, &mut lockdown)?;
 
     match (plan.assurance_status, plan.container_policy) {
         (AssuranceStatus::AuditObservationOnly, None) => {
             let mediation = DnsMediationSession::establish(
                 runtime.directory(),
+                pin,
                 executables,
                 &lockdown,
                 DnsEvidenceScope::ProtectedHostAudit,
@@ -3648,6 +3783,7 @@ pub fn run_protected_service(config: &Path) -> Result<(), DnsMediationError> {
                 materialization_request_channel();
             let mediation = DnsMediationSession::establish(
                 runtime.directory(),
+                pin,
                 executables,
                 &lockdown,
                 scope.dns_scope(),
@@ -3682,7 +3818,7 @@ pub fn run_protected_service(config: &Path) -> Result<(), DnsMediationError> {
 pub fn run_selected_profile_runtime_test_service(
     unit_name: &str,
     runtime_root: &Path,
-    plan: &PlanData,
+    config: crate::config::NormalizedConfig,
     inject_worker_failure: bool,
 ) -> Result<(), DnsMediationError> {
     let executables = Arc::new(
@@ -3691,6 +3827,8 @@ pub fn run_selected_profile_runtime_test_service(
     );
     validate_test_service_context(unit_name, &executables)
         .map_err(|error| DnsMediationError::new(error.code, error.message))?;
+    let pin = CloudPin::capture()?;
+    let plan = &build_activation_plan_for_cloud(config, pin.cloud).map_err(config_error)?;
     if plan.selected_mode != Mode::Block
         || plan.assurance_status != AssuranceStatus::PlannedBlockContainment
         || plan.platform_profile.id != GITHUB_HOSTED_WORKFLOW_BOOTSTRAP_PROFILE_ID
@@ -3699,7 +3837,9 @@ pub fn run_selected_profile_runtime_test_service(
             .dns_mediated_compatibility
             .as_ref()
             .is_none_or(|profile| {
-                !reviewed_github_hosted_workflow_bootstrap_dns_mediation_plan(profile)
+                !reviewed_github_hosted_workflow_bootstrap_dns_mediation_plan_for_cloud(
+                    profile, pin.cloud,
+                )
             })
         || !plan.requested_policy.is_empty()
     {
@@ -3711,13 +3851,14 @@ pub fn run_selected_profile_runtime_test_service(
     let mut lockdown = SystemLockdownControl::new(Arc::clone(&executables));
     lockdown
         .verify_supported_host_at(StartupCheck::InitialHost)
-        .map_err(lockdown_error)?;
+        .map_err(startup_lockdown_error)?;
     let initial_local_control = verify_pre_activation_local_control(&executables, &mut lockdown)?;
     let runtime =
         TestRuntimeStore::create(runtime_root, &plan.invocation_id).map_err(runtime_error)?;
     let (materialization_submitter, materialization_requests) = materialization_request_channel();
     let mediation = DnsMediationSession::establish(
         &runtime.directory,
+        pin,
         executables,
         &lockdown,
         DnsBlockRuntimeScope::TestEvidence.dns_scope(),
@@ -3757,6 +3898,7 @@ fn initial_dns_block_evidence(
     resident_health: ResidentHealth,
 ) -> DnsMediatedBlockEvidence {
     DnsMediatedBlockEvidence {
+        cloud: plan.cloud,
         runtime_evidence_schema_version: RUNTIME_EVIDENCE_SCHEMA_VERSION,
         status: scope.evidence_status(),
         mode: Mode::Block,
@@ -3795,6 +3937,7 @@ fn initial_dns_block_evidence(
         resident_health,
         protection_available: scope.protection_available(),
         limitations: scope.limitations(
+            plan.cloud,
             plan.runtime_hostname_policy.allow_dynamic_githubapp_suffix,
             plan.runtime_hostname_policy.has_user_wildcards(),
             plan.allow_github_artifacts,
@@ -3808,6 +3951,7 @@ fn initial_dns_audit_evidence(
     resident_health: ResidentHealth,
 ) -> DnsMediatedAuditEvidence {
     DnsMediatedAuditEvidence {
+        cloud: plan.cloud,
         runtime_evidence_schema_version: RUNTIME_EVIDENCE_SCHEMA_VERSION,
         status: PROTECTED_AUDIT_STATUS,
         mode: Mode::Audit,
@@ -3897,7 +4041,6 @@ fn dns_block_test_limitations(allow_dynamic_githubapp_suffix: bool) -> Vec<&'sta
         "approved_workflow_bootstrap_https_destinations_remain_egress_channels",
         "resolved_workflow_bootstrap_ip_addresses_may_serve_additional_destinations",
         "root_resident_dns_upstream_channel_remains_an_egress_limitation",
-        "azure_instance_metadata_tcp_80_remains_an_egress_channel",
         "dynamic_owned_table_replacement_resets_network_counters",
         "local_process_attribution_is_bounded_best_effort_and_not_telemetry",
         "process_arguments_full_paths_and_environment_are_not_retained",
@@ -3958,7 +4101,6 @@ fn protected_block_shared_limitations(allow_dynamic_githubapp_suffix: bool) -> V
         "approved_workflow_bootstrap_https_destinations_remain_egress_channels",
         "resolved_workflow_bootstrap_ip_addresses_may_serve_additional_destinations",
         "root_resident_dns_upstream_channel_remains_an_egress_limitation",
-        "azure_instance_metadata_tcp_80_remains_an_egress_channel",
         "dynamic_owned_table_replacement_resets_network_counters",
         "local_process_attribution_is_bounded_best_effort_and_not_telemetry",
         "process_arguments_full_paths_and_environment_are_not_retained",
@@ -3990,19 +4132,122 @@ impl PrehydrationError {
     }
 }
 
+const CLOUD_DNS_PROBE_HOST: &str = "results-receiver.actions.githubusercontent.com";
+
+fn cloud_materializations_allowed(cloud: Cloud, items: &[PendingMaterialization]) -> bool {
+    cloud != Cloud::Aws
+        || items
+            .iter()
+            .all(|item| !crate::nft::is_aws_reserved_address(item.address))
+}
+
+fn reserved_answer_error() -> DnsMediationError {
+    DnsMediationError::new(
+        "dns_block_prehydration_failed",
+        "DNS answer included a reserved platform service",
+    )
+}
+
+// Refuse aliases to the pinned VM name even when the queried name belongs to the policy.
+// Do this before bootstrap, refresh or an availability probe can trust an answer.
+fn protect_local_name(
+    packet: Vec<u8>,
+    local_name: &str,
+    name: &str,
+    ty: u16,
+) -> Result<Vec<u8>, PrehydrationQueryError> {
+    if parse_complete_dns_response(&packet, name, ty)
+        .is_some_and(|records| records.references(local_name))
+    {
+        return Err(PrehydrationQueryError::Fatal(reserved_answer_error()));
+    }
+    Ok(packet)
+}
+
+fn verify_cloud_dns(
+    cloud: Cloud,
+    policy: &RuntimeHostnamePolicy,
+    local_name: &str,
+) -> Result<(), DnsMediationError> {
+    verify_cloud_dns_with(
+        cloud,
+        policy,
+        |cloud, name, ty| {
+            let packet = query_fixed_upstream_for_prehydration(cloud, name, ty)?;
+            protect_local_name(packet, local_name, name, ty)
+        },
+        &mut std::io::stderr().lock(),
+    )
+}
+
+// Test reachability using a required profile root before changing host DNS. An
+// answer is evidence only. It never authorizes a name, address, or different cloud.
+fn verify_cloud_dns_with(
+    cloud: Cloud,
+    policy: &RuntimeHostnamePolicy,
+    mut query: impl FnMut(Cloud, &str, u16) -> Result<Vec<u8>, PrehydrationQueryError>,
+    journal: &mut impl Write,
+) -> Result<(), DnsMediationError> {
+    let mut passed = false;
+    for _ in 0..2 {
+        let packet = match query(cloud, CLOUD_DNS_PROBE_HOST, 1) {
+            Ok(packet) => packet,
+            Err(PrehydrationQueryError::Transient) => continue,
+            Err(PrehydrationQueryError::Fatal(_)) => break,
+        };
+        // A non-success RCODE or an unexpected opcode cannot prove DNS support.
+        if packet.len() < 12 || packet[2] & 0x78 != 0 || packet[3] & 0x0f != 0 {
+            break;
+        }
+        let Ok(items) = pending_materializations_from_bootstrap_response(
+            CLOUD_DNS_PROBE_HOST,
+            1,
+            &packet,
+            Instant::now(),
+            policy,
+        ) else {
+            break;
+        };
+        if !cloud_materializations_allowed(cloud, &items) {
+            break;
+        }
+        if !items.is_empty() {
+            passed = true;
+            break;
+        }
+    }
+    let probe = if passed { "pass" } else { "unavailable" };
+    let _ = writeln!(
+        journal,
+        "{}",
+        serde_json::json!({"fence_cloud":{"cloud":cloud,"dns_probe":probe}})
+    );
+    if !passed {
+        return Err(DnsMediationError::new(
+            "cloud_dns_unavailable",
+            "the reviewed cloud DNS upstream could not be verified",
+        ));
+    }
+    Ok(())
+}
+
 fn prehydrate_exact_hostnames(
     hostname_policy: &RuntimeHostnamePolicy,
+    cloud: Cloud,
+    local_name: &str,
 ) -> Result<Vec<PendingMaterialization>, PrehydrationError> {
     prehydrate_exact_hostnames_with_query(
         hostname_policy,
         Instant::now() + STARTUP_PREHYDRATION_TIMEOUT,
         &|hostname, query_type, timeout, cancellation| {
-            query_fixed_upstream_for_prehydration_with_timeout_and_cancellation(
+            let packet = query_fixed_upstream_for_prehydration_with_timeout_and_cancellation(
+                cloud,
                 hostname,
                 query_type,
                 timeout,
                 Some(cancellation),
-            )
+            )?;
+            protect_local_name(packet, local_name, hostname, query_type)
         },
     )
 }
@@ -4540,23 +4785,31 @@ fn root_refresh_critical_finding(
 }
 
 fn query_fixed_upstream_for_prehydration(
+    cloud: Cloud,
     hostname: &str,
     query_type: u16,
 ) -> Result<Vec<u8>, PrehydrationQueryError> {
-    query_fixed_upstream_for_prehydration_with_timeout(hostname, query_type, DNS_FORWARD_TIMEOUT)
+    query_fixed_upstream_for_prehydration_with_timeout(
+        cloud,
+        hostname,
+        query_type,
+        DNS_FORWARD_TIMEOUT,
+    )
 }
 
 fn query_fixed_upstream_for_prehydration_with_timeout(
+    cloud: Cloud,
     hostname: &str,
     query_type: u16,
     timeout: Duration,
 ) -> Result<Vec<u8>, PrehydrationQueryError> {
     query_fixed_upstream_for_prehydration_with_timeout_and_cancellation(
-        hostname, query_type, timeout, None,
+        cloud, hostname, query_type, timeout, None,
     )
 }
 
 fn query_fixed_upstream_for_prehydration_with_timeout_and_cancellation(
+    cloud: Cloud,
     hostname: &str,
     query_type: u16,
     timeout: Duration,
@@ -4576,7 +4829,7 @@ fn query_fixed_upstream_for_prehydration_with_timeout_and_cancellation(
     })?;
     let upstream = UdpSocket::bind("0.0.0.0:0").map_err(|_| PrehydrationQueryError::Transient)?;
     upstream
-        .connect(UPSTREAM_DNS)
+        .connect(cloud.dns_endpoint())
         .map_err(|_| PrehydrationQueryError::Transient)?;
 
     query_connected_upstream_for_prehydration(&upstream, &query, deadline, cancellation)
@@ -5103,6 +5356,11 @@ fn backend_error(error: crate::nft_backend::BackendError) -> DnsMediationError {
     DnsMediationError::new(error.code, error.message)
 }
 
+fn startup_lockdown_error(error: crate::lockdown::LockdownError) -> DnsMediationError {
+    error.emit_fingerprint_diagnostic();
+    lockdown_error(error)
+}
+
 fn lockdown_error(error: crate::lockdown::LockdownError) -> DnsMediationError {
     DnsMediationError::new(error.code, error.message)
 }
@@ -5161,9 +5419,10 @@ fn start_dns_proxy(
             }
         }
         let tcp_recorder = recorder.clone();
+        let upstream = tcp_recorder.cloud.dns_endpoint();
         let tcp_thread =
             spawn_supervised_worker(tcp_worker, Arc::clone(&stop), events.clone(), move |stop| {
-                serve_tcp(tcp, listener_kind, tcp_recorder, stop, UPSTREAM_DNS)
+                serve_tcp(tcp, listener_kind, tcp_recorder, stop, upstream)
             });
         match tcp_thread {
             Ok(thread) => threads.push(thread),
@@ -5195,7 +5454,11 @@ fn start_dns_proxy(
             recorder.hostname_policy,
             Arc::clone(&stop),
             events.clone(),
-            query_fixed_upstream_for_prehydration,
+            move |hostname, query_type| {
+                let packet =
+                    query_fixed_upstream_for_prehydration(recorder.cloud, hostname, query_type)?;
+                protect_local_name(packet, &recorder.local_name, hostname, query_type)
+            },
         )
         .inspect_err(|_| shutdown_dns_workers(&stop, &mut threads))?;
         threads.push(thread);
@@ -5409,6 +5672,12 @@ fn serve_udp(
         };
         let (upstream_query, response_classification) =
             match query_for_upstream(&recorder, bytes, parsed_question.as_ref(), Some(client))? {
+                DnsQueryDispatch::Local(reply) => {
+                    if let Some(response) = reply {
+                        let _ = socket.send_to(&response, peer);
+                    }
+                    continue;
+                }
                 DnsQueryDispatch::Forward(query, classification_override) => {
                     if let Some((hostname, query_type)) = &parsed_question {
                         recorder.record_query(hostname, *query_type, true, classification_override);
@@ -5436,7 +5705,8 @@ fn serve_udp(
                     continue;
                 }
             };
-        let Ok(mut response) = forward_upstream_udp(UPSTREAM_DNS, &upstream_query) else {
+        let Ok(mut response) = forward_upstream_udp(recorder.cloud.dns_endpoint(), &upstream_query)
+        else {
             recorder.record_upstream_request_failure();
             send_udp_retryable_failure(&socket, bytes, peer);
             continue;
@@ -5681,6 +5951,19 @@ fn serve_tcp_client(
             parsed_question.as_ref(),
             Some(query_client),
         )? {
+            DnsQueryDispatch::Local(reply) => {
+                if let Some(response) = reply
+                    && !write_tcp_dns_response(
+                        &mut client,
+                        &response,
+                        Instant::now() + DNS_FORWARD_TIMEOUT,
+                        shutdown,
+                    )
+                {
+                    return Ok(());
+                }
+                continue;
+            }
             DnsQueryDispatch::Forward(query, classification_override) => {
                 if let Some((hostname, query_type)) = &parsed_question {
                     recorder.record_query(hostname, *query_type, true, classification_override);
@@ -6008,12 +6291,100 @@ fn parse_dns_answer_records(
     (offset == packet.len() && !ttl_is_name).then_some((records, ttl_offsets))
 }
 
+// Never treat a workflow-selected name or a cloud search suffix as the local host.
+// Invalid VM names and collisions are rejected before any resolver changes.
+fn checked_local_name(
+    raw: &str,
+    policy: &RuntimeHostnamePolicy,
+) -> Result<String, DnsMediationError> {
+    let name = crate::config::normalize_hostname(raw).ok_or_else(|| {
+        DnsMediationError::new(
+            "local_hostname_unverified",
+            "the kernel host name could not be verified",
+        )
+    })?;
+    if policy.exact_entry(&name).is_some()
+        || !policy.user_wildcard_transports(&name).is_empty()
+        || matches_constrained_dynamic_actions_suffix_hostname(&name, policy)
+        || matches_constrained_dynamic_githubapp_suffix_hostname(&name, policy)
+        || matches_results_storage_hostname(&name)
+    {
+        return Err(DnsMediationError::new(
+            "local_hostname_conflict",
+            "the kernel host name conflicts with the network policy",
+        ));
+    }
+    Ok(name)
+}
+
+// A DNS-dependent sudo probe must resolve the VM itself even with no search list.
+// Reply locally, without a network grant, observation, or upstream query. Unsupported
+// shapes and non-host clients get only a local refusal (or a drop if unparseable).
+fn local_name_dispatch(
+    local_name: &str,
+    query: &[u8],
+    parsed: Option<&(String, u16)>,
+    client: Option<DnsQueryClient>,
+) -> Option<DnsQueryDispatch> {
+    if local_name.is_empty() {
+        return None;
+    }
+    let mut rest = query.get(12..)?;
+    for label in local_name.split('.') {
+        if usize::from(*rest.first()?) != label.len()
+            || !rest
+                .get(1..=label.len())?
+                .eq_ignore_ascii_case(label.as_bytes())
+        {
+            return None;
+        }
+        rest = &rest[1 + label.len()..];
+    }
+    if rest.first() != Some(&0) {
+        return None;
+    }
+    let reject = || Some(DnsQueryDispatch::Local(refused_response(query)));
+    let Some((parsed_name, ty)) = parsed else {
+        return reject();
+    };
+    let Some(client) = client else {
+        return reject();
+    };
+    let flags = u16::from_be_bytes([query[2], query[3]]);
+    if local_name.contains('.')
+        || local_name == "localhost"
+        || client.listener_kind != DnsListenerKind::Host
+        || !client.socket.peer.ip().is_loopback()
+        || !client.socket.listener.ip().is_loopback()
+        || !matches_supported_block_query_type(*ty)
+        || flags & !0x0110 != 0
+        || query[4..12] != [0, 1, 0, 0, 0, 0, 0, 0]
+        || rest.len() != 5
+        || parsed_name != local_name
+        || rest[1..3] != ty.to_be_bytes()
+        || rest[3..5] != [0, 1]
+    {
+        return reject();
+    }
+    let mut reply = query.to_vec();
+    reply[2..4].copy_from_slice(&(0x8080 | (flags & 0x0110)).to_be_bytes());
+    if *ty == 1 {
+        reply[6..8].copy_from_slice(&1_u16.to_be_bytes());
+        // Name pointer, IN A, zero TTL, 127.0.1.1. IPv6 requests receive NODATA.
+        reply.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 0, 0, 4, 127, 0, 1, 1]);
+    }
+    Some(DnsQueryDispatch::Local(Some(reply)))
+}
+
 fn query_for_upstream(
     recorder: &ObservationRecorder,
     query: &[u8],
     parsed_question: Option<&(String, u16)>,
     client: Option<DnsQueryClient>,
 ) -> Result<DnsQueryDispatch, DnsMediationError> {
+    if let Some(local) = local_name_dispatch(&recorder.local_name, query, parsed_question, client) {
+        return Ok(local);
+    }
     match (recorder.scope, parsed_question) {
         (DnsEvidenceScope::ProtectedHostAudit, Some((hostname, query_type))) => recorder
             .forward_query(hostname, *query_type, client)
@@ -6976,6 +7347,7 @@ fn evidence_from_state(
     .expect("test hostname policy must parse");
     let hostname_policy = crate::hostname_policy::build_runtime_hostname_policy(&config);
     evidence_from_state_and_authorizations(
+        Cloud::Azure,
         state,
         routing_status,
         scope,
@@ -6989,6 +7361,7 @@ fn evidence_from_state(
 }
 
 fn evidence_from_state_and_authorizations(
+    cloud: Cloud,
     state: &ObservationState,
     routing_status: &'static str,
     scope: DnsEvidenceScope,
@@ -6997,6 +7370,7 @@ fn evidence_from_state_and_authorizations(
     resident_health: &ResidentHealth,
 ) -> DnsMediationEvidence {
     DnsMediationEvidence {
+        cloud,
         runtime_evidence_schema_version: RUNTIME_EVIDENCE_SCHEMA_VERSION,
         status: scope.status(),
         profile_realization_id: scope.profile_realization_id(),
@@ -7127,46 +7501,51 @@ fn evidence_from_state_and_authorizations(
         materialization_update_max_milliseconds: state.materialization_update_max_milliseconds,
         hostname_refresh_warnings: state.hostname_refresh_warnings,
         upstream_request_failures: state.upstream_request_failures,
-        limitations: match scope {
-            DnsEvidenceScope::ProtectedHostAudit => {
-                protected_dns_audit_limitations(hostname_policy.has_user_wildcards())
+        limitations: {
+            let mut values = match scope {
+                DnsEvidenceScope::ProtectedHostAudit => {
+                    protected_dns_audit_limitations(hostname_policy.has_user_wildcards())
+                }
+                DnsEvidenceScope::SelectedProfileRuntimeTest => vec![
+                    "selected_profile_runtime_test_only_no_public_activation",
+                    "test_only_evidence_path_does_not_activate_default_planning_descriptor",
+                    "bounded_actions_suffix_dns_authorization_remains_an_egress_limitation",
+                    "actions_suffix_authorizations_are_limited_to_8_unique_names_and_two_prefix_labels",
+                    "bounded_githubapp_suffix_dns_authorization_remains_an_egress_limitation",
+                    "githubapp_suffix_authorizations_are_limited_to_8_unique_single_label_names",
+                    "block_dns_queries_are_canonicalized_before_upstream_forwarding",
+                    "dns_query_timing_and_count_remain_egress_limitations",
+                    "post_ready_codeload_traffic_is_not_authorized",
+                    "runner_authorized_results_storage_accounts_remain_egress_channels",
+                    "static_results_storage_compatibility_account_remains_an_egress_channel",
+                    "results_storage_authorization_is_limited_to_four_runner_requested_accounts",
+                    "cname_descendants_are_bounded_ttl_derived_authorizations",
+                    "dns_cname_descendants_may_delegate_to_external_dns_operator_names",
+                    "required_bootstrap_roots_prehydrated_before_ready_with_fixed_max_ttl",
+                    "bootstrap_roots_refresh_every_5_seconds",
+                    "https_materialization_expiry_includes_30_second_refresh_overlap",
+                    "dns_answers_materialize_only_bounded_profile_or_cname_descendant_https_addresses",
+                    "approved_workflow_bootstrap_https_destinations_remain_egress_channels",
+                    "resolved_workflow_bootstrap_ip_addresses_may_serve_additional_destinations",
+                    "root_resident_dns_upstream_channel_remains_an_egress_limitation",
+                ],
+                DnsEvidenceScope::ProtectedHostBlock => protected_dns_scope_limitations(
+                    false,
+                    hostname_policy.allow_dynamic_githubapp_suffix,
+                    hostname_policy.has_user_wildcards(),
+                    hostname_policy.allow_github_artifacts,
+                ),
+                DnsEvidenceScope::ProtectedHostBlockDegraded => protected_dns_scope_limitations(
+                    true,
+                    hostname_policy.allow_dynamic_githubapp_suffix,
+                    hostname_policy.has_user_wildcards(),
+                    hostname_policy.allow_github_artifacts,
+                ),
+            };
+            if scope.is_block() && cloud == Cloud::Azure {
+                values.push("azure_instance_metadata_tcp_80_remains_an_egress_channel");
             }
-            DnsEvidenceScope::SelectedProfileRuntimeTest => vec![
-                "selected_profile_runtime_test_only_no_public_activation",
-                "test_only_evidence_path_does_not_activate_default_planning_descriptor",
-                "bounded_actions_suffix_dns_authorization_remains_an_egress_limitation",
-                "actions_suffix_authorizations_are_limited_to_8_unique_names_and_two_prefix_labels",
-                "bounded_githubapp_suffix_dns_authorization_remains_an_egress_limitation",
-                "githubapp_suffix_authorizations_are_limited_to_8_unique_single_label_names",
-                "block_dns_queries_are_canonicalized_before_upstream_forwarding",
-                "dns_query_timing_and_count_remain_egress_limitations",
-                "post_ready_codeload_traffic_is_not_authorized",
-                "runner_authorized_results_storage_accounts_remain_egress_channels",
-                "static_results_storage_compatibility_account_remains_an_egress_channel",
-                "results_storage_authorization_is_limited_to_four_runner_requested_accounts",
-                "cname_descendants_are_bounded_ttl_derived_authorizations",
-                "dns_cname_descendants_may_delegate_to_external_dns_operator_names",
-                "required_bootstrap_roots_prehydrated_before_ready_with_fixed_max_ttl",
-                "bootstrap_roots_refresh_every_5_seconds",
-                "https_materialization_expiry_includes_30_second_refresh_overlap",
-                "dns_answers_materialize_only_bounded_profile_or_cname_descendant_https_addresses",
-                "approved_workflow_bootstrap_https_destinations_remain_egress_channels",
-                "resolved_workflow_bootstrap_ip_addresses_may_serve_additional_destinations",
-                "root_resident_dns_upstream_channel_remains_an_egress_limitation",
-                "azure_instance_metadata_tcp_80_remains_an_egress_channel",
-            ],
-            DnsEvidenceScope::ProtectedHostBlock => protected_dns_scope_limitations(
-                false,
-                hostname_policy.allow_dynamic_githubapp_suffix,
-                hostname_policy.has_user_wildcards(),
-                hostname_policy.allow_github_artifacts,
-            ),
-            DnsEvidenceScope::ProtectedHostBlockDegraded => protected_dns_scope_limitations(
-                true,
-                hostname_policy.allow_dynamic_githubapp_suffix,
-                hostname_policy.has_user_wildcards(),
-                hostname_policy.allow_github_artifacts,
-            ),
+            values
         },
     }
 }
@@ -7196,7 +7575,6 @@ fn protected_dns_scope_limitations(
         "approved_workflow_bootstrap_https_destinations_remain_egress_channels",
         "resolved_workflow_bootstrap_ip_addresses_may_serve_additional_destinations",
         "root_resident_dns_upstream_channel_remains_an_egress_limitation",
-        "azure_instance_metadata_tcp_80_remains_an_egress_channel",
     ];
     limitations.extend(githubapp_profile_limitations(
         allow_dynamic_githubapp_suffix,
@@ -7503,12 +7881,684 @@ fn fixed_command(
     }
 }
 
+mod cloud_pin {
+    use super::{DnsMediationError, MAX_MOUNTINFO_BYTES, resolver_mount_id};
+    use crate::cloud::{Cloud, classify};
+    use std::fs::{File, OpenOptions};
+    use std::io::{self, ErrorKind, Read};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    const MAX_DMI_BYTES: u64 = 256;
+    const DIR_FLAGS: i32 =
+        libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_DIRECTORY;
+    const FILE_FLAGS: i32 = libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+
+    // A board tag can contain an instance identifier. Keep the entire snapshot private:
+    // no Debug, Serialize, or error message derived from DMI or mount data.
+    #[derive(Clone, Eq, PartialEq)]
+    struct Marker {
+        inode: u64,
+        value: String,
+    }
+
+    #[derive(Clone, Eq, PartialEq)]
+    pub(super) struct CloudPin {
+        pub(super) cloud: Cloud,
+        pub(super) hostname: String,
+        mount: u64,
+        directories: [u64; 5],
+        vendor: Marker,
+        chassis: Option<Marker>,
+        board: Option<Marker>,
+    }
+
+    impl CloudPin {
+        pub(super) fn capture() -> Result<Self, DnsMediationError> {
+            Self::observe().ok_or_else(|| {
+                DnsMediationError::new(
+                    "cloud_identity_unverified",
+                    "reviewed cloud identity could not be verified",
+                )
+            })
+        }
+
+        pub(super) fn verify(&self) -> Result<(), DnsMediationError> {
+            self.verify_snapshot(Self::observe())
+        }
+
+        fn verify_snapshot(&self, next: Option<Self>) -> Result<(), DnsMediationError> {
+            if next.as_ref() == Some(self) {
+                return Ok(());
+            }
+            if next
+                .as_ref()
+                .is_some_and(|pin| pin.hostname != self.hostname)
+            {
+                return Err(DnsMediationError::new(
+                    "local_hostname_changed",
+                    "the kernel host name changed",
+                ));
+            }
+            Err(DnsMediationError::new(
+                "cloud_identity_changed",
+                "the captured cloud identity could no longer be verified",
+            ))
+        }
+
+        fn observe() -> Option<Self> {
+            let mut directory = OpenOptions::new()
+                .read(true)
+                .custom_flags(DIR_FLAGS)
+                .open("/sys")
+                .ok()?;
+            let mount = resolver_mount_id(&directory)?;
+            let mut directories = [0; 5];
+            directories[0] = trusted_inode(&directory, mount, true)?;
+            let mountinfo = OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAGS)
+                .open("/proc/self/mountinfo")
+                .ok()?;
+            let mounts = bounded_text(mountinfo, MAX_MOUNTINFO_BYTES)?;
+            if !pinned_mount(&mounts, mount, "/sys", "sysfs") {
+                return None;
+            }
+            let hostname = kernel_hostname(&mounts)?;
+            // Never follow /sys/class/dmi/id or trust a submount. Every component
+            // is opened relative to its already checked parent descriptor.
+            for (index, name) in ["devices", "virtual", "dmi", "id"].iter().enumerate() {
+                directory = open_child(&directory, name, DIR_FLAGS).ok()?;
+                directories[index + 1] = trusted_inode(&directory, mount, true)?;
+            }
+            let vendor = marker(&directory, mount, "sys_vendor")??;
+            let chassis = marker(&directory, mount, "chassis_asset_tag")?;
+            let board = marker(&directory, mount, "board_asset_tag")?;
+            let cloud = classify(
+                &vendor.value,
+                chassis.as_ref().map(|tag| tag.value.as_str()),
+                board.as_ref().map(|tag| tag.value.as_str()),
+            )?;
+            Some(Self {
+                cloud,
+                hostname,
+                mount,
+                directories,
+                vendor,
+                chassis,
+                board,
+            })
+        }
+    }
+
+    fn open_child(parent: &File, name: &str, flags: i32) -> io::Result<File> {
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(flags)
+            .open(format!("/proc/self/fd/{}/{name}", parent.as_raw_fd()))
+    }
+
+    fn trusted_inode(file: &File, mount: u64, directory: bool) -> Option<u64> {
+        let metadata = file.metadata().ok()?;
+        if resolver_mount_id(file)? != mount
+            || !trusted_metadata(metadata.mode(), metadata.uid(), metadata.gid(), directory)
+        {
+            return None;
+        }
+        Some(metadata.ino())
+    }
+
+    fn trusted_metadata(mode: u32, uid: u32, gid: u32, directory: bool) -> bool {
+        let (kind, forbidden) = if directory {
+            (libc::S_IFDIR, 0o022)
+        } else {
+            (libc::S_IFREG, 0o222)
+        };
+        uid == 0 && gid == 0 && mode & libc::S_IFMT == kind && mode & forbidden == 0
+    }
+
+    fn kernel_hostname(mounts: &str) -> Option<String> {
+        let mut dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(DIR_FLAGS)
+            .open("/proc")
+            .ok()?;
+        let id = resolver_mount_id(&dir)?;
+        if !pinned_mount(mounts, id, "/proc", "proc") {
+            return None;
+        }
+        trusted_inode(&dir, id, true)?;
+        for name in ["sys", "kernel"] {
+            dir = open_child(&dir, name, DIR_FLAGS).ok()?;
+            trusted_inode(&dir, id, true)?;
+        }
+        let file = open_child(&dir, "hostname", FILE_FLAGS).ok()?;
+        let stat = file.metadata().ok()?;
+        if resolver_mount_id(&file)? != id
+            || !stat.is_file()
+            || stat.uid() != 0
+            || stat.gid() != 0
+            || stat.mode() & 0o022 != 0
+        {
+            return None;
+        }
+        // Linux UTS names are bounded to 64 bytes, plus the procfs newline.
+        let mut name = bounded_text(file, 65)?;
+        if name.pop()? != '\n' {
+            return None;
+        }
+        Some(name)
+    }
+
+    fn pinned_mount(mountinfo: &str, mount: u64, path: &str, kind: &str) -> bool {
+        let mut rows = mountinfo.lines().filter(|line| {
+            line.split_ascii_whitespace()
+                .next()
+                .and_then(|id| id.parse::<u64>().ok())
+                == Some(mount)
+        });
+        let Some(row) = rows.next() else {
+            return false;
+        };
+        if rows.next().is_some() {
+            return false;
+        }
+        let Some((mount_fields, filesystem)) = row.split_once(" - ") else {
+            return false;
+        };
+        let mut fields = mount_fields.split_ascii_whitespace();
+        fields.nth(3) == Some("/")
+            && fields.next() == Some(path)
+            && fields.next().is_some()
+            && filesystem.split_ascii_whitespace().next() == Some(kind)
+    }
+
+    fn bounded_text(input: impl Read, limit: u64) -> Option<String> {
+        let mut text = String::new();
+        input.take(limit + 1).read_to_string(&mut text).ok()?;
+        (text.len() as u64 <= limit).then_some(text)
+    }
+
+    fn marker_value(input: impl Read) -> Option<String> {
+        let mut text = bounded_text(input, MAX_DMI_BYTES)?;
+        // sysfs emits exactly one terminating newline. A present but empty
+        // optional field stays distinct from a missing field in the snapshot.
+        if text.pop()? != '\n' || !text.bytes().all(|b| (b' '..=b'~').contains(&b)) {
+            return None;
+        }
+        Some(text)
+    }
+
+    // Outer None means verification failed. Only genuine ENOENT may represent an
+    // absent platform-specific marker. classify() still requires the selected marker.
+    fn marker(directory: &File, mount: u64, name: &str) -> Option<Option<Marker>> {
+        let file = match open_child(directory, name, FILE_FLAGS) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Some(None),
+            Err(_) => return None,
+        };
+        let inode = trusted_inode(&file, mount, false)?;
+        let value = marker_value(file)?;
+        Some(Some(Marker { inode, value }))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn requires_the_root_sysfs_mount_and_trusted_dmi_objects() {
+            let sysfs_mount = |contents: &str, id| pinned_mount(contents, id, "/sys", "sysfs");
+            let row = "42 1 0:14 / /sys rw,nosuid,nodev - sysfs sysfs rw";
+            assert!(sysfs_mount(row, 42));
+            assert!(!sysfs_mount(row, 1));
+            for invalid in [
+                row.replace(" / /sys ", " /devices /sys "),
+                row.replace(" /sys ", " /sys/devices "),
+                row.replace("- sysfs", "- tmpfs"),
+                row.replace(" - ", " "),
+                format!("{row}\n{row}"),
+            ] {
+                assert!(!sysfs_mount(&invalid, 42));
+            }
+            let dir = libc::S_IFDIR | 0o755;
+            let file = libc::S_IFREG | 0o444;
+            assert!(trusted_metadata(dir, 0, 0, true));
+            assert!(trusted_metadata(file, 0, 0, false));
+            assert!(!trusted_metadata(dir | 0o020, 0, 0, true));
+            assert!(!trusted_metadata(file | 0o002, 0, 0, false));
+            assert!(!trusted_metadata(file | 0o200, 0, 0, false));
+            assert!(!trusted_metadata(file, 1000, 0, false));
+            assert!(!trusted_metadata(file, 0, 1000, false));
+            assert!(!trusted_metadata(libc::S_IFLNK | 0o777, 0, 0, false));
+            assert!(!trusted_metadata(dir, 0, 0, false));
+        }
+
+        #[test]
+        fn only_bounded_single_line_markers_are_admitted() {
+            assert_eq!(
+                marker_value(b"Amazon EC2\n".as_slice()).as_deref(),
+                Some("Amazon EC2")
+            );
+            assert_eq!(marker_value(b"\n".as_slice()).as_deref(), Some(""));
+            for malformed in [
+                b"bad".as_slice(),
+                b"bad\n\n",
+                b"foo\0bar\n",
+                b"\xff\n",
+                b"\r\n",
+                b"",
+            ] {
+                assert!(marker_value(malformed).is_none());
+            }
+            let limit = MAX_DMI_BYTES as usize;
+            let full = format!("{}\n", "x".repeat(limit - 1));
+            let oversized = format!("{}\n", "x".repeat(limit));
+            assert!(marker_value(full.as_bytes()).is_some());
+            assert!(marker_value(oversized.as_bytes()).is_none());
+        }
+
+        #[test]
+        fn same_cloud_does_not_hide_changed_board_or_missing_mount_evidence() {
+            let pin = CloudPin {
+                cloud: Cloud::Aws,
+                hostname: "fixture".to_owned(),
+                mount: 42,
+                directories: [1, 2, 3, 4, 5],
+                vendor: Marker {
+                    inode: 6,
+                    value: "Amazon EC2".to_owned(),
+                },
+                chassis: None,
+                board: Some(Marker {
+                    inode: 7,
+                    value: "i-0123456789abcdef0".to_owned(),
+                }),
+            };
+            pin.verify_snapshot(Some(pin.clone())).unwrap();
+            let mut renamed = pin.clone();
+            renamed.hostname = "renamed-fixture".to_owned();
+            assert_eq!(
+                pin.verify_snapshot(Some(renamed)).unwrap_err().code,
+                "local_hostname_changed"
+            );
+            let mut board = pin.clone();
+            board.board.as_mut().unwrap().value = "i-0123456789abcdef1".to_owned();
+            let mut directory = pin.clone();
+            directory.directories[1] = 88;
+            let mut mount = pin.clone();
+            mount.mount = 99;
+            let mut absent = pin.clone();
+            absent.board = None;
+            for observed in [
+                None,
+                Some(board),
+                Some(directory),
+                Some(mount),
+                Some(absent),
+            ] {
+                let error = pin.verify_snapshot(observed).unwrap_err();
+                assert_eq!(error.code, "cloud_identity_changed");
+                assert_eq!(
+                    error.message,
+                    "the captured cloud identity could no longer be verified"
+                );
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, AtomicUsize};
 
     static TEST_REPORT_ID: AtomicU64 = AtomicU64::new(0);
+
+    fn host_client() -> DnsQueryClient {
+        DnsQueryClient {
+            listener_kind: DnsListenerKind::Host,
+            socket: DnsClientSocket {
+                protocol: SocketProtocol::Udp,
+                peer: "127.0.0.1:42000".parse().unwrap(),
+                listener: "127.0.0.1:53".parse().unwrap(),
+            },
+        }
+    }
+
+    #[test]
+    fn host_name_must_be_unambiguous_and_not_overlap_any_network_policy() {
+        let policy = test_user_wildcard_hostname_policy();
+        assert_eq!(
+            checked_local_name("Fixture-01", &policy).unwrap(),
+            "fixture-01"
+        );
+        assert_eq!(
+            checked_local_name("fixture.example", &policy).unwrap(),
+            "fixture.example"
+        );
+        for invalid in [
+            "",
+            "012",
+            "0x7f000001",
+            "127.1",
+            "host_name",
+            "foo.",
+            "bad\nname",
+            "-bad",
+            "bad-",
+        ] {
+            let error = checked_local_name(invalid, &policy).unwrap_err();
+            assert_eq!(error.code, "local_hostname_unverified");
+        }
+        for value in [
+            "github.com",
+            "auth.docker.io",
+            "a.actions.githubusercontent.com",
+            "prod.githubapp.com",
+            "productionresultssa8.blob.core.windows.net",
+        ] {
+            let error = checked_local_name(value, &policy).unwrap_err();
+            assert_eq!(error.code, "local_hostname_conflict");
+            assert!(!error.message.contains(value));
+        }
+        let mut exact = policy;
+        let mut entry = exact.exact[0].clone();
+        entry.hostname = "fixture-local".into();
+        exact.exact.push(entry);
+        exact.exact.sort_by(|a, b| a.hostname.cmp(&b.hostname));
+        assert_eq!(
+            checked_local_name("fixture-local", &exact)
+                .unwrap_err()
+                .code,
+            "local_hostname_conflict"
+        );
+    }
+
+    #[test]
+    fn only_exact_host_queries_get_loopback_and_no_answers_escape_into_evidence_or_policy() {
+        for scope in [
+            DnsEvidenceScope::ProtectedHostAudit,
+            DnsEvidenceScope::ProtectedHostBlock,
+        ] {
+            let (mut recorder, path) = test_recorder(scope, None);
+            recorder.local_name = "fixture-local".into();
+            for ty in [1, 28] {
+                let mut request = query("Fixture-Local", ty);
+                request[..2].copy_from_slice(&[0x12, 0x34]);
+                request[2..4].copy_from_slice(&0x0100_u16.to_be_bytes());
+                for protocol in [SocketProtocol::Tcp, SocketProtocol::Udp] {
+                    let mut client = host_client();
+                    client.socket.protocol = protocol;
+                    let DnsQueryDispatch::Local(Some(reply)) = query_for_upstream(
+                        &recorder,
+                        &request,
+                        parse_dns_question(&request).as_ref(),
+                        Some(client),
+                    )
+                    .unwrap() else {
+                        panic!("host query did not terminate locally")
+                    };
+                    assert_eq!(&reply[..2], &request[..2]);
+                    assert_eq!(&reply[12..request.len()], &request[12..]);
+                    assert_eq!(reply[3] & 0x0f, 0);
+                    let records = parse_complete_dns_response(&reply, "fixture-local", ty).unwrap();
+                    assert!(records.aliases.is_empty());
+                    if ty == 1 {
+                        assert_eq!(records.addresses.len(), 1);
+                        assert_eq!(
+                            records.addresses[0].address,
+                            IpAddr::V4(Ipv4Addr::new(127, 0, 1, 1))
+                        );
+                        assert_eq!(records.addresses[0].ttl_seconds, 0);
+                    } else {
+                        assert!(records.addresses.is_empty());
+                    }
+                }
+            }
+            assert!(recorder.state.lock().unwrap().retained.is_empty());
+            assert_eq!(
+                *recorder.cname_authorizations.lock().unwrap(),
+                CnameAuthorizationState::default()
+            );
+            assert!(!path.exists());
+            recorder.refresh_report().unwrap();
+            assert!(!fs::read_to_string(&path).unwrap().contains("fixture-local"));
+            fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn malformed_nonhost_and_fully_qualified_local_queries_never_forward_or_become_observations() {
+        for scope in [
+            DnsEvidenceScope::ProtectedHostAudit,
+            DnsEvidenceScope::ProtectedHostBlock,
+        ] {
+            let (mut recorder, path) = test_recorder(scope, None);
+            recorder.local_name = "fixture-local".into();
+            let mut docker = host_client();
+            docker.listener_kind = DnsListenerKind::Docker;
+            let mut external = host_client();
+            external.socket.peer = "192.0.2.21:12345".parse().unwrap();
+            let valid = query("fixture-local", 1);
+            let mut wrong_class = valid.clone();
+            *wrong_class.last_mut().unwrap() = 3;
+            let mut extra = valid.clone();
+            extra.push(0);
+            let mut two = valid.clone();
+            two[5] = 2;
+            let mut malformed = valid.clone();
+            malformed.truncate(malformed.len() - 2);
+            let mut response = valid.clone();
+            response[2] = 0x80;
+            for (packet, client) in [
+                (valid.clone(), Some(docker)),
+                (valid.clone(), Some(external)),
+                (valid, None),
+                (wrong_class, Some(host_client())),
+                (two, Some(host_client())),
+                (extra, Some(host_client())),
+                (response, Some(host_client())),
+                (malformed, Some(host_client())),
+                (query("fixture-local", 16), Some(host_client())),
+            ] {
+                let result = query_for_upstream(
+                    &recorder,
+                    &packet,
+                    parse_dns_question(&packet).as_ref(),
+                    client,
+                )
+                .unwrap();
+                assert!(matches!(
+                    result,
+                    DnsQueryDispatch::Local(None) | DnsQueryDispatch::Local(Some(_))
+                ));
+                if let DnsQueryDispatch::Local(Some(reply)) = result {
+                    assert_eq!(reply[3] & 0x0f, 5);
+                }
+            }
+            let question = query("fixture-local.example", 1);
+            let result = query_for_upstream(
+                &recorder,
+                &question,
+                parse_dns_question(&question).as_ref(),
+                Some(host_client()),
+            )
+            .unwrap();
+            if scope.is_block() {
+                assert!(matches!(result, DnsQueryDispatch::Refused(_)));
+            } else {
+                assert!(matches!(result, DnsQueryDispatch::Forward(_, _)));
+            }
+            recorder.local_name = "fixture-local.example".into();
+            let DnsQueryDispatch::Local(Some(reply)) = query_for_upstream(
+                &recorder,
+                &question,
+                parse_dns_question(&question).as_ref(),
+                Some(host_client()),
+            )
+            .unwrap() else {
+                panic!("qualified host name must never be forwarded")
+            };
+            assert_eq!(reply[3] & 0x0f, 5);
+            assert!(recorder.state.lock().unwrap().retained.is_empty());
+            assert!(!path.exists());
+        }
+    }
+
+    #[test]
+    fn reserved_local_aliases_are_rejected_before_materialization_and_reporting() {
+        let packet =
+            response_with_cname_and_address("github.com", "fixture-local", 60, 30, &[192, 0, 2, 1]);
+        assert!(matches!(
+            protect_local_name(packet.clone(), "fixture-local", "github.com", 1),
+            Err(PrehydrationQueryError::Fatal(_))
+        ));
+        let good = response_with_address("github.com", 1, 30, &[192, 0, 2, 1]);
+        assert_eq!(
+            protect_local_name(good.clone(), "fixture-local", "github.com", 1).unwrap(),
+            good
+        );
+        for scope in [
+            DnsEvidenceScope::ProtectedHostAudit,
+            DnsEvidenceScope::ProtectedHostBlock,
+        ] {
+            let (mut recorder, path) = test_recorder(scope, None);
+            recorder.local_name = "fixture-local".into();
+            assert_eq!(
+                recorder.record_response("github.com", 1, &packet, None),
+                DnsResponseDisposition::RetryableFailure
+            );
+            assert_eq!(
+                *recorder.cname_authorizations.lock().unwrap(),
+                CnameAuthorizationState::default()
+            );
+            assert!(recorder.state.lock().unwrap().retained.is_empty());
+            assert!(!path.exists());
+        }
+    }
+
+    #[test]
+    fn cloud_dns_checks_only_the_selected_resolver_and_never_prints_answers() {
+        for cloud in [Cloud::Aws, Cloud::Azure] {
+            let mut seen = Vec::new();
+            let mut journal = Vec::new();
+            verify_cloud_dns_with(
+                cloud,
+                &test_hostname_policy(true),
+                |selected, name, kind| {
+                    assert_eq!((name, kind), (CLOUD_DNS_PROBE_HOST, 1));
+                    seen.push(selected);
+                    if seen.len() == 1 {
+                        return Err(PrehydrationQueryError::Transient);
+                    }
+                    Ok(response_with_address(name, kind, 60, &[192, 0, 2, 1]))
+                },
+                &mut journal,
+            )
+            .unwrap();
+            assert_eq!(seen, [cloud, cloud]);
+            let record: Value = serde_json::from_slice(&journal).unwrap();
+            assert_eq!(
+                record,
+                serde_json::json!({"fence_cloud": {"cloud": cloud, "dns_probe":"pass"}})
+            );
+        }
+    }
+
+    #[test]
+    fn cloud_dns_disallows_endpoint_fallback_or_untrusted_evidence() {
+        let policy = test_hostname_policy(false);
+        let good = response_with_address(CLOUD_DNS_PROBE_HOST, 1, 30, &[192, 0, 2, 1]);
+        let mut malformed = good.clone();
+        malformed[3] |= 3;
+        for packet in [
+            vec![],
+            malformed,
+            response_with_address("api.github.com", 1, 30, &[192, 0, 2, 1]),
+            response_with_address(CLOUD_DNS_PROBE_HOST, 1, 30, &[169, 254, 169, 254]),
+            response_with_address(CLOUD_DNS_PROBE_HOST, 1, 30, &[169, 254, 169, 253]),
+        ] {
+            let mut attempts = 0;
+            let mut journal = Vec::new();
+            let err = verify_cloud_dns_with(
+                Cloud::Aws,
+                &policy,
+                |cloud, _, _| {
+                    assert_eq!(cloud, Cloud::Aws);
+                    attempts += 1;
+                    Ok(if attempts == 1 {
+                        packet.clone()
+                    } else {
+                        good.clone()
+                    })
+                },
+                &mut journal,
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "cloud_dns_unavailable");
+            assert_eq!(attempts, 1);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&journal).unwrap(),
+                serde_json::json!({"fence_cloud": {"cloud":"aws","dns_probe":"unavailable"}})
+            );
+        }
+        let mut attempts = 0;
+        let err = verify_cloud_dns_with(
+            Cloud::Azure,
+            &policy,
+            |cloud, _, _| {
+                assert_eq!(cloud, Cloud::Azure);
+                attempts += 1;
+                Err(PrehydrationQueryError::Transient)
+            },
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "cloud_dns_unavailable");
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn aws_reserved_answers_never_publish_transport_or_auth_grants() {
+        for scope in [
+            DnsEvidenceScope::ProtectedHostBlock,
+            DnsEvidenceScope::ProtectedHostAudit,
+        ] {
+            let (mut recorder, _) = test_recorder(scope, None);
+            recorder.cloud = Cloud::Aws;
+            for bytes in [
+                [169, 254, 169, 254],
+                [169, 254, 169, 253],
+                [168, 63, 129, 16],
+            ] {
+                let packet = response_with_address("github.com", 1, 60, &bytes);
+                let disposition = recorder.record_response("github.com", 1, &packet, None);
+                if scope.is_block() {
+                    assert!(matches!(
+                        disposition,
+                        DnsResponseDisposition::RetryableFailure
+                    ));
+                } else {
+                    assert!(matches!(
+                        disposition,
+                        DnsResponseDisposition::ForwardOriginal
+                    ));
+                }
+                let grants = recorder.cname_authorizations.lock().unwrap();
+                assert!(grants.audit_hostname_policy.is_empty());
+                assert!(grants.active.is_empty());
+            }
+            let report = recorder.evidence_from_state(&ObservationState::default(), "active");
+            assert_eq!(report.cloud, Cloud::Aws);
+            assert!(
+                !report
+                    .limitations
+                    .iter()
+                    .any(|s| s.contains("azure_instance_metadata"))
+            );
+        }
+    }
 
     fn test_recorder(
         scope: DnsEvidenceScope,
@@ -7528,6 +8578,8 @@ mod tests {
             TEST_REPORT_ID.fetch_add(1, Ordering::Relaxed)
         ));
         let recorder = ObservationRecorder {
+            cloud: Cloud::Azure,
+            local_name: String::new(),
             state: Arc::new(Mutex::new(ObservationState::default())),
             cname_authorizations: Arc::new(Mutex::new(CnameAuthorizationState::default())),
             report_write_failed: Arc::new(AtomicBool::new(false)),
@@ -10166,6 +11218,8 @@ mod tests {
     #[test]
     fn malformed_block_queries_do_not_consume_dynamic_authorizations() {
         let recorder = ObservationRecorder {
+            cloud: Cloud::Azure,
+            local_name: String::new(),
             state: Arc::new(Mutex::new(ObservationState::default())),
             cname_authorizations: Arc::new(Mutex::new(CnameAuthorizationState::default())),
             report_write_failed: Arc::new(AtomicBool::new(false)),
@@ -10362,6 +11416,7 @@ mod tests {
             ..ObservationState::default()
         };
         let evidence = evidence_from_state_and_authorizations(
+            Cloud::Azure,
             &state,
             "active",
             DnsEvidenceScope::ProtectedHostBlock,
@@ -10491,6 +11546,7 @@ mod tests {
         );
 
         let evidence = evidence_from_state_and_authorizations(
+            Cloud::Azure,
             &ObservationState {
                 results_storage_authorization_count: 4,
                 results_storage_request_rejections: 1,
@@ -11131,6 +12187,7 @@ mod tests {
         ));
         assert!(authorizations.bounded_githubapp_suffix_truncated);
         let evidence = evidence_from_state_and_authorizations(
+            Cloud::Azure,
             &ObservationState::default(),
             "active",
             DnsEvidenceScope::ProtectedHostBlock,
@@ -11162,6 +12219,7 @@ mod tests {
         );
         let opt_out_policy = test_hostname_policy(true);
         let opt_out_evidence = evidence_from_state_and_authorizations(
+            Cloud::Azure,
             &ObservationState::default(),
             "active",
             DnsEvidenceScope::ProtectedHostBlock,
@@ -11238,6 +12296,7 @@ mod tests {
             "user_wildcard_allowlist"
         );
         let evidence = evidence_from_state_and_authorizations(
+            Cloud::Azure,
             &ObservationState {
                 user_wildcard_request_rejections: 1,
                 ..ObservationState::default()
@@ -13911,7 +14970,12 @@ mod tests {
         );
 
         assert!(matches!(
-            query_fixed_upstream_for_prehydration_with_timeout("github.com", 1, Duration::ZERO),
+            query_fixed_upstream_for_prehydration_with_timeout(
+                Cloud::Azure,
+                "github.com",
+                1,
+                Duration::ZERO
+            ),
             Err(PrehydrationQueryError::Transient)
         ));
         let deadline = Instant::now() + STARTUP_PREHYDRATION_TIMEOUT;
@@ -14294,7 +15358,7 @@ mod tests {
         );
         assert!(
             scope
-                .limitations(true, false, false)
+                .limitations(Cloud::Azure, true, false, false)
                 .contains(&"container_control_remains_available_to_later_workflow_code")
         );
     }
@@ -14735,6 +15799,8 @@ mod tests {
         let root = Path::new("target/tmp/dns-mediator-report-write-failure");
         let _ = fs::remove_dir_all(root);
         let recorder = ObservationRecorder {
+            cloud: Cloud::Azure,
+            local_name: String::new(),
             state: Arc::new(Mutex::new(ObservationState::default())),
             cname_authorizations: Arc::new(Mutex::new(CnameAuthorizationState::default())),
             report_write_failed: Arc::new(AtomicBool::new(false)),

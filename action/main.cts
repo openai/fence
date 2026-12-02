@@ -19,6 +19,7 @@ const {
   readReady,
   readLauncherIntegrity,
   runtimePaths,
+  reviewedCloud,
   socketFailureDiagnostic,
   validateBundle,
   validatedActionRuntimeSnapshot,
@@ -30,6 +31,7 @@ const {
   validateReadOnlyActionMount,
   validateReady,
   validateReport,
+  validateDnsCloud,
   validateResidentUnitStatus,
 } = require("./lib.cts");
 
@@ -397,6 +399,44 @@ function emitServiceDiagnostics(unit: string, observation: string): void {
   log.info(observation);
 }
 
+const FINGERPRINT_PHASES = new Set([
+  "initial_host", "setup_host", "docker_dns", "sudo_verification", "container_availability",
+  "container_disable", "container_verification", "other",
+]);
+const FINGERPRINT_DETAILS = new Map<string, readonly string[]>([
+  ["host_identity", ["unverified"]],
+  ["trusted_executables", ["unverified"]],
+  ["runner_identity", ["unverified"]],
+  ["docker", ["availability", "query_failed", "workloads_present"]],
+  ["runner_groups", ["unverified", "missing_required", "unreviewed"]],
+  ["runner_access", [
+    "unverified", "control_mismatch", "identity_changed", "permission_mismatch",
+    "unexpected_stderr", "unexpected_stdout", "unexpected_exit",
+  ]],
+  ["sudo_policy", ["capture", "grant", "syntax", "changed"]],
+  ["control_sockets", ["unverified"]],
+  ["other", ["unverified"]],
+]);
+
+function fingerprintFromJournal(output: string): string | undefined {
+  const record = compactJournalRecord(output, "fence_host_fingerprint");
+  if (!record || Object.keys(record).length !== 3) return undefined;
+  const { startup_check, fingerprint_check, fingerprint_detail } = record;
+  if (!FINGERPRINT_PHASES.has(startup_check) || !FINGERPRINT_DETAILS.get(fingerprint_check)?.includes(fingerprint_detail)) {
+    return undefined;
+  }
+  return `startup_check=${startup_check}; fingerprint_check=${fingerprint_check}; fingerprint_detail=${fingerprint_detail}`;
+}
+
+function cloudFromJournal(output: string, code: string): string | undefined {
+  const record = compactJournalRecord(output, "fence_cloud");
+  if (!record || Object.keys(record).length !== 2 || !reviewedCloud(record.cloud)) return undefined;
+  // Reject inconsistent claims. An unverified provider must never be attributed.
+  const expected = code === "cloud_dns_unavailable" ? "unavailable" : "pass";
+  if (record.dns_probe !== expected || code === "cloud_identity_unverified") return undefined;
+  return `cloud=${record.cloud}; dns_probe=${record.dns_probe}`;
+}
+
 function reportedStartupFailure(output: string): { code: string; reason: string } | undefined {
   const code = fenceErrorCodeFromJournal(output);
   let reason: string;
@@ -407,6 +447,25 @@ function reportedStartupFailure(output: string): { code: string; reason: string 
       break;
     case "unsupported_host_fingerprint":
       reason = "the runner did not meet the required host security checks";
+      detail = fingerprintFromJournal(output);
+      break;
+    case "cloud_identity_unverified":
+      reason = "the runner cloud could not be verified";
+      break;
+    case "cloud_dns_unavailable":
+      reason = "the reviewed cloud resolver failed the startup check";
+      break;
+    case "cloud_identity_changed":
+      reason = "the verified runner cloud changed during startup";
+      break;
+    case "local_hostname_unverified":
+      reason = "the kernel host name could not be verified";
+      break;
+    case "local_hostname_conflict":
+      reason = "the kernel host name overlaps the DNS policy";
+      break;
+    case "local_hostname_changed":
+      reason = "the kernel host name changed during startup";
       break;
     case "dns_proxy_bind_failed":
       reason = "a required DNS listener could not start";
@@ -465,6 +524,8 @@ function reportedStartupFailure(output: string): { code: string; reason: string 
       detail = `${detail ? `${detail}; ` : ""}socket_check=${socket.socket_check}; socket_detail=${socket.socket_detail}`;
     }
   }
+  const cloud = cloudFromJournal(output, code);
+  if (cloud) detail = detail ? `${detail}; ${cloud}` : cloud;
   return { code, reason: `${reason}${detail ? `: ${detail}` : ""} (${code})` };
 }
 
@@ -826,7 +887,7 @@ function appendState(name: string, value: string): void {
   fs.appendFileSync(state, `${name}=${value}\n`, { encoding: "utf8" });
 }
 
-function waitForReady(paths: { ready: string; report: string; unit: string }): any {
+function waitForReady(paths: { ready: string; report: string; dnsReport: string; unit: string }): any {
   const deadline = Date.now() + READY_TIMEOUT_MS;
   log.debugGroup("Fence debug: readiness", [
     `timeout_ms=${READY_TIMEOUT_MS}`,
@@ -842,6 +903,8 @@ function waitForReady(paths: { ready: string; report: string; unit: string }): a
       );
       const ready = readReady(paths.ready);
       validateReady(ready, report);
+      // DNS health can advance independently. Only the immutable cloud is needed here.
+      validateDnsCloud(readJsonBounded(paths.dnsReport, MAX_REPORT_BYTES, "Fence DNS report"), report);
       const service = capture("/usr/bin/systemctl", [
         "show",
         paths.unit,
@@ -932,6 +995,7 @@ function main(): void {
   launchResidentService(paths);
   const report = waitForReady(paths);
   readinessObserved = true;
+  log.info(`Fence platform: cloud=${report.cloud}; dns_probe=pass`);
   log.ready(report);
 }
 
