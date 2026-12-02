@@ -75,7 +75,7 @@ On Ubuntu 26.04, the system manager can hold several listeners for the same sock
 
 When the Ubuntu ACPI event socket is present, Fence verifies its two owners, `systemd` and `acpid`. Both block modes deny the workflow access to the socket. Audit preserves access. A change to either owner fails verification.
 
-On supported runners, Fence accepts normal Ubuntu UUID service activation (for example, by `az version`) in audit and block modes. Incomplete socket observations or unexpected owners still fail the job. For startup inventory failures, [troubleshooting](docs/troubleshooting.md) explains the fixed listener, rule, binding and owner labels Fence can report.
+On supported runners, Fence accepts normal Ubuntu UUID service activation (for example, by `az version`) in audit and block modes. Fence checks socket access in batches to reduce the work on busy runners. Incomplete checks or unexpected owners still fail the job. The [troubleshooting guide](docs/troubleshooting.md#incomplete-socket-inventory) explains how to distinguish a timeout from a failed ownership check at startup or during the job.
 
 ## GitHub Artifacts And Pages 📦
 

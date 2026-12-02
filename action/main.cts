@@ -221,13 +221,17 @@ function localControlDiagnosticFromJournal(output: string, expectedStatus?: stri
   for (const line of output.split(/\r?\n/).reverse()) {
     if (line.length === 0 || line.length > 4096) continue;
     try {
-      const record = JSON.parse(line)?.fence_local_control;
+      const document = JSON.parse(line);
+      const record = document?.fence_local_control;
       const diagnostic = localControlScanDiagnostic(record);
       if (!diagnostic || diagnostic.status === "stable" ||
         (expectedStatus !== undefined && diagnostic.status !== expectedStatus)) continue;
       const summary = `status=${diagnostic.status}; attempts=${diagnostic.attempts}; ` +
         `unavailable=${diagnostic.unavailable_inputs.join(",") || "none"}; ` +
         `bounds=${diagnostic.bounds_exceeded.join(",") || "none"}`;
+      if (diagnostic.socket_probe_failure && JSON.stringify(document) === line) {
+        return `${summary}; socket_probe_failure=${diagnostic.socket_probe_failure}`;
+      }
       const { startup_check, ownership_detail } = record;
       if (
         diagnostic.status === "unavailable" && diagnostic.unavailable_inputs.length === 1 &&

@@ -1157,6 +1157,19 @@ expected_action_entries = {
         "mode": "audit",
         "invocation_id": "action-snapd-audit",
     },
+    "cpu-pressure-block": {
+        "lifecycle": "standard",
+        "pressure": "true",
+        "mode": "block",
+        "invocation_id": "action-cpu-pressure-block",
+        "container_policy": "disable",
+    },
+    "cpu-pressure-audit": {
+        "lifecycle": "audit",
+        "pressure": "true",
+        "mode": "audit",
+        "invocation_id": "action-cpu-pressure-audit",
+    },
 }
 require(
     [scenario for scenario, _ in action_entries] == list(expected_action_entries),
@@ -1184,11 +1197,13 @@ expected_action_steps = {
         "verify snapd owners in the saved observation",
         "classify bundled Action host compatibility",
         "require bundled Action activation",
+        "start bounded CPU pressure before activation",
         "activate bundled Fence agent",
         "exercise Azure CLI and UUID service activation",
         "create bounded GitHub artifact fixture",
         "upload bounded GitHub artifact under Fence",
         "verify Action lifecycle",
+        "verify two resident checks under CPU pressure",
         "verify snapd ownership across resident checks",
     ],
     "zero-input": [
@@ -1359,6 +1374,17 @@ for job_name, job in action_job_blocks.items():
         f"Action acceptance {job_name} activation guard must fail closed",
     )
 
+require_step_contract(
+    action_job_blocks["action"], "start bounded CPU pressure before activation", ["id", "if", "run"],
+    {"id": "pressure", "if": "matrix.scenario.pressure", "run": "script/test-socket-pressure start"},
+    "Action acceptance CPU pressure startup",
+)
+require_step_contract(
+    action_job_blocks["action"], "verify two resident checks under CPU pressure", ["if", "run"],
+    {"if": "${{ always() && steps.pressure.outcome == 'success' }}",
+     "run": 'script/test-socket-pressure verify "${{ matrix.scenario.mode }}"'},
+    "Action acceptance CPU pressure verification and cleanup",
+)
 action_lifecycle = require_step_contract(
     action_job_blocks["action"],
     "verify Action lifecycle",

@@ -328,6 +328,19 @@ pub struct LocalControlObservation {
     pub interval_milliseconds: u64,
     pub limits: LocalControlLimits,
     pub snapshot: LocalControlSnapshot,
+    #[serde(skip)]
+    socket_probe_failure: Option<SocketProbeFailure>,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SocketProbeFailure {
+    ProbeTimeout,
+    ScanDeadline,
+    Launch,
+    InvalidResult,
+    IdentityUnavailable,
+    IdentityChanged,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize)]
@@ -336,6 +349,8 @@ pub(crate) struct LocalControlScanDiagnostic {
     attempts: u32,
     unavailable_inputs: Vec<UnavailableReason>,
     bounds_exceeded: Vec<BoundReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    socket_probe_failure: Option<SocketProbeFailure>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -379,12 +394,20 @@ impl LocalControlObservation {
         Ok(())
     }
 
-    fn diagnostic(&self) -> LocalControlScanDiagnostic {
+    pub(crate) fn diagnostic(&self) -> LocalControlScanDiagnostic {
+        let inputs = &self.snapshot.unavailable_inputs;
         LocalControlScanDiagnostic {
             status: self.status,
             attempts: self.attempts,
-            unavailable_inputs: self.snapshot.unavailable_inputs.clone(),
+            unavailable_inputs: inputs.clone(),
             bounds_exceeded: self.snapshot.bounds_exceeded.clone(),
+            socket_probe_failure: self.socket_probe_failure.filter(|_| {
+                matches!(
+                    self.status,
+                    ObservationStatus::Unavailable | ObservationStatus::Unstable
+                ) && inputs.contains(&UnavailableReason::UnixReachability)
+                    && inputs.contains(&UnavailableReason::SocketOwnership)
+            }),
         }
     }
 
@@ -415,67 +438,18 @@ pub enum FilesystemSocketIdentity {
     Unavailable,
 }
 
-pub trait UnixSocketAccess {
-    fn inspect(&self, path: &OsStr) -> FilesystemSocketAccess;
+pub(crate) trait UnixSocketAccess {
+    fn identity(&self, path: &OsStr) -> FilesystemSocketIdentity;
 
-    fn identity(&self, path: &OsStr) -> FilesystemSocketIdentity {
-        match self.inspect(path) {
-            FilesystemSocketAccess::Reachable { owner_uid }
-            | FilesystemSocketAccess::Unreachable { owner_uid } => {
-                FilesystemSocketIdentity::Present { owner_uid }
-            }
-            FilesystemSocketAccess::Absent => FilesystemSocketIdentity::Absent,
-            FilesystemSocketAccess::Unavailable => FilesystemSocketIdentity::Unavailable,
-        }
-    }
-}
+    fn inspect_batch(
+        &self,
+        paths: &[(&OsStr, FilesystemSocketIdentity)],
+    ) -> Vec<FilesystemSocketAccess>;
 
-pub struct SystemUnixSocketAccess<Probe> {
-    runner_writable: Probe,
-}
+    fn reset_probe_failure(&self) {}
 
-impl<Probe> SystemUnixSocketAccess<Probe> {
-    pub fn new(runner_writable: Probe) -> Self {
-        Self { runner_writable }
-    }
-}
-
-impl<Probe> UnixSocketAccess for SystemUnixSocketAccess<Probe>
-where
-    Probe: Fn(&OsStr) -> Option<bool>,
-{
-    fn inspect(&self, path: &OsStr) -> FilesystemSocketAccess {
-        let owner_uid = match self.identity(path) {
-            FilesystemSocketIdentity::Present { owner_uid } => owner_uid,
-            FilesystemSocketIdentity::Absent => return FilesystemSocketAccess::Absent,
-            FilesystemSocketIdentity::Unavailable => {
-                return FilesystemSocketAccess::Unavailable;
-            }
-        };
-        match (self.runner_writable)(path) {
-            Some(true) => FilesystemSocketAccess::Reachable { owner_uid },
-            Some(false) => FilesystemSocketAccess::Unreachable { owner_uid },
-            None => FilesystemSocketAccess::Unavailable,
-        }
-    }
-
-    fn identity(&self, path: &OsStr) -> FilesystemSocketIdentity {
-        if !Path::new(path).is_absolute() {
-            return FilesystemSocketIdentity::Unavailable;
-        }
-        let metadata = match fs::symlink_metadata(Path::new(path)) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                return FilesystemSocketIdentity::Absent;
-            }
-            Err(_) => return FilesystemSocketIdentity::Unavailable,
-        };
-        if !metadata.file_type().is_socket() {
-            return FilesystemSocketIdentity::Unavailable;
-        }
-        FilesystemSocketIdentity::Present {
-            owner_uid: metadata.uid(),
-        }
+    fn first_probe_failure(&self) -> Option<SocketProbeFailure> {
+        None
     }
 }
 
@@ -1644,6 +1618,7 @@ pub(crate) fn observe_local_control_inventory(
         },
         || thread::sleep(Duration::from_millis(STABILITY_INTERVAL_MILLISECONDS)),
         retry,
+        socket_access,
     );
     if ubuntu26
         && verify_complete_local_control_observation(&observed).is_ok()
@@ -2054,6 +2029,7 @@ fn observe_local_control_with<C, S>(
     mut capture: C,
     mut sleep: S,
     retry: MissingOwnerRetry<'_>,
+    socket_access: &dyn UnixSocketAccess,
 ) -> LocalControlObservation
 where
     C: FnMut() -> PrivateSnapshot,
@@ -2061,6 +2037,8 @@ where
 {
     let mut last = PrivateSnapshot::unavailable(UnavailableReason::Proc);
     for attempt in 1..=STABILITY_ATTEMPTS {
+        // Keep the first failure in this pair only. Recovered attempts are unrelated.
+        socket_access.reset_probe_failure();
         let first = capture();
         sleep();
         let second = capture();
@@ -2092,6 +2070,7 @@ where
                 interval_milliseconds: STABILITY_INTERVAL_MILLISECONDS,
                 limits: LocalControlLimits::reviewed(),
                 snapshot,
+                socket_probe_failure: socket_access.first_probe_failure(),
             };
         }
     }
@@ -2102,6 +2081,7 @@ where
         interval_milliseconds: STABILITY_INTERVAL_MILLISECONDS,
         limits: LocalControlLimits::reviewed(),
         snapshot: public_snapshot(last),
+        socket_probe_failure: socket_access.first_probe_failure(),
     }
 }
 
@@ -2199,6 +2179,7 @@ fn collect_private_snapshot(
     let mut acpi_unreachable = false;
     let mut manager_unreachable = None;
     let mut filesystem_probe_candidates = 0_usize;
+    let mut filesystem = Vec::new();
     for row in unix {
         let (owners, owners_truncated) = bounded_owners(&scan.owners, row.inode, &mut bounds);
         let owner_enumeration_complete = socket_owner_enumeration_complete(
@@ -2266,7 +2247,20 @@ fn collect_private_snapshot(
         if !reserve_filesystem_probe(&mut filesystem_probe_candidates, &mut bounds) {
             continue;
         }
-        let access = socket_access.inspect(row.raw_name.as_os_str());
+        filesystem.push((row, owners, ownership_complete, identity, acpi, manager));
+    }
+    let paths: Vec<_> = filesystem
+        .iter()
+        .map(|(row, _, _, identity, _, _)| (row.raw_name.as_os_str(), *identity))
+        .collect();
+    let access = socket_access.inspect_batch(&paths);
+    if access.len() != paths.len() {
+        unresolved_unix_listener_count = unresolved_unix_listener_count.saturating_add(1);
+    }
+    for ((row, owners, ownership_complete, identity, acpi, manager), access) in
+        filesystem.into_iter().zip(access)
+    {
+        let retained = acpi || manager;
         if retained {
             if identity != (FilesystemSocketIdentity::Present { owner_uid: 0 })
                 || !matches!(
@@ -2308,10 +2302,8 @@ fn collect_private_snapshot(
                 });
             }
             (_, FilesystemSocketAccess::Unreachable { .. } | FilesystemSocketAccess::Absent) => {
-                if root_control_candidate {
-                    inaccessible_root_filesystem_listener_count =
-                        inaccessible_root_filesystem_listener_count.saturating_add(1);
-                }
+                inaccessible_root_filesystem_listener_count =
+                    inaccessible_root_filesystem_listener_count.saturating_add(1);
                 excluded_unix_listeners.push(excluded_unix_listener(
                     &row,
                     owners,
@@ -2321,7 +2313,7 @@ fn collect_private_snapshot(
                     } else {
                         ExcludedAccessState::Unreachable
                     },
-                    root_control_candidate,
+                    true,
                 ));
             }
             (_, FilesystemSocketAccess::Unavailable) => {
@@ -2331,7 +2323,7 @@ fn collect_private_snapshot(
                     owners,
                     ownership_complete,
                     ExcludedAccessState::Unavailable,
-                    root_control_candidate,
+                    true,
                 ));
                 break;
             }
@@ -4542,9 +4534,38 @@ mod tests {
     #[derive(Default)]
     struct TestSocketAccess {
         states: BTreeMap<Vec<u8>, FilesystemSocketAccess>,
+        failure: Cell<Option<SocketProbeFailure>>,
     }
 
     impl UnixSocketAccess for TestSocketAccess {
+        fn identity(&self, path: &OsStr) -> FilesystemSocketIdentity {
+            match self.inspect(path) {
+                FilesystemSocketAccess::Reachable { owner_uid }
+                | FilesystemSocketAccess::Unreachable { owner_uid } => {
+                    FilesystemSocketIdentity::Present { owner_uid }
+                }
+                FilesystemSocketAccess::Absent => FilesystemSocketIdentity::Absent,
+                FilesystemSocketAccess::Unavailable => FilesystemSocketIdentity::Unavailable,
+            }
+        }
+
+        fn inspect_batch(
+            &self,
+            paths: &[(&OsStr, FilesystemSocketIdentity)],
+        ) -> Vec<FilesystemSocketAccess> {
+            paths.iter().map(|(path, _)| self.inspect(path)).collect()
+        }
+
+        fn reset_probe_failure(&self) {
+            self.failure.set(None);
+        }
+
+        fn first_probe_failure(&self) -> Option<SocketProbeFailure> {
+            self.failure.get()
+        }
+    }
+
+    impl TestSocketAccess {
         fn inspect(&self, path: &OsStr) -> FilesystemSocketAccess {
             self.states
                 .get(path.as_bytes())
@@ -4878,6 +4899,7 @@ mod tests {
             attempts: 1,
             interval_milliseconds: 50,
             limits: LocalControlLimits::reviewed(),
+            socket_probe_failure: None,
             snapshot: LocalControlSnapshot {
                 ubuntu26: false,
                 endpoint_pins: BTreeMap::new(),
@@ -5193,6 +5215,7 @@ mod tests {
         ] {
             let sockets = TestSocketAccess {
                 states: BTreeMap::from([(acpi::PATH.as_bytes().to_vec(), access)]),
+                ..TestSocketAccess::default()
             };
             let sample =
                 collect_private_snapshot(&root.0, &sockets, &NoCurrentFenceOwner, false, |_, _| {
@@ -6364,7 +6387,12 @@ mod tests {
         retry: MissingOwnerRetry<'_>,
     ) -> LocalControlObservation {
         let mut samples = samples.into_iter();
-        let observed = observe_local_control_with(|| samples.next().unwrap(), || {}, retry);
+        let observed = observe_local_control_with(
+            || samples.next().unwrap(),
+            || {},
+            retry,
+            &TestSocketAccess::default(),
+        );
         assert!(samples.next().is_none(), "unused inventory retry samples");
         observed
     }
@@ -6747,6 +6775,72 @@ mod tests {
     }
 
     #[test]
+    fn startup_and_resident_report_only_the_first_probe_failure_in_the_rejected_pair() {
+        let access = TestSocketAccess::default();
+        let mut unresolved = empty_private();
+        unresolved.unresolved_unix_listener_count = 1;
+        let mut samples = [
+            (unresolved.clone(), Some(SocketProbeFailure::Launch)),
+            (empty_private(), None),
+            (unresolved.clone(), Some(SocketProbeFailure::ProbeTimeout)),
+            (unresolved, Some(SocketProbeFailure::ScanDeadline)),
+        ]
+        .into_iter();
+        let observed = observe_local_control_with(
+            || {
+                let (sample, reason) = samples.next().unwrap();
+                access.failure.set(access.failure.get().or(reason));
+                sample
+            },
+            || {},
+            MissingOwnerRetry::Never,
+            &access,
+        );
+        let journal = local_control_failure_diagnostic(
+            &observed,
+            MissingOwnerRetry::Never,
+            Some(StartupCheck::FinalReadiness),
+        )
+        .unwrap();
+        let mut first = None;
+        let error = observed
+            .verify_resident_baseline(&mut public_snapshot(empty_private()), &mut first)
+            .unwrap_err();
+        assert_eq!(error.code, "local_control_inventory_unavailable");
+        let finding = (error.code, error.message);
+        let container_error = crate::lockdown::LockdownError::from_failed_scan(error, &observed);
+        let mut container_scan = None;
+        assert_eq!(
+            container_error
+                .clone()
+                .retain_failed_scan(&mut container_scan),
+            Some(finding)
+        );
+        assert_eq!(container_scan, first);
+        assert!(
+            container_error
+                .retain_failed_scan(&mut container_scan)
+                .is_none()
+        );
+        assert_eq!(
+            serde_json::to_value(first).unwrap(),
+            journal["fence_local_control"]
+        );
+        assert_eq!(
+            journal,
+            serde_json::json!({"fence_local_control": {
+                "status": "unavailable", "attempts": 2, "bounds_exceeded": [],
+                "unavailable_inputs": ["socket_ownership", "unix_reachability"],
+                "socket_probe_failure": "probe_timeout",
+            }})
+        );
+        let recovered =
+            observe_local_control_with(empty_private, || {}, MissingOwnerRetry::Never, &access);
+        assert!(recovered.socket_probe_failure.is_none());
+        assert!(verify_complete_local_control_observation(&recovered).is_ok());
+    }
+
+    #[test]
     fn persistent_acquisition_failures_remain_unavailable() {
         let observed = observe_samples(std::iter::repeat_n(
             PrivateSnapshot::unavailable(UnavailableReason::ProcessFdScan),
@@ -6937,6 +7031,7 @@ mod tests {
             || samples.borrow_mut().next().unwrap(),
             || sleeps.set(sleeps.get() + 1),
             MissingOwnerRetry::Never,
+            &TestSocketAccess::default(),
         );
         assert_eq!(observation.status, ObservationStatus::Stable);
         assert_eq!(observation.attempts, 1);
@@ -7038,6 +7133,7 @@ mod tests {
                 },
                 || {},
                 MissingOwnerRetry::Never,
+                &TestSocketAccess::default(),
             );
             assert_eq!(observation.status, ObservationStatus::Unstable);
             assert!(!observation.stable);
@@ -7075,8 +7171,12 @@ mod tests {
             reachable.security_relevant_stability_key()
         );
         let accepted = public_snapshot(excluded);
-        let observation =
-            observe_local_control_with(|| reachable.clone(), || {}, MissingOwnerRetry::Never);
+        let observation = observe_local_control_with(
+            || reachable.clone(),
+            || {},
+            MissingOwnerRetry::Never,
+            &TestSocketAccess::default(),
+        );
         assert_eq!(observation.status, ObservationStatus::Stable);
         assert_eq!(
             verify_local_control_observation(&accepted, &observation)
@@ -7146,6 +7246,7 @@ mod tests {
                 b"/run/root-owned.sock".to_vec(),
                 FilesystemSocketAccess::Reachable { owner_uid: 0 },
             )]),
+            ..TestSocketAccess::default()
         };
         let private =
             collect_private_snapshot(&root.0, &access, &NoCurrentFenceOwner, false, |_, _| {
@@ -7233,24 +7334,6 @@ mod tests {
     }
 
     #[test]
-    fn relative_filesystem_socket_names_fail_without_running_the_probe() {
-        let probes = Cell::new(0_u32);
-        let access = SystemUnixSocketAccess::new(|_: &OsStr| -> Option<bool> {
-            probes.set(probes.get() + 1);
-            Some(true)
-        });
-        assert_eq!(
-            access.identity(OsStr::new("relative-control.sock")),
-            FilesystemSocketIdentity::Unavailable
-        );
-        assert_eq!(
-            access.inspect(OsStr::new("relative-control.sock")),
-            FilesystemSocketAccess::Unavailable
-        );
-        assert_eq!(probes.get(), 0);
-    }
-
-    #[test]
     fn filesystem_reachability_probes_have_a_fixed_fail_closed_bound() {
         let mut probes = 0_usize;
         let mut bounds = BTreeSet::new();
@@ -7313,6 +7396,7 @@ mod tests {
             },
             || {},
             MissingOwnerRetry::Never,
+            &access,
         );
         assert_eq!(observation.status, ObservationStatus::Unavailable);
         assert!(observation.stable);

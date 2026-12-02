@@ -21,14 +21,13 @@ use crate::lifecycle::{
 };
 use crate::local_control::{
     CurrentFenceOwner, LocalControlObservation, LocalControlScanDiagnostic, LocalControlSnapshot,
-    MissingOwnerRetry, NoCurrentFenceOwner, OBSERVATION_TIMEOUT, PinnedCurrentFenceOwner,
-    SOCKET_PROBE_TIMEOUT, SocketFailure, StartupCheck, SystemUnixSocketAccess,
-    accepted_local_control_snapshot, observe_local_control_inventory,
+    MissingOwnerRetry, NoCurrentFenceOwner, PinnedCurrentFenceOwner, SOCKET_PROBE_TIMEOUT,
+    SocketFailure, StartupCheck, accepted_local_control_snapshot, observe_local_control_inventory,
     verify_local_control_observation, verify_no_additive_local_control_since,
     verify_reviewed_local_control_snapshot,
 };
 use crate::lockdown::{
-    DockerCheck, LockdownControl, LockdownPosture, SystemLockdownControl,
+    DockerCheck, LockdownControl, LockdownPosture, SystemLockdownControl, SystemUnixSocketAccess,
     fixed_command as lockdown_fixed_command, runner_docker_available, runner_path_writable,
 };
 use crate::nflog::NflogReader;
@@ -2565,16 +2564,7 @@ fn observe_local_control(
     retry: MissingOwnerRetry<'_>,
     startup_check: Option<StartupCheck>,
 ) -> LocalControlObservation {
-    let deadline = Instant::now() + OBSERVATION_TIMEOUT;
-    let socket_access = SystemUnixSocketAccess::new(|path: &std::ffi::OsStr| {
-        let remaining = deadline.checked_duration_since(Instant::now())?;
-        let timeout = remaining.min(SOCKET_PROBE_TIMEOUT);
-        if timeout.is_zero() {
-            None
-        } else {
-            runner_path_writable(executables, path, timeout).ok()
-        }
-    });
+    let socket_access = SystemUnixSocketAccess::new(executables);
     observe_local_control_inventory(
         Path::new("/proc"),
         &socket_access,
@@ -2940,7 +2930,7 @@ impl<R: RuntimeDocumentStore> DnsMediatedAuditSession<R> {
                 );
             }
             if self._mediation.routing.docker_dns == DockerDns::Mediated
-                && self.lockdown.verify_containers_available().is_err()
+                && let Err(error) = self.lockdown.verify_containers_available()
             {
                 verification_succeeded = false;
                 self.evidence.container_status = "critical_drift";
@@ -2948,6 +2938,11 @@ impl<R: RuntimeDocumentStore> DnsMediatedAuditSession<R> {
                     "dns_audit_container_drift",
                     "measured container availability drifted after observation readiness",
                 );
+                if let Some((code, message)) =
+                    error.retain_failed_scan(&mut self.evidence.first_failed_local_control_scan)
+                {
+                    self.record_critical(code, message);
+                }
             }
             let observed = self
                 ._mediation
@@ -2964,10 +2959,7 @@ impl<R: RuntimeDocumentStore> DnsMediatedAuditSession<R> {
                 &mut self.evidence.first_failed_local_control_scan,
             ) {
                 verification_succeeded = false;
-                self.record_critical(
-                    error.code,
-                    "the trusted cloud identity changed or could not be reverified",
-                );
+                self.record_critical(error.code, error.message);
             }
             if !self._mediation.workers_healthy() {
                 verification_succeeded = false;
@@ -3585,28 +3577,26 @@ impl<R: RuntimeDocumentStore> DnsMediatedBlockSession<R> {
                     "measured passwordless sudo state drifted after readiness",
                 );
             }
-            match self.scope.lockdown_posture() {
-                LockdownPosture::StandardBlock => {
-                    if self.lockdown.verify_containers_disabled().is_err() {
-                        verification_succeeded = false;
-                        self.evidence.container_status = "critical_drift";
-                        self.record_critical(
-                            "dns_block_container_drift",
-                            "measured container control state drifted after readiness",
-                        );
-                    }
-                }
-                LockdownPosture::UnsafePreserve => {
-                    if self.lockdown.verify_containers_available().is_err() {
-                        verification_succeeded = false;
-                        self.evidence.container_status = "critical_drift";
-                        self.record_critical(
-                            "dns_block_container_drift",
-                            "preserved container control path drifted after readiness",
-                        );
-                    }
-                }
+            let (containers, message) = match self.scope.lockdown_posture() {
+                LockdownPosture::StandardBlock => (
+                    self.lockdown.verify_containers_disabled(),
+                    "measured container control state drifted after readiness",
+                ),
+                LockdownPosture::UnsafePreserve => (
+                    self.lockdown.verify_containers_available(),
+                    "preserved container control path drifted after readiness",
+                ),
                 LockdownPosture::Audit => unreachable!("block sessions cannot use audit posture"),
+            };
+            if let Err(error) = containers {
+                verification_succeeded = false;
+                self.evidence.container_status = "critical_drift";
+                self.record_critical("dns_block_container_drift", message);
+                if let Some((code, message)) =
+                    error.retain_failed_scan(&mut self.evidence.first_failed_local_control_scan)
+                {
+                    self.record_critical(code, message);
+                }
             }
             let observed = self
                 ._mediation
@@ -3616,10 +3606,7 @@ impl<R: RuntimeDocumentStore> DnsMediatedBlockSession<R> {
                 &mut self.evidence.first_failed_local_control_scan,
             ) {
                 verification_succeeded = false;
-                self.record_critical(
-                    error.code,
-                    "the trusted cloud identity changed or could not be reverified",
-                );
+                self.record_critical(error.code, error.message);
             }
             if !self._mediation.workers_healthy() {
                 verification_succeeded = false;
