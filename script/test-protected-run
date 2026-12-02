@@ -451,6 +451,8 @@ require(report is not None)
 require(dns is not None)
 require(ready is not None)
 require(report["status"] == expected["status"])
+require(report["cloud"] in {"aws", "azure"})
+require(ready["cloud"] == dns["cloud"] == report["cloud"])
 require(report["runtime_evidence_schema_version"] == 5)
 require(report["mode"] == expected["mode"])
 require(report["setup_status"] == expected["resident"])
@@ -546,7 +548,7 @@ else:
     require("runner_authorized_results_storage_accounts_remain_egress_channels" in report["limitations"])
     require("static_results_storage_compatibility_account_remains_an_egress_channel" in report["limitations"])
     require("root_resident_dns_upstream_channel_remains_an_egress_limitation" in report["limitations"])
-    require("azure_instance_metadata_tcp_80_remains_an_egress_channel" in report["limitations"])
+    require(("azure_instance_metadata_tcp_80_remains_an_egress_channel" in report["limitations"]) == (report["cloud"] == "azure"))
     if scenario == "standard-opt-out":
         require("dynamic_githubapp_suffix_authorization_disabled" in report["limitations"])
     else:
@@ -564,9 +566,11 @@ else:
     require(dns["bounded_user_wildcard_authorizations_truncated"] is False)
 PY
 
+cloud="$(python3 -I -S -c 'import json,sys; print(json.load(open(sys.argv[1]))["cloud"])' "$ready")"
+[[ "$cloud" == azure || "$cloud" == aws ]] || die "missing or unexpected cloud evidence"
 wireserver_observer_pid=""
-if [[ "$scenario" == "audit" ]]; then
-  script/observe-wireserver-agent "$host_observation" "$wireserver_agent_observation" &
+if [[ "$scenario" == "audit" && "$cloud" == "azure" ]]; then
+  script/observe-wireserver-agent "$host_observation" "$wireserver_agent_observation" >/dev/null &
   wireserver_observer_pid="$!"
 fi
 
@@ -614,8 +618,9 @@ case "$scenario" in
 esac
 
 if [[ "$scenario" == "standard" ]]; then
-  python3 -E <<'PY'
+  python3 -E - "$cloud" <<'PY'
 import socket
+import sys
 
 try:
     socket.getaddrinfo("productionresultssa99999.blob.core.windows.net", 443)
@@ -623,6 +628,11 @@ except socket.gaierror:
     pass
 else:
     raise SystemExit("workflow process unexpectedly authorized a results-storage hostname")
+
+# AWS IMDS must never be contacted. Its deny rules are exercised only on
+# synthetic peers in an isolated namespace during privileged firewall testing.
+if sys.argv[1] != "azure":
+    raise SystemExit(0)
 
 for address, port in [
     ("168.63.129.16", 80),
@@ -635,7 +645,7 @@ for address, port in [
     except OSError:
         pass
     else:
-        raise SystemExit(f"workflow process unexpectedly connected to {address}:{port}")
+        raise SystemExit("workflow gained unexpected Azure platform access")
     finally:
         sock.close()
 
@@ -643,8 +653,8 @@ metadata = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 metadata.settimeout(2)
 try:
     metadata.connect(("169.254.169.254", 80))
-except OSError as error:
-    raise SystemExit(f"workflow process could not connect to 169.254.169.254:80: {error}")
+except OSError:
+    raise SystemExit("Azure metadata TCP connectivity check failed")
 finally:
     metadata.close()
 PY
@@ -757,6 +767,8 @@ expected_by_scenario["standard-finalization"] = expected_by_scenario["standard"]
 expected = expected_by_scenario[scenario]
 report = json.loads(report_path.read_text(encoding="utf-8"))
 dns = json.loads(dns_path.read_text(encoding="utf-8"))
+require(report["cloud"] in {"aws", "azure"})
+require(report["cloud"] == dns["cloud"])
 require(report["status"] == expected["status"])
 require(report["mode"] == expected["mode"])
 require(report["setup_status"] == expected["resident"])
@@ -841,80 +853,53 @@ if scenario == "audit":
         "executable_basename",
         "parent_executable_basenames",
     })
-    observation = json.loads(host_observation_path.read_text(encoding="utf-8"))
-    require(observation["schema_version"] == 4)
-    azure_agent = observation["systemd"]["azure_platform_agent"]
-    agent_available = azure_agent.get("status") == "observed"
-    if agent_available:
-        require(azure_agent["active_state"] == "active")
-        require(azure_agent["sub_state"] == "running")
-        require(azure_agent["configured_user_class"] == "root_or_default")
-        require(azure_agent["process_owner_class"] == "root")
-        require(azure_agent["process_status"] == "observed")
-    else:
-        require(azure_agent == {"status": "unavailable"})
-    wireserver_findings = [
-        item for item in report["findings"]
-        if item.get("remote_address") == "168.63.129.16"
-        and item.get("protocol") == "tcp"
-        and item.get("remote_port") in {80, 32526}
-    ]
-    observed_ports = {item["remote_port"] for item in wireserver_findings}
-    wireserver_observation = json.loads(
-        wireserver_observation_path.read_text(encoding="utf-8")
-    )
-    require(wireserver_observation["schema_version"] == 1)
-    require(wireserver_observation["status"] == "wireserver_agent_observation_only")
-    require(
-        wireserver_observation["control_group"]
-        == (azure_agent["control_group"] if agent_available else None)
-    )
-    require(wireserver_observation["destination"] == "168.63.129.16")
-    require(wireserver_observation["observations_truncated"] is False)
-    agent_socket_ports = {
-        item["port"] for item in wireserver_observation["observations"]
-    }
-    diagnostic = {
-        "agent_control_group": azure_agent.get("control_group"),
-        "agent_processes": [
-            {
-                "executable_basename": process["executable_basename"],
-                "pid": process["pid"],
-            }
-            for process in azure_agent.get("processes", [])
-        ],
-        "agent_socket_observations": wireserver_observation["observations"],
-        "agent_socket_ports": sorted(agent_socket_ports),
-        "observed_ports": sorted(observed_ports),
-        "wireserver_attribution": [
-            {
-                "actor_class": item.get("local_attribution", {}).get("actor_class"),
-                "executable_basename": item.get("local_attribution", {}).get("executable_basename"),
-                "pid": item.get("local_attribution", {}).get("pid"),
-                "port": item["remote_port"],
-                "status": item.get("local_attribution", {}).get("status"),
-            }
+    if report["cloud"] == "azure":
+        observation = json.loads(host_observation_path.read_text(encoding="utf-8"))
+        require(observation["schema_version"] == 4)
+        azure_agent = observation["systemd"]["azure_platform_agent"]
+        agent_available = azure_agent.get("status") == "observed"
+        if agent_available:
+            require(azure_agent["active_state"] == "active")
+            require(azure_agent["sub_state"] == "running")
+            require(azure_agent["configured_user_class"] == "root_or_default")
+            require(azure_agent["process_owner_class"] == "root")
+            require(azure_agent["process_status"] == "observed")
+        else:
+            require(azure_agent == {"status": "unavailable"})
+        wireserver_findings = [
+            item for item in report["findings"]
+            if item.get("remote_address") == "168.63.129.16"
+            and item.get("protocol") == "tcp"
+            and item.get("remote_port") in {80, 32526}
+        ]
+        observed_ports = {item["remote_port"] for item in wireserver_findings}
+        wireserver_observation = json.loads(
+            wireserver_observation_path.read_text(encoding="utf-8")
+        )
+        require(wireserver_observation["schema_version"] == 1)
+        require(wireserver_observation["status"] == "wireserver_agent_observation_only")
+        require(
+            wireserver_observation["control_group"]
+            == (azure_agent["control_group"] if agent_available else None)
+        )
+        require(wireserver_observation["destination"] == "168.63.129.16")
+        require(wireserver_observation["observations_truncated"] is False)
+        agent_socket_ports = {
+            item["port"] for item in wireserver_observation["observations"]
+        }
+        require(not observed_ports, "natural WireServer traffic was reported as blocked")
+        require(not any(
+            item.get("local_attribution", {}).get("actor_class") == "runner"
             for item in wireserver_findings
-        ],
-    }
-    print("fence-wireserver-agent-correlation=" + json.dumps(
-        diagnostic,
-        sort_keys=True,
-        separators=(",", ":"),
-    ))
-    require(not observed_ports, "natural WireServer traffic was reported as blocked")
-    require(not any(
-        item.get("local_attribution", {}).get("actor_class") == "runner"
-        for item in wireserver_findings
-    ), "WireServer traffic was attributed to the runner")
-    if agent_socket_ports:
-        print("fence-wireserver-agent-attribution-observed")
-    else:
-        print("fence-wireserver-agent-attribution-not-observed")
+        ), "WireServer traffic was attributed to the runner")
+        if agent_socket_ports:
+            print("fence-wireserver-agent-attribution-observed")
+        else:
+            print("fence-wireserver-agent-attribution-not-observed")
     require("fence-audit-probe" not in json.dumps(report, sort_keys=True))
     require("fence-audit-probe" not in json.dumps(dns, sort_keys=True))
 if scenario != "standard-finalization":
-    print(json.dumps(report, sort_keys=True, separators=(",", ":")))
+    print("protected_cloud=" + report["cloud"])
 PY
 
 echo -e "${GREEN}protected trusted-launcher block verified: $scenario${OFF}"

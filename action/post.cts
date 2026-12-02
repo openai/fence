@@ -55,6 +55,7 @@ const CHILD_ENV = {
 const FAILURE_CRITICAL_CODES = new Set([
   "attribution_request_channel_disconnected",
   "attribution_result_channel_failed",
+  "cloud_identity_changed",
   "dns_audit_container_drift",
   "dns_audit_counter_read_failed",
   "dns_audit_evidence_persistence_failed",
@@ -89,6 +90,7 @@ const FAILURE_CRITICAL_CODES = new Set([
   "local_control_inventory_unavailable",
   "local_control_inventory_unreviewed_reduction",
   "local_control_inventory_unstable",
+  "local_hostname_changed",
   "resident_worker_channel_disconnected",
   "resident_worker_exited",
   "resident_worker_panicked",
@@ -235,6 +237,7 @@ function settleResidentReport(
   const deadline = started + EVIDENCE_SETTLE_TIMEOUT_NANOSECONDS;
   const identityFields = [
     "runtime_evidence_schema_version",
+    "cloud",
     "status",
     "mode",
     "allow_github_artifacts",

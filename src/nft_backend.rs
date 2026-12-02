@@ -1,3 +1,4 @@
+use crate::cloud::Cloud;
 use crate::config::MAX_REPORT_BYTES;
 use crate::nft::{
     NFT_CLASSIFY_CHAIN, NFT_FAMILY, NFT_FORWARD_CHAIN, NFT_OUTPUT_CHAIN,
@@ -622,6 +623,7 @@ fn parse_rule(value: &Value) -> Result<OwnedRule, BackendError> {
         "fence:instance_metadata_platform" => {
             parse_instance_metadata_platform_rule(chain, expressions)
         }
+        "fence:reserved_address_violation" => parse_reserved_address_rule(chain, expressions),
         "fence:violation" if is_exact_jump_rule(expressions, NFT_VIOLATION_CHAIN) => {
             Ok(OwnedRule::ViolationDispatch { chain })
         }
@@ -653,11 +655,44 @@ fn parse_allowance_rule(chain: String, expressions: &[Value]) -> Result<OwnedRul
     })
 }
 
+fn parse_reserved_address_rule(
+    chain: String,
+    expressions: &[Value],
+) -> Result<OwnedRule, BackendError> {
+    if matches!(chain.as_str(), NFT_OUTPUT_CHAIN | NFT_FORWARD_CHAIN) {
+        for (family, address) in crate::nft::AWS_RESERVED_ADDRESSES {
+            if expressions_equal(
+                expressions,
+                json!([
+                    {"match": {"left": {"payload": {"protocol": family, "field": "daddr"}}, "op": "==", "right": address}},
+                    {"jump": {"target": NFT_VIOLATION_CHAIN}}
+                ]),
+            ) {
+                return Ok(OwnedRule::ReservedAddressViolation {
+                    chain,
+                    address_family: family.to_owned(),
+                    destination: address.to_owned(),
+                });
+            }
+        }
+    }
+    Err(BackendError::new(
+        "unexpected_nft_state",
+        "reserved platform dispatch does not match a reviewed destination and verdict",
+    ))
+}
+
+fn reviewed_dns_upstream(destination: &str) -> bool {
+    [Cloud::Azure, Cloud::Aws]
+        .into_iter()
+        .any(|cloud| destination == cloud.dns_address())
+}
+
 fn parse_dns_mediator_upstream_dispatch_rule(
     chain: String,
     expressions: &[Value],
 ) -> Result<OwnedRule, BackendError> {
-    if expressions.len() != 3 || !is_exact_jump_rule(&expressions[2..3], NFT_CLASSIFY_CHAIN) {
+    if expressions.len() != 3 || !is_exact_jump_rule(&expressions[2..3], NFT_VIOLATION_CHAIN) {
         return Err(BackendError::new(
             "unexpected_nft_state",
             "DNS mediator upstream dispatch does not have the exact expected expression shape",
@@ -667,7 +702,7 @@ fn parse_dns_mediator_upstream_dispatch_rule(
     let (protocol, port) = extract_transport(&expressions[1..2])?;
     if !matches!(chain.as_str(), NFT_OUTPUT_CHAIN | NFT_FORWARD_CHAIN)
         || address_family != "ip"
-        || destination != crate::nft::DNS_MEDIATOR_UPSTREAM_ADDRESS
+        || !reviewed_dns_upstream(&destination)
         || protocol != "udp"
         || port != crate::nft::DNS_MEDIATOR_UPSTREAM_PORT
     {
@@ -699,9 +734,9 @@ fn parse_dns_mediator_upstream_rule(
     }
     let (address_family, destination) = extract_destination(&expressions[1..2])?;
     let (protocol, port) = extract_transport(&expressions[2..3])?;
-    if chain != NFT_CLASSIFY_CHAIN
+    if chain != NFT_OUTPUT_CHAIN
         || address_family != "ip"
-        || destination != crate::nft::DNS_MEDIATOR_UPSTREAM_ADDRESS
+        || !reviewed_dns_upstream(&destination)
         || protocol != "udp"
         || port != crate::nft::DNS_MEDIATOR_UPSTREAM_PORT
     {
@@ -1389,7 +1424,7 @@ mod tests {
         ]);
         assert!(matches!(
             parse_dns_mediator_upstream_rule(
-                NFT_CLASSIFY_CHAIN.to_owned(),
+                NFT_OUTPUT_CHAIN.to_owned(),
                 expressions.as_array().unwrap()
             )
             .unwrap(),
@@ -1397,7 +1432,7 @@ mod tests {
         ));
         let mut bad = expressions.as_array().unwrap().clone();
         bad[0] = json!({"match": {"left": {"meta": {"key": "skuid"}}, "op": "==", "right": 1001}});
-        assert!(parse_dns_mediator_upstream_rule(NFT_CLASSIFY_CHAIN.to_owned(), &bad).is_err());
+        assert!(parse_dns_mediator_upstream_rule(NFT_OUTPUT_CHAIN.to_owned(), &bad).is_err());
 
         let executor = FakeExecutor::with_responses(vec![Ok(Vec::new()), Ok(Vec::new())]);
         let mut backend = NativeNftBackend::new(executor);
@@ -1421,7 +1456,7 @@ mod tests {
         let expressions = json!([
             {"match": {"left": {"payload": {"protocol": "ip", "field": "daddr"}}, "op": "==", "right": "168.63.129.16"}},
             {"match": {"left": {"payload": {"protocol": "udp", "field": "dport"}}, "op": "==", "right": 53}},
-            {"jump": {"target": NFT_CLASSIFY_CHAIN}}
+            {"jump": {"target": NFT_VIOLATION_CHAIN}}
         ]);
 
         for chain in [NFT_OUTPUT_CHAIN, NFT_FORWARD_CHAIN] {
@@ -1459,7 +1494,7 @@ mod tests {
                 1,
                 json!({"match": {"left": {"payload": {"protocol": "udp", "field": "dport"}}, "op": "==", "right": 54}}),
             ),
-            (2, json!({"jump": {"target": NFT_VIOLATION_CHAIN}})),
+            (2, json!({"jump": {"target": NFT_CLASSIFY_CHAIN}})),
         ] {
             let mut malformed = expressions.as_array().unwrap().clone();
             malformed[index] = replacement;
@@ -1477,6 +1512,59 @@ mod tests {
             "fence:dns_mediator_upstream_dispatch",
             Value::Array(extra),
         );
+    }
+
+    #[test]
+    fn aws_platform_rules_accept_only_the_reviewed_expressions_and_chains() {
+        let dns = Cloud::Aws.dns_address();
+        let mut grant = json!([
+            {"match": {"left": {"meta": {"key": "skuid"}}, "op": "==", "right": 0}},
+            {"match": {"left": {"payload": {"protocol": "ip", "field": "daddr"}}, "op": "==", "right": dns}},
+            {"match": {"left": {"payload": {"protocol": "udp", "field": "dport"}}, "op": "==", "right": 53}},
+            {"accept": null}
+        ]);
+        let rule = "fence:dns_mediator_upstream";
+        assert!(
+            matches!(parse_test_rule(NFT_OUTPUT_CHAIN, rule, grant.clone()).unwrap(),
+            OwnedRule::DnsMediatorUpstream { destination, uid: 0, .. } if destination == dns)
+        );
+        for chain in [NFT_CLASSIFY_CHAIN, NFT_FORWARD_CHAIN] {
+            assert_malformed_rule(chain, rule, grant.clone());
+        }
+        let dispatch =
+            json!([grant[1].clone(), grant[2].clone(), {"jump": {"target": NFT_VIOLATION_CHAIN}}]);
+        for chain in [NFT_OUTPUT_CHAIN, NFT_FORWARD_CHAIN] {
+            assert!(
+                matches!(parse_test_rule(chain, "fence:dns_mediator_upstream_dispatch", dispatch.clone()).unwrap(),
+                OwnedRule::DnsMediatorUpstreamDispatch { destination, .. } if destination == dns)
+            );
+        }
+        grant[1]["match"]["right"] = json!("192.0.2.1");
+        assert_malformed_rule(NFT_OUTPUT_CHAIN, rule, grant);
+
+        let reserved = "fence:reserved_address_violation";
+        for (family, destination) in crate::nft::AWS_RESERVED_ADDRESSES {
+            let expr = json!([
+                {"match": {"left": {"payload": {"protocol": family, "field": "daddr"}}, "op": "==", "right": destination}},
+                {"jump": {"target": NFT_VIOLATION_CHAIN}}
+            ]);
+            for chain in [NFT_OUTPUT_CHAIN, NFT_FORWARD_CHAIN] {
+                assert!(
+                    matches!(parse_test_rule(chain, reserved, expr.clone()).unwrap(),
+                    OwnedRule::ReservedAddressViolation { destination: addr, .. } if addr == destination)
+                );
+            }
+            assert_malformed_rule(NFT_CLASSIFY_CHAIN, reserved, expr.clone());
+            let mut bad = expr.clone();
+            bad[0]["match"]["right"] = json!("0.0.0.0/0");
+            assert_malformed_rule(NFT_OUTPUT_CHAIN, reserved, bad);
+            let mut bad = expr.clone();
+            bad[1] = json!({"jump": {"target": NFT_CLASSIFY_CHAIN}});
+            assert_malformed_rule(NFT_OUTPUT_CHAIN, reserved, bad);
+            let mut bad = expr;
+            bad[0]["match"]["op"] = json!("!=");
+            assert_malformed_rule(NFT_OUTPUT_CHAIN, reserved, bad);
+        }
     }
 
     #[test]

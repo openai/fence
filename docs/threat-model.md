@@ -8,11 +8,11 @@ Fence uses a schema-`9` policy and schema-`5` runtime evidence. The `main` branc
 
 ## Executive summary
 
-Fence protects GitHub-hosted x64 jobs running `ubuntu-24.04`, `ubuntu-26.04`, or `ubuntu-latest` when it runs as the first workflow step. Releases test block and audit modes on all three runner labels. Fence verifies the runner's security controls instead of requiring a fixed image fingerprint.
+Fence protects GitHub-hosted x64 jobs on reviewed Azure and AWS hosts running `ubuntu-24.04`, `ubuntu-26.04`, or `ubuntu-latest` when it runs as the first workflow step. Releases test block and audit modes on all three runner labels. GitHub selects the cloud independently for each job. A passing label matrix cannot establish coverage of both clouds.
 
 The main risks are how Fence starts its root-owned agent, translates DNS responses into firewall rules, removes sudo and container access, and verifies its post-job evidence. Fence limits outbound network access, but it cannot stop data from being sent to allowed GitHub services, user-approved destinations, or services sharing an allowed IP address.
 
-In block mode, only root-owned host sockets can reach Azure WireServer at `168.63.129.16` on TCP ports `80` and `32526`. Audit mode records other WireServer traffic without blocking it. Azure Instance Metadata Service at `169.254.169.254:80` remains available to host and forwarded traffic, including later workflow steps. Standard block mode depends on removing sudo and container access so untrusted steps cannot reach root-only services; audit mode and `unsafe_preserve` do not make the same containment claim.
+On Azure, block mode allows only root-owned host sockets to reach WireServer at `168.63.129.16` on TCP ports `80` and `32526`. Azure Instance Metadata Service at `169.254.169.254:80` remains available to host and forwarded traffic, including later workflow steps. On AWS, that IPv4 address serves EC2 instance metadata. Block mode reserves the IPv4 and IPv6 metadata addresses for denial, including established flows and overlapping allowances. There is no WireServer grant on AWS. Audit records violations and permits the traffic. Standard block depends on removing sudo and container access so workflows cannot gain root privileges. Audit and `unsafe_preserve` do not make that containment claim.
 
 ## Scope and assumptions
 
@@ -30,6 +30,7 @@ This threat model assumes:
 - The hosted image and privileged platform processes have not replaced a trusted executable before Fence captures it. Fence verifies executable identity after capture; it does not authenticate earlier file contents.
 - Later workflow steps can run arbitrary commands as the unprivileged `runner` user and may have access to credentials or sensitive source code.
 - The Linux kernel, GitHub runner control plane, hosted image supply chain, and GitHub Actions service are trusted.
+- The hypervisor supplies the VM's hardware identity through Linux DMI (firmware metadata). Fence checks a reviewed vendor and platform marker, pins the observation, and rechecks it before readiness and during residency. These markers select a resolver and platform permissions within the trusted host. They provide no cryptographic attestation. Missing, contradictory or unsupported evidence, including GCP, fails closed. The workflow cannot select a cloud or substitute its own DNS server.
 - Standard block mode uses `container_policy: disable`; `unsafe_preserve` and `audit` provide weaker isolation.
 - Fence has no remote control plane, telemetry upload, or runtime agent or policy download.
 
@@ -40,7 +41,7 @@ Fence does not protect against:
 - A compromised kernel, hypervisor, or GitHub platform.
 - Self-hosted or long-lived runners, ARM, Windows, macOS, or jobs running inside containers.
 - Sensitive data sent through approved HTTPS or HTTP destinations.
-- Data encoded in allowed wildcard DNS names.
+- Data encoded in allowed wildcard DNS names, or sent to other resolvers that workflow policy permits. AWS also exposes a VPC-specific resolver at the primary IPv4 network base plus two. Fence never discovers or grants this alias implicitly. Explicit grants for other DNS servers or networks can still open a direct DNS channel.
 - A malicious step intentionally causing its own job to fail.
 - Missing process attribution or a lack of full process isolation.
 
@@ -63,7 +64,8 @@ Adding runner types, supporting job containers, or changing the default GitHub p
 - **Runner user -> root launcher:** Fixed `sudo` and `systemd-run` commands start one root-owned service. Configuration files are copied to fixed root-owned paths; arbitrary commands and executable paths are rejected (`action/main.cts`, `src/lifecycle.rs`).
 - **Root agent -> Linux host controls:** Verified executable descriptors and generated firewall rules can change only reviewed sudo, container, resolver, and `nftables` settings. The runner cannot write those trusted paths, and subprocess output and runtime are bounded (`src/trusted_executable.rs`, `src/lockdown.rs`, `src/nft_backend.rs`, `src/dns_mediator.rs`).
 - **Workflow process -> DNS mediator:** Fence binds its resolver read-only over either a root-owned regular `/etc/resolv.conf` or a reviewed systemd-resolved target. It verifies the mount the host actually sees; it does not trust the original file's nameservers. Only modes that keep Docker available set up its separate DNS route. Block mode forwards only approved `A` and `AAAA` queries; audit mode observes traffic without claiming containment (`src/dns_mediator.rs`).
-- **DNS mediator -> fixed resolver and firewall owner:** local UDP and TCP queries share the bounded root-only UDP resolver path. An approved answer is withheld until all matching transport rules are applied and structurally verified (`src/dns_mediator.rs::MaterializationSubmitter`).
+- The host mediator can map the pinned, exact short hostname to loopback. This may differ from a prior DNS answer for the same name. It never grants a transport, forwards the local question, authorizes a suffix, or allows an arbitrary domain to map to loopback. The kernel name is part of the private pin. Drift fails verification.
+- **DNS mediator -> fixed resolver and firewall owner**. Both block and audit require a successful bounded startup query to the selected cloud's UDP resolver. There is no fallback to the original nameservers, to another cloud, or to a metadata service. In block mode, only a root-owned host socket can use this exact upstream tuple, even with overlapping user grants or reused connection state. Fence releases approved addresses only after all matching transport rules are applied and structurally verified (`src/cloud.rs`, `src/nft.rs`, `src/dns_mediator.rs::MaterializationSubmitter`).
 - **Platform compatibility -> GitHub service domains:** Fence permits fixed workflow roots, five exact reviewed static results-storage compatibility accounts, and at most eight single-label `*.githubapp.com` names unless broad GitHub compatibility is disabled. Each resulting HTTPS grant is available to other local code and remains an explicit residual channel (`src/platform_profile.rs`, `src/dns_mediator.rs`).
 - **User wildcard policy -> concrete DNS names:** One- and two-label wildcard patterns share a limit of eight hostnames per job. Failed lookups still count because DNS names can carry data. CNAMEs must form one bounded chain rooted at the requested hostname, keep the original policy, and end in a matching address; responses without addresses grant no access (`src/hostname_policy.rs`, `src/dns_mediator.rs`).
 - **Pinned runner -> additional GitHub results storage:** by default, Fence accepts up to four other exact results-storage names only when their host DNS sockets belong to the unique pinned `Runner.Worker` identity. The resulting HTTPS grants are also available to other local code (`src/attribution.rs::TrustedRunnerWorker`, `src/dns_mediator.rs`).

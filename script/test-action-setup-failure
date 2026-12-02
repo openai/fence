@@ -19,6 +19,10 @@ if [[ ! -x /usr/sbin/nft ]]; then
   die "Action setup-failure evidence requires /usr/sbin/nft"
 fi
 
+# Run before applying any Fence policy. The differential DNS and sudo replay
+# belongs to this disposable job, never a first-step or consumer workflow.
+python3 -I -S -B script/test-cloud-dns
+
 temporary_directory="$(make_temp_dir fence-action-setup-failure "$RUNNER_TEMP")"
 trap 'remove_generated_path "$temporary_directory" "Action setup-failure scratch directory"' EXIT
 

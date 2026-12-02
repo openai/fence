@@ -2,8 +2,6 @@
 
 use fence::config::parse_and_normalize;
 use fence::dns_mediator::run_selected_profile_runtime_test_service;
-use fence::plan::build_plan;
-use fence::resolver::SystemResolver;
 use serde_json::Value;
 use std::fs;
 use std::net::{Ipv4Addr, TcpListener};
@@ -77,15 +75,11 @@ fn selected_profile_runtime_worker() {
     let config = format!(
         r#"{{"schema_version":1,"mode":"block","invocation_id":"{invocation_id}","container_policy":"disable","allowlist":[]}}"#
     );
-    let plan = build_plan(
-        parse_and_normalize(config.as_bytes()).unwrap(),
-        &SystemResolver,
-    )
-    .unwrap();
+    let config = parse_and_normalize(config.as_bytes()).unwrap();
     run_selected_profile_runtime_test_service(
         &std::env::var("FENCE_SELECTED_PROFILE_RUNTIME_UNIT").unwrap(),
         &runtime_root,
-        &plan,
+        config,
         std::env::var_os("FENCE_SELECTED_PROFILE_RUNTIME_INJECT_WORKER_FAILURE").is_some(),
     )
     .unwrap();
