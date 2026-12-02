@@ -166,7 +166,7 @@ jobs:
 
       - name: upload assembled Action bundle
         if: steps.candidate.outputs.source_candidate == 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # pin@v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # pin@v7.0.2
         with:
           name: ${{ steps.candidate.outputs.artifact_name }}
           path: |
@@ -248,7 +248,7 @@ jobs:
 
       - name: install assembled Action bundle
         if: needs.prepare-candidate.outputs.source_candidate == 'true'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # pin@8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # pin@8.0.2
         with:
           name: ${{ needs.prepare-candidate.outputs.artifact_name }}
           path: action
@@ -320,7 +320,7 @@ jobs:
       - name: upload bounded GitHub artifact under Fence
         id: github-artifact-upload
         if: ${{ matrix.scenario.name == 'github-artifacts' }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # pin@v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # pin@v7.0.2
         with:
           name: fence-github-artifact-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.runner }}
           path: ${{ runner.temp }}/fence-github-artifact-${{ github.run_id }}-${{ github.run_attempt }}.txt
@@ -361,7 +361,7 @@ jobs:
 
       - name: install assembled Action bundle
         if: needs.prepare-candidate.outputs.source_candidate == 'true'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # pin@8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # pin@8.0.2
         with:
           name: ${{ needs.prepare-candidate.outputs.artifact_name }}
           path: action
@@ -411,7 +411,7 @@ jobs:
 
       - name: install assembled Action bundle
         if: needs.prepare-candidate.outputs.source_candidate == 'true'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # pin@8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # pin@8.0.2
         with:
           name: ${{ needs.prepare-candidate.outputs.artifact_name }}
           path: target/action-layout/owner/project/revision/action
@@ -467,7 +467,7 @@ jobs:
 
       - name: install assembled Action bundle
         if: needs.prepare-candidate.outputs.source_candidate == 'true'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # pin@8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # pin@8.0.2
         with:
           name: ${{ needs.prepare-candidate.outputs.artifact_name }}
           path: action
@@ -513,7 +513,7 @@ jobs:
 
       - name: install assembled Action bundle
         if: needs.prepare-candidate.outputs.source_candidate == 'true'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # pin@8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # pin@8.0.2
         with:
           name: ${{ needs.prepare-candidate.outputs.artifact_name }}
           path: action
@@ -559,7 +559,7 @@ jobs:
 
       - name: install assembled Action bundle
         if: needs.prepare-candidate.outputs.source_candidate == 'true'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # pin@8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # pin@8.0.2
         with:
           name: ${{ needs.prepare-candidate.outputs.artifact_name }}
           path: action

@@ -735,8 +735,8 @@ require(
     == collections.Counter(
         {
             checkout_action: 8,
-            "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a": 2,
-            "actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c": 6,
+            "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9": 2,
+            "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333": 6,
             "./": 3,
             "./target/action-layout/owner/project/revision": 1,
         }
@@ -940,7 +940,7 @@ candidate_upload = require_step_contract(
     ["if", "uses", "with"],
     {
         "if": "steps.candidate.outputs.source_candidate == 'true'",
-        "uses": "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a",
+        "uses": "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
     },
     "Action acceptance candidate bundle upload",
 )
@@ -1269,7 +1269,7 @@ for job_name, job in action_job_blocks.items():
         ["if", "uses", "with"],
         {
             "if": "needs.prepare-candidate.outputs.source_candidate == 'true'",
-            "uses": "actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c",
+            "uses": "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
         },
         f"Action acceptance {job_name} candidate bundle installation",
     )
@@ -1523,7 +1523,7 @@ artifact_upload = require_step_contract(
     {
         "id": "github-artifact-upload",
         "if": "${{ matrix.scenario.name == 'github-artifacts' }}",
-        "uses": "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a",
+        "uses": "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
     },
     "Action acceptance GitHub artifact compatibility upload",
 )
