@@ -2,7 +2,7 @@
 name = "fence"
 version = "0.13.3"
 edition = "2024"
-rust-version = "1.99.1"
+rust-version = "1.100.1"
 
 authors = ["Grant Birkinbine"]
 license = "MIT"
