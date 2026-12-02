@@ -54,18 +54,7 @@ trap report_selected_profile_failure ERR
 
 mkdir -p "$target_root"
 export CARGO_TARGET_DIR="$target_root"
-cargo test --frozen --test selected_profile_runtime --no-run
-
-shopt -s nullglob
-test_binaries=()
-for candidate in "$target_root"/debug/deps/selected_profile_runtime-*; do
-  if [[ -f "$candidate" && -x "$candidate" ]]; then
-    test_binaries+=("$candidate")
-  fi
-done
-if [[ "${#test_binaries[@]}" -ne 1 ]]; then
-  die "expected exactly one compiled DNS-mediated selected-profile runtime binary"
-fi
+test_binary="$(build_integration_test selected_profile_runtime)"
 
 if sudo /usr/sbin/nft list table inet fence_v0 >/dev/null 2>&1; then
   die "DNS-mediated selected-profile runtime evidence requires absent host inet fence_v0 table"
@@ -93,7 +82,7 @@ sudo /usr/bin/systemd-run \
   "--setenv=FENCE_SELECTED_PROFILE_RUNTIME_ROOT=$runtime_root" \
   "--setenv=FENCE_SELECTED_PROFILE_RUNTIME_INVOCATION=$invocation" \
   "${scenario_environment[@]}" \
-  "${test_binaries[0]}" --ignored --exact selected_profile_runtime_worker --nocapture
+  "$test_binary" --ignored --exact selected_profile_runtime_worker --nocapture
 
 first_scan_observation="$(
   python3 -E - "$report" "$dns_report" "$ready" "$production_ready" "$scenario" <<'PY'
