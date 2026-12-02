@@ -122,10 +122,12 @@ mod tests {
 
     #[test]
     fn launch_failure_is_distinct_from_an_expired_budget() {
-        let missing = || Command::new("/dev/null/no-command");
-        let error = run(missing(), Instant::now() + Duration::from_secs(5)).unwrap_err();
+        // Force spawn itself to fail. An emulator can turn a missing path into
+        // a started process with a nonzero exit instead.
+        let invalid = || Command::new("invalid\0command");
+        let error = run(invalid(), Instant::now() + Duration::from_secs(5)).unwrap_err();
         assert_eq!(error.fingerprint, Some(FingerprintFailure::AccessProbe));
-        let error = run(missing(), Instant::now()).unwrap_err();
+        let error = run(invalid(), Instant::now()).unwrap_err();
         assert_eq!(error.code, "lockdown_command_timeout");
     }
 
