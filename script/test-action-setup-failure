@@ -19,6 +19,10 @@ if [[ ! -x /usr/sbin/nft ]]; then
   die "Action setup-failure evidence requires /usr/sbin/nft"
 fi
 
+# Run before applying any Fence policy. The differential DNS and sudo replay
+# belongs to this disposable job, never a first-step or consumer workflow.
+python3 -I -S -B script/test-cloud-dns
+
 temporary_directory="$(make_temp_dir fence-action-setup-failure "$RUNNER_TEMP")"
 trap 'remove_generated_path "$temporary_directory" "Action setup-failure scratch directory"' EXIT
 
@@ -401,7 +405,8 @@ if INPUT_CONFIG='{"schema_version":1,"mode":"block","invocation_id":"action-runt
   die "Action setup unexpectedly accepted an unresolvable required hostname"
 fi
 
-grep -Fq "::error::Fence could not verify readiness: DNS rules for required hostnames could not be prepared (dns_block_prehydration_failed)" "$stderr"
+grep -Eq '^::error::Fence could not verify readiness: DNS rules for required hostnames could not be prepared: cloud=(azure|aws); dns_probe=pass \(dns_block_prehydration_failed\)' "$stderr" ||
+  die "required-host failure did not retain the verified cloud and successful DNS probe"
 grep -q "Fence resident service exited while the Action was waiting for readiness" "$stdout"
 grep -q "Fence resident error code: dns_block_prehydration_failed" "$stdout"
 if grep -q "Fence timed out waiting for readiness" "$stdout"; then

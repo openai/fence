@@ -1,3 +1,4 @@
+use crate::cloud::Cloud;
 use serde::Serialize;
 
 pub const GITHUB_HOSTED_WORKFLOW_BOOTSTRAP_PROFILE_ID: &str = "github_hosted_workflow_bootstrap_v5";
@@ -52,7 +53,8 @@ pub const GITHUB_HOSTED_WORKFLOW_BOOTSTRAP_HOSTNAMES: [&str; 8] = [
     "payload.pipelines.actions.githubusercontent.com",
     "results-receiver.actions.githubusercontent.com",
 ];
-pub const GITHUB_HOSTED_WORKFLOW_BOOTSTRAP_UPSTREAM_DNS: &str = "168.63.129.16:53";
+/// Offline Azure reference only. Runtime queries always require the pinned cloud.
+pub const GITHUB_HOSTED_WORKFLOW_BOOTSTRAP_UPSTREAM_DNS: &str = Cloud::Azure.dns_endpoint();
 pub const GITHUB_HOSTED_WORKFLOW_BOOTSTRAP_MAX_DYNAMIC_ACTIONS_SUFFIX_AUTHORIZATIONS: usize = 8;
 pub const GITHUB_HOSTED_WORKFLOW_BOOTSTRAP_MAX_DYNAMIC_ACTIONS_SUFFIX_PREFIX_LABELS: usize = 2;
 pub const GITHUB_HOSTED_WORKFLOW_BOOTSTRAP_MAX_DYNAMIC_GITHUBAPP_SUFFIX_AUTHORIZATIONS: usize = 8;
@@ -148,27 +150,47 @@ pub fn github_hosted_workflow_bootstrap_dns_mediation_plan(
     disable_broad_github_domains: bool,
     allow_github_artifacts: bool,
 ) -> DnsMediatedCompatibilityPlan {
+    github_hosted_workflow_bootstrap_dns_mediation_plan_for_cloud(
+        disable_broad_github_domains,
+        allow_github_artifacts,
+        Cloud::Azure,
+    )
+}
+
+pub fn github_hosted_workflow_bootstrap_dns_mediation_plan_for_cloud(
+    disable_broad_github_domains: bool,
+    allow_github_artifacts: bool,
+    cloud: Cloud,
+) -> DnsMediatedCompatibilityPlan {
     DnsMediatedCompatibilityPlan {
         realization_status: "trusted_launcher_runtime_materialization_required",
         ruleset_preview_scope: "base_policy_before_dns_mediated_runtime_materialization",
         upstream_dns_policy: "root_resident_mediator_only_udp_53",
-        upstream_dns: GITHUB_HOSTED_WORKFLOW_BOOTSTRAP_UPSTREAM_DNS,
-        root_platform_service_permissions: AZURE_WIRESERVER_TCP_PORTS
-            .into_iter()
-            .map(|port| RootPlatformServicePermission {
-                subject: "root_uid",
-                root_uid: AZURE_WIRESERVER_ROOT_UID,
-                destination: AZURE_WIRESERVER_ADDRESS,
+        upstream_dns: cloud.dns_endpoint(),
+        root_platform_service_permissions: if cloud == Cloud::Azure {
+            AZURE_WIRESERVER_TCP_PORTS
+                .into_iter()
+                .map(|port| RootPlatformServicePermission {
+                    subject: "root_uid",
+                    root_uid: AZURE_WIRESERVER_ROOT_UID,
+                    destination: AZURE_WIRESERVER_ADDRESS,
+                    protocol: "tcp",
+                    port,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        },
+        shared_platform_service_permissions: if cloud == Cloud::Azure {
+            vec![SharedPlatformServicePermission {
+                subject: "host_and_forwarded_traffic",
+                destination: AZURE_INSTANCE_METADATA_ADDRESS,
                 protocol: "tcp",
-                port,
-            })
-            .collect(),
-        shared_platform_service_permissions: vec![SharedPlatformServicePermission {
-            subject: "host_and_forwarded_traffic",
-            destination: AZURE_INSTANCE_METADATA_ADDRESS,
-            protocol: "tcp",
-            port: AZURE_INSTANCE_METADATA_TCP_PORT,
-        }],
+                port: AZURE_INSTANCE_METADATA_TCP_PORT,
+            }]
+        } else {
+            Vec::new()
+        },
         bootstrap_hostnames: github_hosted_workflow_bootstrap_hostnames(
             disable_broad_github_domains,
         ),
@@ -209,12 +231,20 @@ pub fn github_hosted_workflow_bootstrap_dns_mediation_plan(
 pub fn reviewed_github_hosted_workflow_bootstrap_dns_mediation_plan(
     plan: &DnsMediatedCompatibilityPlan,
 ) -> bool {
+    reviewed_github_hosted_workflow_bootstrap_dns_mediation_plan_for_cloud(plan, Cloud::Azure)
+}
+
+pub fn reviewed_github_hosted_workflow_bootstrap_dns_mediation_plan_for_cloud(
+    plan: &DnsMediatedCompatibilityPlan,
+    cloud: Cloud,
+) -> bool {
     [(false, false), (false, true), (true, false), (true, true)]
         .into_iter()
         .any(|(disable_broad_github_domains, allow_github_artifacts)| {
-            plan == &github_hosted_workflow_bootstrap_dns_mediation_plan(
+            plan == &github_hosted_workflow_bootstrap_dns_mediation_plan_for_cloud(
                 disable_broad_github_domains,
                 allow_github_artifacts,
+                cloud,
             )
         })
 }
@@ -406,5 +436,43 @@ mod tests {
         assert!(
             !reviewed_github_hosted_workflow_bootstrap_dns_mediation_plan(&unreviewed_artifact)
         );
+    }
+    #[test]
+    fn platform_services_cannot_cross_profiles() {
+        for opt_out in [true, false] {
+            for artifacts in [true, false] {
+                let aws = github_hosted_workflow_bootstrap_dns_mediation_plan_for_cloud(
+                    opt_out,
+                    artifacts,
+                    Cloud::Aws,
+                );
+                let azure = github_hosted_workflow_bootstrap_dns_mediation_plan(opt_out, artifacts);
+                assert_eq!(aws.upstream_dns, Cloud::Aws.dns_endpoint());
+                assert!(aws.shared_platform_service_permissions.is_empty());
+                assert!(aws.root_platform_service_permissions.is_empty());
+                assert!(
+                    reviewed_github_hosted_workflow_bootstrap_dns_mediation_plan_for_cloud(
+                        &aws,
+                        Cloud::Aws
+                    )
+                );
+                assert!(
+                    !reviewed_github_hosted_workflow_bootstrap_dns_mediation_plan_for_cloud(
+                        &azure,
+                        Cloud::Aws
+                    )
+                );
+                assert!(!reviewed_github_hosted_workflow_bootstrap_dns_mediation_plan(&aws));
+                let mut polluted = aws;
+                polluted.shared_platform_service_permissions =
+                    azure.shared_platform_service_permissions;
+                assert!(
+                    !reviewed_github_hosted_workflow_bootstrap_dns_mediation_plan_for_cloud(
+                        &polluted,
+                        Cloud::Aws
+                    )
+                );
+            }
+        }
     }
 }

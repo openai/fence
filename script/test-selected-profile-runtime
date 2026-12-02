@@ -146,6 +146,8 @@ require(report is not None)
 require(dns is not None)
 require(ready is not None)
 require(report["status"] == "selected_profile_runtime_test_only")
+require(report["cloud"] in {"aws", "azure"})
+require(ready["cloud"] == dns["cloud"] == report["cloud"])
 require(report["runtime_evidence_schema_version"] == 5)
 require(report["mode"] == "block")
 require(report["profile_realization_id"] == "github_hosted_workflow_bootstrap_dns_provenance_v5")
@@ -260,7 +262,7 @@ require("dns_cname_descendants_may_delegate_to_external_dns_operator_names" in r
 require("approved_workflow_bootstrap_https_destinations_remain_egress_channels" in report["limitations"])
 require("resolved_workflow_bootstrap_ip_addresses_may_serve_additional_destinations" in report["limitations"])
 require("root_resident_dns_upstream_channel_remains_an_egress_limitation" in report["limitations"])
-require("azure_instance_metadata_tcp_80_remains_an_egress_channel" in report["limitations"])
+require(("azure_instance_metadata_tcp_80_remains_an_egress_channel" in report["limitations"]) == (report["cloud"] == "azure"))
 if scenario == "worker-failure":
     require(any(item["code"] == "resident_worker_test_failure" for item in report["critical_findings"]))
 elif scenario == "local-control-drift":
@@ -521,7 +523,8 @@ if scenario != "healthy":
 else:
     require(dns["resident_health"]["verification_sequence"] >= 2)
 require(not production_path.exists())
-print(json.dumps(report, sort_keys=True, separators=(",", ":")))
+require(report["cloud"] in {"aws", "azure"} and report["cloud"] == dns["cloud"])
+print("selected_profile_cloud=" + report["cloud"])
 PY
 
 echo -e "${GREEN}DNS-mediated selected-profile runtime evidence verified${OFF}"

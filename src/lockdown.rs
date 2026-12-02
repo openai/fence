@@ -51,6 +51,92 @@ const CONTAINER_UNITS: [&str; 3] = ["docker.socket", "docker.service", "containe
 pub struct LockdownError {
     pub code: &'static str,
     pub message: String,
+    // Only emitted at the protected startup boundary. Never consulted by a check or retry.
+    fingerprint: Option<FingerprintFailure>,
+    phase: FingerprintPhase,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum FingerprintPhase {
+    InitialHost,
+    SetupHost,
+    DockerDns,
+    SudoVerification,
+    ContainerAvailability,
+    ContainerDisable,
+    ContainerVerification,
+    Other,
+}
+
+impl From<StartupCheck> for FingerprintPhase {
+    fn from(check: StartupCheck) -> Self {
+        match check {
+            StartupCheck::InitialHost => Self::InitialHost,
+            StartupCheck::SetupHost => Self::SetupHost,
+            StartupCheck::DockerDns => Self::DockerDns,
+            StartupCheck::ContainerAvailability => Self::ContainerAvailability,
+            StartupCheck::ContainerDisable => Self::ContainerDisable,
+            StartupCheck::ContainerVerification => Self::ContainerVerification,
+            _ => Self::Other,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum FingerprintFailure {
+    HostIdentity,
+    ExecutableVerification,
+    RunnerIdentity,
+    DockerAvailability,
+    DockerQuery,
+    DockerWorkloads,
+    GroupProbe,
+    MissingGroup,
+    UnreviewedGroup,
+    AccessProbe,
+    AccessControl,
+    AccessIdentity,
+    AccessPermission,
+    AccessStderr,
+    AccessStdout,
+    AccessExit,
+    SudoCapture,
+    SudoGrant,
+    SudoSyntax,
+    SudoChanged,
+    SocketProof,
+    Other,
+}
+
+impl FingerprintFailure {
+    // Keep this projection and the Action's pair allowlist in sync.
+    fn labels(self) -> (&'static str, &'static str) {
+        match self {
+            Self::HostIdentity => ("host_identity", "unverified"),
+            Self::ExecutableVerification => ("trusted_executables", "unverified"),
+            Self::RunnerIdentity => ("runner_identity", "unverified"),
+            Self::DockerAvailability => ("docker", "availability"),
+            Self::DockerQuery => ("docker", "query_failed"),
+            Self::DockerWorkloads => ("docker", "workloads_present"),
+            Self::GroupProbe => ("runner_groups", "unverified"),
+            Self::MissingGroup => ("runner_groups", "missing_required"),
+            Self::UnreviewedGroup => ("runner_groups", "unreviewed"),
+            Self::AccessProbe => ("runner_access", "unverified"),
+            Self::AccessControl => ("runner_access", "control_mismatch"),
+            Self::AccessIdentity => ("runner_access", "identity_changed"),
+            Self::AccessPermission => ("runner_access", "permission_mismatch"),
+            Self::AccessStderr => ("runner_access", "unexpected_stderr"),
+            Self::AccessStdout => ("runner_access", "unexpected_stdout"),
+            Self::AccessExit => ("runner_access", "unexpected_exit"),
+            Self::SudoCapture => ("sudo_policy", "capture"),
+            Self::SudoGrant => ("sudo_policy", "grant"),
+            Self::SudoSyntax => ("sudo_policy", "syntax"),
+            Self::SudoChanged => ("sudo_policy", "changed"),
+            Self::SocketProof => ("control_sockets", "unverified"),
+            Self::Other => ("other", "unverified"),
+        }
+    }
 }
 
 impl LockdownError {
@@ -58,6 +144,41 @@ impl LockdownError {
         Self {
             code,
             message: message.into(),
+            fingerprint: None,
+            phase: FingerprintPhase::Other,
+        }
+    }
+
+    fn at_check(mut self, failure: FingerprintFailure) -> Self {
+        if self.code == "unsupported_host_fingerprint" {
+            self.fingerprint.get_or_insert(failure);
+        }
+        self
+    }
+
+    fn at_phase(mut self, phase: FingerprintPhase) -> Self {
+        if self.code == "unsupported_host_fingerprint" && self.phase == FingerprintPhase::Other {
+            self.phase = phase;
+        }
+        self
+    }
+
+    fn fingerprint_diagnostic(&self) -> Option<serde_json::Value> {
+        if self.code != "unsupported_host_fingerprint" {
+            return None;
+        }
+        let (check, detail) = self
+            .fingerprint
+            .unwrap_or(FingerprintFailure::Other)
+            .labels();
+        Some(serde_json::json!({"fence_host_fingerprint": {
+            "startup_check": self.phase, "fingerprint_check": check, "fingerprint_detail": detail
+        }}))
+    }
+
+    pub(crate) fn emit_fingerprint_diagnostic(&self) {
+        if let Some(diagnostic) = self.fingerprint_diagnostic() {
+            eprintln!("{diagnostic}");
         }
     }
 }
@@ -433,7 +554,13 @@ impl SystemLockdownControl {
         &self,
         startup_check: StartupCheck,
     ) -> Result<bool, LockdownError> {
-        runner_docker_available(&self.executables, self.docker_check(startup_check))
+        runner_docker_available(&self.executables, self.docker_check(startup_check)).map_err(
+            |error| {
+                error
+                    .at_check(FingerprintFailure::DockerAvailability)
+                    .at_phase(startup_check.into())
+            },
+        )
     }
 
     pub(crate) fn verify_supported_host_at(
@@ -441,13 +568,14 @@ impl SystemLockdownControl {
         startup_check: StartupCheck,
     ) -> Result<(), LockdownError> {
         let executables = &self.executables;
-        executables
+        let pins = executables
             .verify_all()
-            .map_err(|_| unsupported_fingerprint())?;
-        self.sudo_source_pins = Some(verify_host_capabilities(
-            executables,
-            self.docker_check(startup_check),
-        )?);
+            .map_err(|_| {
+                unsupported_fingerprint().at_check(FingerprintFailure::ExecutableVerification)
+            })
+            .and_then(|()| verify_host_capabilities(executables, self.docker_check(startup_check)))
+            .map_err(|error| error.at_phase(startup_check.into()))?;
+        self.sudo_source_pins = Some(pins);
         Ok(())
     }
 }
@@ -461,18 +589,22 @@ impl LockdownControl for SystemLockdownControl {
         let executables = &self.executables;
         executables
             .verify_all()
-            .map_err(|_| unsupported_fingerprint())?;
-        self.verify_sudo_baseline()?;
-        verify_sudo_providers(executables, SudoCapability::Available)?;
-        self.verify_sudo_baseline()?;
-        Ok(())
+            .map_err(|_| {
+                unsupported_fingerprint().at_check(FingerprintFailure::ExecutableVerification)
+            })
+            .and_then(|()| self.verify_sudo_baseline())
+            .and_then(|()| verify_sudo_providers(executables, SudoCapability::Available))
+            .and_then(|()| self.verify_sudo_baseline())
+            .map_err(|error| error.at_phase(FingerprintPhase::SudoVerification))
     }
 
     fn verify_containers_available(&mut self) -> Result<(), LockdownError> {
         let executables = &self.executables;
-        executables
-            .verify_all()
-            .map_err(|_| unsupported_fingerprint())?;
+        executables.verify_all().map_err(|_| {
+            unsupported_fingerprint()
+                .at_check(FingerprintFailure::ExecutableVerification)
+                .at_phase(FingerprintPhase::ContainerAvailability)
+        })?;
         if self.docker_available(StartupCheck::ContainerAvailability)? {
             Ok(())
         } else {
@@ -665,12 +797,13 @@ impl SystemLockdownControl {
         let expected = self
             .sudo_source_pins
             .as_deref()
-            .ok_or_else(unsupported_fingerprint)?;
-        let observed = capture_sudo_sources(&self.executables)?;
+            .ok_or_else(|| unsupported_fingerprint().at_check(FingerprintFailure::SudoCapture))?;
+        let observed = capture_sudo_sources(&self.executables)
+            .map_err(|error| error.at_check(FingerprintFailure::SudoCapture))?;
         if observed == expected {
             Ok(())
         } else {
-            Err(unsupported_fingerprint())
+            Err(unsupported_fingerprint().at_check(FingerprintFailure::SudoChanged))
         }
     }
 }
@@ -913,7 +1046,7 @@ fn verify_runner_access_probes(executables: &TrustedExecutableSet) -> Result<(),
     if !runner_path_writable(executables, OsStr::new("/dev/null"), COMMAND_TIMEOUT)?
         || runner_path_writable(executables, OsStr::new("/"), COMMAND_TIMEOUT)?
     {
-        return Err(unsupported_fingerprint());
+        return Err(unsupported_fingerprint().at_check(FingerprintFailure::AccessControl));
     }
     let (trusted, ancestors) = executables.reviewed_access_layout();
     let plan = runner_access_probe_plan(
@@ -921,7 +1054,8 @@ fn verify_runner_access_probes(executables: &TrustedExecutableSet) -> Result<(),
         &ancestors,
         executables.contains(TrustedExecutable::Docker),
     );
-    let baselines = collect_runner_probe_baselines(&plan)?;
+    let baselines = collect_runner_probe_baselines(&plan)
+        .map_err(|error| error.at_check(FingerprintFailure::AccessIdentity))?;
     for spec in plan {
         let expected = baselines
             .get(spec.target.path())
@@ -935,7 +1069,7 @@ fn verify_runner_access_probes(executables: &TrustedExecutableSet) -> Result<(),
     }
     executables
         .verify_all()
-        .map_err(|_| unsupported_fingerprint())
+        .map_err(|_| unsupported_fingerprint().at_check(FingerprintFailure::ExecutableVerification))
 }
 
 fn verify_identity_bound_probe<Identity, Observe, Probe>(
@@ -949,14 +1083,14 @@ where
     Observe: FnMut() -> Result<Identity, LockdownError>,
     Probe: FnMut(RunnerAccessProbe) -> Result<bool, LockdownError>,
 {
-    if &observe()? != expected {
-        return Err(unsupported_fingerprint());
+    if &observe().map_err(|error| error.at_check(FingerprintFailure::AccessIdentity))? != expected {
+        return Err(unsupported_fingerprint().at_check(FingerprintFailure::AccessIdentity));
     }
     if !run_probe(probe)? {
-        return Err(unsupported_fingerprint());
+        return Err(unsupported_fingerprint().at_check(FingerprintFailure::AccessPermission));
     }
-    if &observe()? != expected {
-        return Err(unsupported_fingerprint());
+    if &observe().map_err(|error| error.at_check(FingerprintFailure::AccessIdentity))? != expected {
+        return Err(unsupported_fingerprint().at_check(FingerprintFailure::AccessIdentity));
     }
     Ok(())
 }
@@ -975,13 +1109,16 @@ fn run_runner_access_probe(
 }
 
 fn clean_test_result(output: Output) -> Result<bool, LockdownError> {
-    match (
-        output.status.code(),
-        output.stdout.is_empty() && output.stderr.is_empty(),
-    ) {
-        (Some(0), true) => Ok(true),
-        (Some(1), true) => Ok(false),
-        _ => Err(unsupported_fingerprint()),
+    if !output.stderr.is_empty() {
+        return Err(unsupported_fingerprint().at_check(FingerprintFailure::AccessStderr));
+    }
+    if !output.stdout.is_empty() {
+        return Err(unsupported_fingerprint().at_check(FingerprintFailure::AccessStdout));
+    }
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(unsupported_fingerprint().at_check(FingerprintFailure::AccessExit)),
     }
 }
 
@@ -1074,32 +1211,51 @@ fn verify_host_capabilities(
     check: DockerCheck<'_>,
 ) -> Result<Vec<SudoPolicySourcePin>, LockdownError> {
     let accepted = hosted_runner_fingerprint_requirement().accepted;
-    verify_host_identity(&accepted)?;
-    executables
-        .verify_all()
-        .map_err(|_| unsupported_fingerprint())?;
-    verify_runner_identity(executables, &accepted)?;
-    let docker_available = runner_docker_available(executables, check)?;
+    verify_host_identity(&accepted)
+        .map_err(|error| error.at_check(FingerprintFailure::HostIdentity))?;
+    executables.verify_all().map_err(|_| {
+        unsupported_fingerprint().at_check(FingerprintFailure::ExecutableVerification)
+    })?;
+    verify_runner_identity(executables, &accepted)
+        .map_err(|error| error.at_check(FingerprintFailure::RunnerIdentity))?;
+    let docker_available = runner_docker_available(executables, check)
+        .map_err(|error| error.at_check(FingerprintFailure::DockerAvailability))?;
     if docker_available {
-        let workloads = runner_docker_ps(executables, check)?;
-        if !workloads.status.success() || !workloads.stdout.is_empty() {
-            return Err(unsupported_fingerprint());
+        let workloads = runner_docker_ps(executables, check)
+            .map_err(|error| error.at_check(FingerprintFailure::DockerQuery))?;
+        if !workloads.status.success() {
+            return Err(unsupported_fingerprint().at_check(FingerprintFailure::DockerQuery));
+        }
+        if !workloads.stdout.is_empty() {
+            return Err(unsupported_fingerprint().at_check(FingerprintFailure::DockerWorkloads));
         }
     }
-    verify_reviewed_runner_groups(executables, &accepted, docker_available)?;
-    verify_runner_access_probes(executables)?;
-    let sudo_source_pins = capture_sudo_sources(executables).map_err(unsupported_sudo_policy)?;
+    verify_reviewed_runner_groups(executables, &accepted, docker_available)
+        .map_err(|error| error.at_check(FingerprintFailure::GroupProbe))?;
+    verify_runner_access_probes(executables)
+        .map_err(|error| error.at_check(FingerprintFailure::AccessProbe))?;
+    let sudo_source_pins = capture_sudo_sources(executables).map_err(|error| {
+        unsupported_sudo_policy(error).at_check(FingerprintFailure::SudoCapture)
+    })?;
     if discover_runner_sudo_source_names(executables, &sudo_source_pins)
-        .map_err(unsupported_sudo_policy)?
+        .map_err(|error| unsupported_sudo_policy(error).at_check(FingerprintFailure::SudoGrant))?
         .is_empty()
     {
-        return Err(unsupported_sudo_policy(unsupported_fingerprint()));
+        return Err(unsupported_sudo_policy(unsupported_fingerprint())
+            .at_check(FingerprintFailure::SudoGrant));
     }
-    if !sudo_syntax_valid(executables, &RESTORED_SUDO_VISUDO_ARGUMENTS)? {
-        return Err(unsupported_sudo_policy(unsupported_fingerprint()));
+    if !sudo_syntax_valid(executables, &RESTORED_SUDO_VISUDO_ARGUMENTS)
+        .map_err(|error| error.at_check(FingerprintFailure::SudoSyntax))?
+    {
+        return Err(unsupported_sudo_policy(unsupported_fingerprint())
+            .at_check(FingerprintFailure::SudoSyntax));
     }
-    if capture_sudo_sources(executables).map_err(unsupported_sudo_policy)? != sudo_source_pins {
-        return Err(unsupported_sudo_policy(unsupported_fingerprint()));
+    if capture_sudo_sources(executables)
+        .map_err(|error| unsupported_sudo_policy(error).at_check(FingerprintFailure::SudoCapture))?
+        != sudo_source_pins
+    {
+        return Err(unsupported_sudo_policy(unsupported_fingerprint())
+            .at_check(FingerprintFailure::SudoChanged));
     }
     Ok(sudo_source_pins)
 }
@@ -1125,11 +1281,11 @@ fn verify_reviewed_runner_groups(
         .iter()
         .copied()
         .collect::<BTreeSet<_>>();
-    if !observed.contains("runner")
-        || docker_available && !observed.contains("docker")
-        || !observed.is_subset(&reviewed)
-    {
-        return Err(unsupported_runner_groups());
+    if !observed.contains("runner") || docker_available && !observed.contains("docker") {
+        return Err(unsupported_runner_groups().at_check(FingerprintFailure::MissingGroup));
+    }
+    if !observed.is_subset(&reviewed) {
+        return Err(unsupported_runner_groups().at_check(FingerprintFailure::UnreviewedGroup));
     }
     Ok(())
 }
@@ -2428,15 +2584,12 @@ fn unsupported_runner_groups() -> LockdownError {
     )
 }
 
-fn unsupported_sudo_policy(error: LockdownError) -> LockdownError {
+fn unsupported_sudo_policy(mut error: LockdownError) -> LockdownError {
     if error.code == "unsupported_host_fingerprint" {
-        LockdownError::new(
-            error.code,
-            "sudo policy is unsafe, invalid, changed, or lacks a reviewed runner grant",
-        )
-    } else {
-        error
+        error.message =
+            "sudo policy is unsafe, invalid, changed, or lacks a reviewed runner grant".into();
     }
+    error
 }
 
 #[cfg(test)]
@@ -2784,16 +2937,17 @@ mod tests {
         .unwrap();
 
         let mut observations = [7_u64, 7].into_iter();
+        let failure = verify_identity_bound_probe(
+            &7,
+            || Ok(observations.next().unwrap()),
+            |_| Ok(false),
+            RunnerAccessProbe::Executable,
+        )
+        .unwrap_err();
+        assert_eq!(failure.code, "unsupported_host_fingerprint");
         assert_eq!(
-            verify_identity_bound_probe(
-                &7,
-                || Ok(observations.next().unwrap()),
-                |_| Ok(false),
-                RunnerAccessProbe::Executable,
-            )
-            .unwrap_err()
-            .code,
-            "unsupported_host_fingerprint"
+            failure.fingerprint,
+            Some(FingerprintFailure::AccessPermission)
         );
 
         let mut observations = [7_u64, 7].into_iter();
@@ -2817,33 +2971,104 @@ mod tests {
         let mut before_drift = [8_u64].into_iter();
         let probe_ran = Rc::new(RefCell::new(false));
         let probe_ran_for_closure = Rc::clone(&probe_ran);
+        let failure = verify_identity_bound_probe(
+            &7,
+            || Ok(before_drift.next().unwrap()),
+            move |_| {
+                *probe_ran_for_closure.borrow_mut() = true;
+                Ok(true)
+            },
+            RunnerAccessProbe::Executable,
+        )
+        .unwrap_err();
+        assert_eq!(failure.code, "unsupported_host_fingerprint");
         assert_eq!(
-            verify_identity_bound_probe(
-                &7,
-                || Ok(before_drift.next().unwrap()),
-                move |_| {
-                    *probe_ran_for_closure.borrow_mut() = true;
-                    Ok(true)
-                },
-                RunnerAccessProbe::Executable,
-            )
-            .unwrap_err()
-            .code,
-            "unsupported_host_fingerprint"
+            failure.fingerprint,
+            Some(FingerprintFailure::AccessIdentity)
         );
         assert!(!*probe_ran.borrow());
 
         let mut after_drift = [7_u64, 8].into_iter();
+        let failure = verify_identity_bound_probe(
+            &7,
+            || Ok(after_drift.next().unwrap()),
+            |_| Ok(true),
+            RunnerAccessProbe::Executable,
+        )
+        .unwrap_err();
+        assert_eq!(failure.code, "unsupported_host_fingerprint");
         assert_eq!(
-            verify_identity_bound_probe(
-                &7,
-                || Ok(after_drift.next().unwrap()),
-                |_| Ok(true),
-                RunnerAccessProbe::Executable,
-            )
-            .unwrap_err()
-            .code,
-            "unsupported_host_fingerprint"
+            failure.fingerprint,
+            Some(FingerprintFailure::AccessIdentity)
+        );
+    }
+
+    #[test]
+    fn runner_access_probes_keep_rejecting_output_and_invalid_exits_without_logging_data() {
+        let output = |status: i32, stdout: &[u8], stderr: &[u8]| Output {
+            status: ExitStatus::from_raw(status),
+            stdout: stdout.to_vec(),
+            stderr: stderr.to_vec(),
+        };
+        assert!(clean_test_result(output(0, b"", b"")).unwrap());
+        assert!(!clean_test_result(output(1 << 8, b"", b"")).unwrap());
+        let private = b"private_fixture_value\n::error::injected";
+        for (result, detail) in [
+            (output(0, b"", private), "unexpected_stderr"),
+            (output(1 << 8, b"", private), "unexpected_stderr"),
+            (output(0, private, b""), "unexpected_stdout"),
+            (output(2 << 8, b"", b""), "unexpected_exit"),
+            (output(9, b"", b""), "unexpected_exit"),
+        ] {
+            let error = clean_test_result(result)
+                .unwrap_err()
+                .at_check(FingerprintFailure::AccessProbe)
+                .at_phase(StartupCheck::SetupHost.into())
+                .at_phase(StartupCheck::InitialHost.into());
+            assert_eq!(error.code, "unsupported_host_fingerprint");
+            assert_eq!(
+                error.fingerprint_diagnostic(),
+                Some(serde_json::json!({
+                    "fence_host_fingerprint": {
+                        "startup_check": "setup_host",
+                        "fingerprint_check": "runner_access",
+                        "fingerprint_detail": detail
+                    }
+                }))
+            );
+            assert!(!error.message.contains("private_fixture_value"));
+        }
+    }
+
+    #[test]
+    fn fingerprint_diagnostics_preserve_the_first_check_and_never_relabel_other_errors() {
+        let mut source = unsupported_fingerprint()
+            .at_check(FingerprintFailure::SudoChanged)
+            .at_phase(StartupCheck::InitialHost.into());
+        source.message = "private_fixture_value".into();
+        let filtered = unsupported_sudo_policy(source).at_check(FingerprintFailure::SudoCapture);
+        assert_eq!(
+            filtered.fingerprint_diagnostic(),
+            Some(serde_json::json!({
+                "fence_host_fingerprint": {
+                    "startup_check": "initial_host",
+                    "fingerprint_check": "sudo_policy",
+                    "fingerprint_detail": "changed"
+                }
+            }))
+        );
+        let unrelated = LockdownError::new("lockdown_command_timeout", "private_fixture_value")
+            .at_check(FingerprintFailure::DockerQuery)
+            .at_phase(FingerprintPhase::DockerDns);
+        assert_eq!(unrelated.code, "lockdown_command_timeout");
+        assert!(unrelated.fingerprint_diagnostic().is_none());
+        assert_eq!(
+            unsupported_fingerprint().fingerprint_diagnostic(),
+            Some(serde_json::json!({
+                "fence_host_fingerprint": {
+                    "startup_check": "other", "fingerprint_check": "other", "fingerprint_detail": "unverified"
+                }
+            }))
         );
     }
 

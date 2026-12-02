@@ -1,4 +1,5 @@
 use crate::IMPLEMENTATION_PHASE;
+use crate::cloud::Cloud;
 use crate::config::{
     ContainerPolicy, DestinationType, MAX_ALLOWANCES, MAX_EXPANDED_RULES, MAX_FINDINGS,
     MAX_REPORT_BYTES, MAX_RESOLVED_ADDRESSES, MAX_USER_WILDCARD_AUTHORIZATIONS,
@@ -7,10 +8,12 @@ use crate::config::{
 };
 use crate::error::ErrorDetail;
 use crate::hostname_policy::{RuntimeHostnamePolicy, build_runtime_hostname_policy};
-use crate::nft::{NetworkEnforcementPreview, build_dns_mediated_preview, implicit_ipv6_control};
+use crate::nft::{
+    NetworkEnforcementPreview, build_dns_mediated_preview_for_cloud, implicit_ipv6_control,
+};
 use crate::platform_profile::{
     DnsMediatedCompatibilityPlan, GITHUB_HOSTED_WORKFLOW_BOOTSTRAP_PROFILE_ID,
-    github_hosted_workflow_bootstrap_dns_mediation_plan,
+    github_hosted_workflow_bootstrap_dns_mediation_plan_for_cloud,
 };
 use crate::resolver::{Resolution, ResolveError, Resolver};
 use serde::Serialize;
@@ -91,6 +94,7 @@ pub struct PlatformProfilePlan {
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize)]
 pub struct PlanData {
+    pub cloud: Cloud,
     pub implementation_phase: &'static str,
     pub configuration_schema_version: u32,
     pub selected_mode: Mode,
@@ -133,16 +137,24 @@ pub fn build_plan(
     config: NormalizedConfig,
     resolver: &dyn Resolver,
 ) -> Result<PlanData, ErrorDetail> {
-    build_plan_inner(config, Some(resolver))
+    build_plan_inner(config, Some(resolver), Cloud::Azure)
 }
 
 pub fn build_activation_plan(config: NormalizedConfig) -> Result<PlanData, ErrorDetail> {
-    build_plan_inner(config, None)
+    build_activation_plan_for_cloud(config, Cloud::Azure)
+}
+
+pub fn build_activation_plan_for_cloud(
+    config: NormalizedConfig,
+    cloud: Cloud,
+) -> Result<PlanData, ErrorDetail> {
+    build_plan_inner(config, None, cloud)
 }
 
 fn build_plan_inner(
     config: NormalizedConfig,
     resolver: Option<&dyn Resolver>,
+    cloud: Cloud,
 ) -> Result<PlanData, ErrorDetail> {
     let runtime_hostname_policy = build_runtime_hostname_policy(&config);
     let platform_requested_policy = platform_requested_allowances(config.platform_profile);
@@ -260,9 +272,11 @@ fn build_plan_inner(
         platform_requested_policy,
         platform_effective_policy,
         platform_resolution_results,
+        cloud,
     );
-    let policy_hash = policy_hash(&config);
-    let network_enforcement_preview = build_dns_mediated_preview(config.mode, &effective_policy);
+    let policy_hash = policy_hash(&config, cloud);
+    let network_enforcement_preview =
+        build_dns_mediated_preview_for_cloud(config.mode, &effective_policy, cloud);
     let ruleset_hash = sha256_hex(network_enforcement_preview.ruleset.as_bytes());
     let assurance_status = assurance_status(config.mode, config.container_policy);
     let limitations = limitations(
@@ -275,6 +289,7 @@ fn build_plan_inner(
         expanded_rules_before_deduplication - effective_policy.len();
 
     Ok(PlanData {
+        cloud,
         implementation_phase: IMPLEMENTATION_PHASE,
         configuration_schema_version: config.schema_version,
         selected_mode: config.mode,
@@ -379,6 +394,7 @@ fn platform_plan(
     requested_allowances: Vec<NormalizedAllowance>,
     effective_allowances: Vec<EffectiveAllowance>,
     frozen_resolution_results: Vec<ResolutionResult>,
+    cloud: Cloud,
 ) -> PlatformProfilePlan {
     match profile {
         PlatformProfile::GithubHostedWorkflowBootstrapV5 => {
@@ -393,9 +409,13 @@ fn platform_plan(
                 "resolved_workflow_bootstrap_ip_addresses_may_serve_additional_destinations",
                 "post_ready_codeload_traffic_is_not_authorized",
                 "runner_authorized_results_storage_accounts_remain_egress_channels",
-                "root_owned_azure_wireserver_tcp_ports_remain_egress_channels",
-                "azure_instance_metadata_tcp_80_remains_an_egress_channel",
             ];
+            if cloud == Cloud::Azure {
+                limitations.extend([
+                    "root_owned_azure_wireserver_tcp_ports_remain_egress_channels",
+                    "azure_instance_metadata_tcp_80_remains_an_egress_channel",
+                ]);
+            }
             if disable_broad_github_domains {
                 limitations.push("broad_github_compatibility_destinations_disabled");
                 limitations.push("dynamic_githubapp_suffix_authorization_disabled");
@@ -420,9 +440,10 @@ fn platform_plan(
                 effective_allowances,
                 frozen_resolution_results,
                 dns_mediated_compatibility: Some(
-                    github_hosted_workflow_bootstrap_dns_mediation_plan(
+                    github_hosted_workflow_bootstrap_dns_mediation_plan_for_cloud(
                         disable_broad_github_domains,
                         allow_github_artifacts,
+                        cloud,
                     ),
                 ),
                 limitations,
@@ -489,7 +510,7 @@ fn runtime_paths(invocation_id: &str) -> RuntimePaths {
     }
 }
 
-fn policy_hash(config: &NormalizedConfig) -> String {
+fn policy_hash(config: &NormalizedConfig, cloud: Cloud) -> String {
     let bytes = serde_json::to_vec(&PolicyHashInput {
         policy_hash_schema_version: POLICY_HASH_SCHEMA_VERSION,
         mode: config.mode,
@@ -497,9 +518,10 @@ fn policy_hash(config: &NormalizedConfig) -> String {
         allow_github_artifacts: config.allow_github_artifacts,
         platform_profile: config.platform_profile.id(),
         platform_profile_dns_mediated_compatibility: Some(
-            github_hosted_workflow_bootstrap_dns_mediation_plan(
+            github_hosted_workflow_bootstrap_dns_mediation_plan_for_cloud(
                 config.disable_broad_github_domains,
                 config.allow_github_artifacts,
+                cloud,
             ),
         ),
         allowlist: &config.requested_allowances,
@@ -1166,5 +1188,32 @@ mod tests {
         assert_ne!(plan.policy_hash, different_transport.policy_hash);
         assert_eq!(plan.ruleset_hash, different_depth.ruleset_hash);
         assert_eq!(plan.ruleset_hash, different_transport.ruleset_hash);
+    }
+    #[test]
+    fn cloud_binds_activation_policy_ruleset_and_limitations() {
+        for mode in ["audit", "block"] {
+            let config = parse(&format!(
+                r#"{{"schema_version":1,"mode":"{mode}","invocation_id":"cloud","allowlist":[]}}"#
+            ));
+            let azure = build_activation_plan(config.clone()).unwrap();
+            let aws = build_activation_plan_for_cloud(config, Cloud::Aws).unwrap();
+            assert_eq!(azure.cloud, Cloud::Azure);
+            assert_eq!(aws.cloud, Cloud::Aws);
+            assert_ne!(azure.policy_hash, aws.policy_hash);
+            assert_ne!(azure.ruleset_hash, aws.ruleset_hash);
+            assert!(
+                !aws.platform_profile
+                    .limitations
+                    .iter()
+                    .any(|v| v.contains("azure"))
+            );
+            assert_eq!(
+                aws.platform_profile
+                    .dns_mediated_compatibility
+                    .unwrap()
+                    .upstream_dns,
+                Cloud::Aws.dns_endpoint()
+            );
+        }
     }
 }

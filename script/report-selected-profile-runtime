@@ -47,6 +47,8 @@ report_path, dns_path, production_path = (pathlib.Path(item) for item in sys.arg
 report = json.loads(report_path.read_text(encoding="utf-8"))
 dns = json.loads(dns_path.read_text(encoding="utf-8"))
 require(report["status"] == "selected_profile_runtime_test_only")
+require(report["cloud"] in {"aws", "azure"})
+require(report["cloud"] == dns["cloud"])
 require(report["runtime_evidence_schema_version"] == 5)
 require(report["network_verification_status"] == "verified")
 require(report["sudo_status"] == "disabled_verified")
@@ -68,6 +70,7 @@ summary = {
     "schema_version": 1,
     "runtime_evidence_schema_version": report["runtime_evidence_schema_version"],
     "status": "selected_profile_runtime_late_report_test_only",
+    "cloud": report["cloud"],
     "profile_realization_id": dns["profile_realization_id"],
     "platform_profile_id": dns["platform_profile_id"],
     "policy_hash_schema_version": report["policy_hash_schema_version"],

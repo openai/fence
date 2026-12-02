@@ -1,5 +1,6 @@
 #![cfg(target_os = "linux")]
 
+use fence::cloud::Cloud;
 use fence::config::{
     DestinationType, MAX_FINDINGS, MAX_REPORT_BYTES, Mode, Protocol, parse_and_normalize,
 };
@@ -7,17 +8,20 @@ use fence::findings::FindingCollection;
 use fence::lifecycle::run_resident_test_service;
 use fence::nflog::NflogReader;
 use fence::nft::{
-    DNS_MEDIATOR_UPSTREAM_ADDRESS, DNS_MEDIATOR_UPSTREAM_PORT, NFT_HOOK_PRIORITY,
-    NetworkEvidenceCounters, expected_dns_mediated_owned_state, expected_owned_state,
-    render_dns_mediated_replacement_ruleset, render_dns_mediated_ruleset, render_ruleset,
-    unapplied_test_evidence_model,
+    DNS_MEDIATOR_UPSTREAM_PORT, NFT_HOOK_PRIORITY, NetworkEvidenceCounters,
+    expected_dns_mediated_owned_state, expected_dns_mediated_owned_state_for_cloud,
+    expected_owned_state, render_dns_mediated_replacement_ruleset,
+    render_dns_mediated_replacement_ruleset_for_cloud, render_dns_mediated_ruleset,
+    render_dns_mediated_ruleset_for_cloud, render_ruleset, unapplied_test_evidence_model,
 };
 use fence::nft_backend::{
     BackendError, IP_BINARY_PATH, NativeNftBackend, NftExecutor, NftOperation, SystemNftExecutor,
     write_test_evidence,
 };
 use fence::plan::{EffectiveAllowance, build_plan};
-use fence::platform_profile::{AZURE_WIRESERVER_ADDRESS, AZURE_WIRESERVER_TCP_PORTS};
+use fence::platform_profile::{
+    AZURE_INSTANCE_METADATA_ADDRESS, AZURE_WIRESERVER_ADDRESS, AZURE_WIRESERVER_TCP_PORTS,
+};
 use fence::resolver::{Resolution, ResolveError, Resolver};
 use fence::runtime::{RESIDENT_EVIDENCE_STATUS, TEST_READY_STATUS};
 use std::fs;
@@ -442,18 +446,36 @@ fn block_and_audit_output_paths_emit_only_test_evidence() {
 fn dns_mediator_guard_handles_conntrack_principal_transfer_by_mode() {
     require_root();
 
-    run_dns_mediator_conntrack_reuse_scenario(Mode::Block);
-    run_dns_mediator_conntrack_reuse_scenario(Mode::Audit);
+    for cloud in [Cloud::Azure, Cloud::Aws] {
+        for mode in [Mode::Block, Mode::Audit] {
+            run_dns_mediator_conntrack_reuse_scenario(mode, cloud);
+        }
+    }
 }
 
 #[test]
 #[ignore = "requires Linux root network namespaces and native nftables"]
 fn wireserver_is_root_host_only_despite_overlapping_allowance_and_established_connection() {
     require_root();
+    check_platform_tcp(
+        Cloud::Azure,
+        AZURE_WIRESERVER_ADDRESS,
+        &AZURE_WIRESERVER_TCP_PORTS,
+    );
+}
+
+#[test]
+#[ignore = "requires Linux root network namespaces and native nftables"]
+fn aws_metadata_is_reserved_on_host_and_forward_even_with_overlapping_grants() {
+    require_root();
+    check_platform_tcp(Cloud::Aws, AZURE_INSTANCE_METADATA_ADDRESS, &[80]);
+}
+
+fn check_platform_tcp(cloud: Cloud, address: &str, ports: &[u16]) {
     let topology = RoutedTopology::new();
-    // All three namespaces have only veth routes, no default route. The exact
-    // WireServer address terminates at our recording listener, never at Azure.
-    let address = AZURE_WIRESERVER_ADDRESS;
+    // Every namespace has only veth routes, no default route. The fixed
+    // platform address terminates at our mock, never at a cloud service.
+    fs::create_dir_all(evidence_root()).unwrap();
     let prefix = format!("{address}/32");
     in_namespace(
         &topology.sink,
@@ -472,18 +494,26 @@ fn wireserver_is_root_host_only_despite_overlapping_allowance_and_established_co
     }
 
     let mut nft = backend(&topology.router);
-    for port in AZURE_WIRESERVER_TCP_PORTS {
-        let received = evidence_root().join(format!("wireserver-{port}-received"));
-        let _listener = start_wireserver_listener(&topology.sink, port, &received);
+    for &port in ports {
+        let received = evidence_root().join(format!("platform-{cloud:?}-{port}-received"));
+        let _listener = start_platform_listener(&topology.sink, address, port, &received);
         wait_for_path(&received);
 
-        let empty = render_dns_mediated_ruleset(Mode::Block, &[]);
+        let empty = render_dns_mediated_ruleset_for_cloud(Mode::Block, &[], cloud);
         nft.preflight(&empty).unwrap();
         nft.apply_provisional(&empty).unwrap();
-        nft.verify_owned_state(&expected_dns_mediated_owned_state(Mode::Block, &[]))
-            .unwrap();
-        assert!(send_traffic(&topology.router, address, "tcp", port, "root"));
-        let mut expected = String::from("root");
+        nft.verify_owned_state(&expected_dns_mediated_owned_state_for_cloud(
+            Mode::Block,
+            &[],
+            cloud,
+        ))
+        .unwrap();
+        let root_allowed = cloud == Cloud::Azure;
+        assert_eq!(
+            send_traffic(&topology.router, address, "tcp", port, "root"),
+            root_allowed
+        );
+        let mut expected = String::from(if root_allowed { "root" } else { "" });
 
         // A covering CIDR must not grant local runner or forwarded access.
         let overlap = [EffectiveAllowance {
@@ -493,16 +523,24 @@ fn wireserver_is_root_host_only_despite_overlapping_allowance_and_established_co
             port,
         }];
         let replace = |nft: &mut NativeNftBackend<_>, mode| {
-            nft.replace_owned_state(&render_dns_mediated_replacement_ruleset(mode, &overlap))
-                .unwrap();
-            nft.verify_owned_state(&expected_dns_mediated_owned_state(mode, &overlap))
-                .unwrap();
+            nft.replace_owned_state(&render_dns_mediated_replacement_ruleset_for_cloud(
+                mode, &overlap, cloud,
+            ))
+            .unwrap();
+            nft.verify_owned_state(&expected_dns_mediated_owned_state_for_cloud(
+                mode, &overlap, cloud,
+            ))
+            .unwrap();
         };
         replace(&mut nft, Mode::Audit);
         let mut probes = Vec::new();
-        for (namespace, user) in [(&topology.router, "runner"), (&topology.source, "root")] {
+        let mut clients = vec![(&topology.router, "runner"), (&topology.source, "root")];
+        if !root_allowed {
+            clients.push((&topology.router, "root"));
+        }
+        for (namespace, user) in clients {
             let before = nft.total_violation_packets().unwrap();
-            let mut probe = start_wireserver_probe(namespace, port, user);
+            let mut probe = start_platform_probe(namespace, address, port, user);
             let mut ready = BufReader::new(probe.0.stdout.take().unwrap()).lines();
             assert_eq!(ready.next().unwrap().unwrap(), "established in audit");
             assert!(nft.total_violation_packets().unwrap() > before);
@@ -510,7 +548,7 @@ fn wireserver_is_root_host_only_despite_overlapping_allowance_and_established_co
             probes.push(probe);
         }
 
-        // Both acknowledged connections and their conntrack entries stay live
+        // The acknowledged connections and their conntrack entries stay live
         // across the atomic replacement. Assert which bytes reached the sink.
         replace(&mut nft, Mode::Block);
         for mut probe in probes {
@@ -524,7 +562,12 @@ fn wireserver_is_root_host_only_despite_overlapping_allowance_and_established_co
     }
 }
 
-fn start_wireserver_listener(namespace: &str, port: u16, received: &Path) -> ChildGuard {
+fn start_platform_listener(
+    namespace: &str,
+    address: &str,
+    port: u16,
+    received: &Path,
+) -> ChildGuard {
     let script = r#"
 import pathlib, socketserver, sys
 address, port, received = sys.argv[1:]
@@ -539,19 +582,11 @@ with socketserver.ThreadingTCPServer((address, int(port)), Handler) as server:
     server.serve_forever()
 "#;
     let mut command = Command::new(IP_BINARY_PATH);
-    command.args([
-        "netns",
-        "exec",
-        namespace,
-        PYTHON,
-        "-c",
-        script,
-        AZURE_WIRESERVER_ADDRESS,
-    ]);
+    command.args(["netns", "exec", namespace, PYTHON, "-c", script, address]);
     ChildGuard(command.arg(port.to_string()).arg(received).spawn().unwrap())
 }
 
-fn start_wireserver_probe(namespace: &str, port: u16, user: &str) -> ChildGuard {
+fn start_platform_probe(namespace: &str, address: &str, port: u16, user: &str) -> ChildGuard {
     let script = r#"
 import os, pwd, socket, sys
 address, port, user = sys.argv[1:]
@@ -578,15 +613,7 @@ except (ConnectionError, TimeoutError):
     pass
 "#;
     let mut command = Command::new(IP_BINARY_PATH);
-    command.args([
-        "netns",
-        "exec",
-        namespace,
-        PYTHON,
-        "-c",
-        script,
-        AZURE_WIRESERVER_ADDRESS,
-    ]);
+    command.args(["netns", "exec", namespace, PYTHON, "-c", script, address]);
     ChildGuard(
         command
             .arg(port.to_string())
@@ -1000,13 +1027,14 @@ fn backend(namespace: &str) -> NativeNftBackend<SystemNftExecutor> {
     NativeNftBackend::new(SystemNftExecutor::in_test_network_namespace(namespace).unwrap())
 }
 
-fn run_dns_mediator_conntrack_reuse_scenario(mode: Mode) {
+fn run_dns_mediator_conntrack_reuse_scenario(mode: Mode, cloud: Cloud) {
     let topology = PeerTopology::new();
     let label = match mode {
         Mode::Block => "block",
         Mode::Audit => "audit",
     };
-    let resolver_prefix = format!("{DNS_MEDIATOR_UPSTREAM_ADDRESS}/32");
+    let address = cloud.dns_address();
+    let resolver_prefix = format!("{address}/32");
     in_namespace(
         &topology.server,
         IP_BINARY_PATH,
@@ -1020,20 +1048,34 @@ fn run_dns_mediator_conntrack_reuse_scenario(mode: Mode) {
 
     let root = evidence_root();
     fs::create_dir_all(&root).unwrap();
-    let ready = root.join(format!("dns-reuse-{label}-ready"));
-    let received = root.join(format!("dns-reuse-{label}-received"));
-    let mut listener = start_dns_reuse_listener(&topology.server, &ready, &received);
+    let ready = root.join(format!("dns-reuse-{cloud:?}-{label}-ready"));
+    let received = root.join(format!("dns-reuse-{cloud:?}-{label}-received"));
+    let mut listener = start_dns_reuse_listener(&topology.server, address, &ready, &received);
     wait_for_path(&ready);
 
     let mut nft = backend(&topology.client);
-    let program = render_dns_mediated_ruleset(mode, &[]);
+    // An explicit overlapping grant must not exempt a non-root socket on the
+    // reserved UDP tuple, even when it inherits a root-owned conntrack flow.
+    let overlap = [EffectiveAllowance {
+        destination_type: DestinationType::Cidr,
+        destination: match cloud {
+            Cloud::Azure => "168.63.129.0/24",
+            Cloud::Aws => "169.254.169.0/24",
+        }
+        .to_owned(),
+        protocol: Protocol::Udp,
+        port: DNS_MEDIATOR_UPSTREAM_PORT,
+    }];
+    let program = render_dns_mediated_ruleset_for_cloud(mode, &overlap, cloud);
     nft.preflight(&program).unwrap();
     nft.apply_provisional(&program).unwrap();
-    nft.verify_owned_state(&expected_dns_mediated_owned_state(mode, &[]))
-        .unwrap();
+    nft.verify_owned_state(&expected_dns_mediated_owned_state_for_cloud(
+        mode, &overlap, cloud,
+    ))
+    .unwrap();
     let violations_before = nft.total_violation_packets().unwrap();
 
-    let (root_port, runner_port, outcome) = run_dns_reuse_client(&topology.client, mode);
+    let (root_port, runner_port, outcome) = run_dns_reuse_client(&topology.client, address, mode);
     assert_eq!(root_port, runner_port);
     assert_eq!(
         outcome,
@@ -1057,7 +1099,12 @@ fn run_dns_mediator_conntrack_reuse_scenario(mode: Mode) {
     assert!(nft.rollback_pre_activation().unwrap());
 }
 
-fn start_dns_reuse_listener(namespace: &str, ready: &Path, received: &Path) -> ChildGuard {
+fn start_dns_reuse_listener(
+    namespace: &str,
+    address: &str,
+    ready: &Path,
+    received: &Path,
+) -> ChildGuard {
     let script = r#"
 import pathlib, socket, sys
 address, port, ready, received = sys.argv[1], int(sys.argv[2]), pathlib.Path(sys.argv[3]), pathlib.Path(sys.argv[4])
@@ -1088,7 +1135,7 @@ received.write_text(",".join(messages), encoding="ascii")
             PYTHON,
             "-c",
             script,
-            DNS_MEDIATOR_UPSTREAM_ADDRESS,
+            address,
             &DNS_MEDIATOR_UPSTREAM_PORT.to_string(),
             ready.to_str().unwrap(),
             received.to_str().unwrap(),
@@ -1098,7 +1145,7 @@ received.write_text(",".join(messages), encoding="ascii")
     ChildGuard(child)
 }
 
-fn run_dns_reuse_client(namespace: &str, mode: Mode) -> (u16, u16, String) {
+fn run_dns_reuse_client(namespace: &str, address: &str, mode: Mode) -> (u16, u16, String) {
     let runner_uid = account_id("-u", "runner");
     let runner_gid = account_id("-g", "runner");
     let mode = match mode {
@@ -1139,17 +1186,7 @@ print(root_port, runner_port, outcome)
     let uid = runner_uid.to_string();
     let gid = runner_gid.to_string();
     let args = [
-        "netns",
-        "exec",
-        namespace,
-        PYTHON,
-        "-c",
-        script,
-        DNS_MEDIATOR_UPSTREAM_ADDRESS,
-        &port,
-        &uid,
-        &gid,
-        mode,
+        "netns", "exec", namespace, PYTHON, "-c", script, address, &port, &uid, &gid, mode,
     ];
     let output = run_output(IP_BINARY_PATH, &args);
     assert!(

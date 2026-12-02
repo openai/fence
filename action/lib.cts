@@ -164,6 +164,9 @@ const STATIC_RESULTS_STORAGE_HOSTNAMES = new Set([
 const MAX_RESULTS_STORAGE_AUTHORIZATIONS = 4;
 const AZURE_WIRESERVER_ADDRESS = "168.63.129.16";
 const AZURE_WIRESERVER_TCP_PORTS = new Set([80, 32526]);
+const AWS_RESERVED_ADDRESSES = new Set([
+  "169.254.169.253", "169.254.169.254", "fd00:ec2::253", "fd00:ec2::254", AZURE_WIRESERVER_ADDRESS,
+]);
 const GITHUB_ARTIFACT_COMPATIBILITY_LIMITATIONS = [
   "github_artifact_compatibility_explicitly_enabled",
   "runner_owned_workflow_processes_can_authorize_bounded_results_storage",
@@ -1588,6 +1591,16 @@ function rejectCriticalFindings(findings: readonly unknown[]): void {
   }
 }
 
+function reviewedCloud(value: unknown): value is "azure" | "aws" {
+  return value === "azure" || value === "aws";
+}
+
+function validateDnsCloud(dnsEvidence: any, report: any): void {
+  if (!reviewedCloud(dnsEvidence?.cloud) || dnsEvidence.cloud !== report.cloud) {
+    fail("Fence DNS cloud does not match the resident report");
+  }
+}
+
 function validateReport(report: any, failOnCritical = true): any {
   if (report === null || Array.isArray(report) || typeof report !== "object") {
     fail("Fence report must be a JSON object");
@@ -1604,6 +1617,7 @@ function validateReport(report: any, failOnCritical = true): any {
   }
   const validIdentity =
     report.runtime_evidence_schema_version === RUNTIME_EVIDENCE_SCHEMA_VERSION &&
+    reviewedCloud(report.cloud) &&
     selectsReviewedProfile(report.platform_profile_id, report.profile_realization_id) &&
     report.policy_hash_schema_version === POLICY_HASH_SCHEMA_VERSION &&
     SHA256.test(report.policy_hash) &&
@@ -1705,6 +1719,8 @@ function validateReady(ready: any, report: any, phase: "setup" | "post" = "setup
   validateGithubArtifactCompatibilityEvidence(ready, "readiness");
   const validIdentity =
     ready.runtime_evidence_schema_version === RUNTIME_EVIDENCE_SCHEMA_VERSION &&
+    reviewedCloud(ready.cloud) &&
+    ready.cloud === report.cloud &&
     selectsReviewedProfile(ready.platform_profile_id, ready.profile_realization_id) &&
     ready.platform_profile_id === report.platform_profile_id &&
     ready.profile_realization_id === report.profile_realization_id &&
@@ -1741,6 +1757,7 @@ function validateDnsEvidence(dnsEvidence: any, report: any): any {
     fail("Fence DNS evidence must be a JSON object");
   }
   validateGithubArtifactCompatibilityEvidence(dnsEvidence, "DNS evidence");
+  validateDnsCloud(dnsEvidence, report);
   if (
     dnsEvidence.runtime_evidence_schema_version !== RUNTIME_EVIDENCE_SCHEMA_VERSION ||
     dnsEvidence.status !== report.status ||
@@ -2225,11 +2242,14 @@ function correlateFindingsToDns(report: any, dnsEvidence: any = undefined): Audi
       continue;
     }
 
-    // WireServer is restricted to root-owned sockets before the firewall considers any allowlist.
+    // No IP or hostname allowance can override a platform reservation.
+    const address = normalizeLiteralIp(finding.remote_address)?.replace(/^::ffff:/, "");
     if (
-      finding.remote_address === AZURE_WIRESERVER_ADDRESS &&
-      finding.protocol === "tcp" &&
-      AZURE_WIRESERVER_TCP_PORTS.has(finding.remote_port)
+      (report.cloud === "aws" && address && AWS_RESERVED_ADDRESSES.has(address)) ||
+      (address === AZURE_WIRESERVER_ADDRESS && (
+        (finding.protocol === "tcp" && AZURE_WIRESERVER_TCP_PORTS.has(finding.remote_port)) ||
+        (finding.protocol === "udp" && finding.remote_port === 53)
+      ))
     ) {
       continue;
     }
@@ -3207,6 +3227,8 @@ module.exports = {
   validateProtectedActionRuntime,
   validateReadOnlyActionMount,
   validateDnsEvidence,
+  validateDnsCloud,
+  reviewedCloud,
   validateReady,
   validateReport,
   validateResidentHealth,

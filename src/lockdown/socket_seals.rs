@@ -52,6 +52,7 @@ fn failed() -> LockdownError {
         "unsupported_host_fingerprint",
         "host control socket isolation could not be verified",
     )
+    .at_check(super::FingerprintFailure::SocketProof)
 }
 
 fn check(value: bool) -> Result<(), LockdownError> {

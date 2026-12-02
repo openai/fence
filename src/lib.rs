@@ -3,6 +3,7 @@
 #[doc(hidden)]
 pub mod attribution;
 pub mod cli;
+pub mod cloud;
 pub mod config;
 #[cfg(target_os = "linux")]
 #[doc(hidden)]

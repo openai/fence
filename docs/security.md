@@ -33,14 +33,15 @@ Fence also allows the storage endpoints needed for job reporting without allowin
 > [!IMPORTANT]
 > Any destination a job can reach can also receive its data. Keep your allowlist narrow and enable artifact access only when needed.
 
-## Azure Platform Services
+## Cloud platform services
 
-GitHub-hosted runners depend on Azure platform services:
+Fence verifies the hosting platform inside the trusted service. Block and audit check one fixed DNS resolver for that cloud before changing the runner's DNS. An unsupported or uncertain cloud stops startup. Neither workflow settings nor a DNS response can select a different provider.
 
-- **Azure Instance Metadata Service (IMDS):** `169.254.169.254:80` remains reachable from host and forwarded traffic, including later workflow steps.
-- **Azure WireServer:** In block mode, only root-owned host sockets can reach `168.63.129.16` on TCP ports `80` and `32526`. Audit mode records other traffic without blocking it.
+- **Azure** retains the existing shared instance metadata permission on TCP port 80. Only root-owned host sockets can use the reviewed WireServer ports or contact the fixed resolver over UDP port 53.
+- **AWS** grants no shared metadata access. Block rejects traffic to the fixed IPv4 and IPv6 metadata and DNS addresses, including forwarded traffic. Only root-owned host sockets can query the reviewed IPv4 resolver on UDP port 53. An allowlist entry cannot override these reservations.
+- **Audit** observes violations and preserves access on both clouds. Its reports omit allowlist suggestions for reserved services.
 
-These platform connections are built in; you do not need to add them to `allowlist`. Fence does not block IMDS.
+The local DNS listener can answer the runner's own short name with loopback so a local sudo check can run without search domains or an external lookup. This answer never creates a network grant.
 
 ## GitHub Artifacts
 
