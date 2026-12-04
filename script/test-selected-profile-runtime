@@ -299,9 +299,10 @@ import random
 import socket
 import struct
 
+storage = b"productionresultssa8.blob.core.windows.net"
 for hostname in (
     b"codeload.github.com",
-    b"productionresultssa8.blob.core.windows.net",
+    storage,
     b"uploads.github.com",
     b"lookalike.payload.pipelines.actions.githubusercontent.com",
 ):
@@ -312,8 +313,14 @@ for hostname in (
     sock.settimeout(2)
     sock.sendto(packet, ("127.0.0.1", 53))
     response, _ = sock.recvfrom(4096)
-    require(struct.unpack("!H", response[:2])[0] == identifier)
-    require(struct.unpack("!H", response[2:4])[0] & 0x000F == 5)
+    if hostname == storage:
+        require(response == struct.pack("!HHHHHH", identifier, 0x8380, 1, 0, 0, 0) + packet[12:])
+        with socket.create_connection(("127.0.0.1", 53), timeout=5) as connection:
+            connection.sendall(struct.pack("!H", len(packet)) + packet)
+            with connection.makefile("rb") as stream:
+                require(stream.read(2) == struct.pack("!H", len(packet)))
+                response = stream.read(len(packet))
+    require(response == struct.pack("!HHHHHH", identifier, 0x8105, 1, 0, 0, 0) + packet[12:])
 PY
 
 if [[ "$scenario" == "healthy" ]]; then

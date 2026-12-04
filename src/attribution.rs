@@ -51,6 +51,7 @@ pub(crate) struct SocketTuple {
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub(crate) struct DnsClientSocket {
     pub protocol: SocketProtocol,
+    pub accepted_inode: Option<u64>,
     pub peer: SocketAddr,
     pub listener: SocketAddr,
 }
@@ -154,6 +155,10 @@ impl TrustedRunnerWorker {
         &self,
         client: DnsClientSocket,
     ) -> Result<DnsCallerProvenance, TrustedRunnerWorkerError> {
+        // A UDP source address and port cannot identify the process that sent a datagram.
+        if client.protocol != SocketProtocol::Tcp {
+            return Ok(DnsCallerProvenance::AttributionFailed);
+        }
         self.revalidate()?;
         let Some((family, table)) = dns_socket_table(client) else {
             return Ok(DnsCallerProvenance::AttributionFailed);
@@ -787,34 +792,32 @@ fn dns_socket_inodes(
     family: SocketFamily,
 ) -> Option<BTreeSet<u64>> {
     let local = proc_endpoint(&client.peer.ip(), client.peer.port(), family);
-    let unspecified = match family {
-        SocketFamily::Ipv4 => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-        SocketFamily::Ipv6 => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-    };
-    let wildcard_local = proc_endpoint(&unspecified, client.peer.port(), family);
     let remote = proc_endpoint(&client.listener.ip(), client.listener.port(), family);
-    let wildcard_remote = proc_endpoint(&unspecified, 0, family);
+    // A reset can free the tuple while the old stream still has a buffered query.
+    // Both snapshots must include this exact accepted socket and its live peer.
+    let accepted_inode = client.accepted_inode?;
+    let mut found_accepted = false;
     let mut inodes = BTreeSet::new();
     for (index, line) in contents.lines().skip(1).enumerate() {
         if index >= MAX_SOCKET_ROWS {
             return None;
         }
         let fields = line.split_ascii_whitespace().collect::<Vec<_>>();
-        let local_matches = fields.len() > 9
-            && (fields[1].eq_ignore_ascii_case(&local)
-                || (client.protocol == SocketProtocol::Udp
-                    && fields[1].eq_ignore_ascii_case(&wildcard_local)));
-        if !local_matches {
+        // Only TCP_ESTABLISHED rows can prove a live pair.
+        if fields.len() < 10 || fields[3] != "01" {
             continue;
         }
-        let remote_matches = fields[2].eq_ignore_ascii_case(&remote)
-            || (client.protocol == SocketProtocol::Udp
-                && fields[2].eq_ignore_ascii_case(&wildcard_remote));
-        if remote_matches && let Ok(inode) = fields[9].parse::<u64>() {
-            inodes.insert(inode);
+        if fields[1].eq_ignore_ascii_case(&local) && fields[2].eq_ignore_ascii_case(&remote) {
+            inodes.insert(fields[9].parse().ok()?);
+        } else if fields[1].eq_ignore_ascii_case(&remote) && fields[2].eq_ignore_ascii_case(&local)
+        {
+            if found_accepted || fields[9].parse::<u64>().ok()? != accepted_inode {
+                return None;
+            }
+            found_accepted = true;
         }
     }
-    Some(inodes)
+    found_accepted.then_some(inodes)
 }
 
 fn runner_uid_from_passwd(path: &Path) -> Result<u32, AttributionError> {
@@ -1017,13 +1020,15 @@ pub(crate) mod tests {
         } else {
             proc_endpoint(&client.listener.ip(), client.listener.port(), family)
         };
-        fs::write(
-            root.join("net").join(table),
-            format!(
-                "  sl  local_address rem_address st tx_queue tr tm->when retrnsmt uid timeout inode\n   0: {local} {remote} 01 00000000:00000000 00:00000000 00000000 1001 0 {inode}\n"
-            ),
-        )
-        .unwrap();
+        let mut rows = format!(
+            "  sl  local_address rem_address st tx_queue tr tm->when retrnsmt uid timeout inode\n   0: {local} {remote} 01 00000000:00000000 00:00000000 00000000 1001 0 {inode}\n"
+        );
+        if let Some(accepted) = client.accepted_inode {
+            rows.push_str(&format!(
+                "   1: {remote} {local} 01 00000000:00000000 00:00000000 00000000 0 0 {accepted}\n"
+            ));
+        }
+        fs::write(root.join("net").join(table), rows).unwrap();
     }
 
     #[test]
@@ -1254,18 +1259,19 @@ pub(crate) mod tests {
         write_trusted_process(&root, 200, 1001, 100, RUNNER_WORKER_BASENAME, 20, Some(501));
         let worker = TrustedRunnerWorker::discover(root.clone(), 1001).unwrap();
         let client = DnsClientSocket {
-            protocol: SocketProtocol::Udp,
+            protocol: SocketProtocol::Tcp,
+            accepted_inode: Some(900),
             peer: "127.0.0.1:40000".parse().unwrap(),
             listener: "127.0.0.1:53".parse().unwrap(),
         };
-        write_dns_client_socket(&root, client, 501, true);
+        write_dns_client_socket(&root, client, 501, false);
         assert_eq!(
             worker.classify_dns_client(client).unwrap(),
             DnsCallerProvenance::TrustedRunnerWorker
         );
 
-        write_oversized_socket_table(&root, "udp", &tuple(SocketProtocol::Udp));
-        assert!(read_bounded(&root.join("net/udp"), MAX_PROC_FILE_BYTES).is_err());
+        write_oversized_socket_table(&root, "tcp", &tuple(SocketProtocol::Tcp));
+        assert!(read_bounded(&root.join("net/tcp"), MAX_PROC_FILE_BYTES).is_err());
         assert_eq!(
             worker.classify_dns_client(client).unwrap(),
             DnsCallerProvenance::AttributionFailed
@@ -1483,7 +1489,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn pins_one_runner_worker_and_attributes_udp_and_tcp_dns_sockets() {
+    fn only_established_tcp_can_prove_the_pinned_dns_caller() {
         let root = root();
         write_trusted_process(&root, 100, 1001, 1, RUNNER_LISTENER_BASENAME, 10, None);
         write_trusted_process(&root, 200, 1001, 100, RUNNER_WORKER_BASENAME, 20, Some(501));
@@ -1491,27 +1497,42 @@ pub(crate) mod tests {
 
         let udp = DnsClientSocket {
             protocol: SocketProtocol::Udp,
+            accepted_inode: None,
             peer: "127.0.0.1:40000".parse().unwrap(),
             listener: "127.0.0.1:53".parse().unwrap(),
         };
-        write_dns_client_socket(&root, udp, 501, true);
-        assert_eq!(
-            worker.classify_dns_client(udp).unwrap(),
-            DnsCallerProvenance::TrustedRunnerWorker
-        );
+        for wildcard in [false, true] {
+            write_dns_client_socket(&root, udp, 501, wildcard);
+            assert_eq!(
+                worker.classify_dns_client(udp).unwrap(),
+                DnsCallerProvenance::AttributionFailed
+            );
+        }
 
-        fs::remove_file(root.join("200/fd/3")).unwrap();
-        write_trusted_process(&root, 250, 1001, 100, "workflow", 25, Some(501));
-        assert_eq!(
-            worker.classify_dns_client(udp).unwrap(),
-            DnsCallerProvenance::Untrusted
-        );
-        fs::remove_file(root.join("250/fd/3")).unwrap();
         let tcp = DnsClientSocket {
             protocol: SocketProtocol::Tcp,
+            accepted_inode: Some(900),
             peer: "127.0.0.1:40001".parse().unwrap(),
             listener: "127.0.0.1:53".parse().unwrap(),
         };
+        write_dns_client_socket(&root, tcp, 501, false);
+        // A buffered frame on an old stream cannot borrow a replacement connection's owner.
+        let old = DnsClientSocket {
+            accepted_inode: Some(901),
+            ..tcp
+        };
+        assert_eq!(
+            worker.classify_dns_client(old).unwrap(),
+            DnsCallerProvenance::AttributionFailed
+        );
+        let table = root.join("net/tcp");
+        let connected = fs::read_to_string(&table).unwrap();
+        fs::write(&table, connected.replace(" 01 ", " 08 ")).unwrap();
+        assert_eq!(
+            worker.classify_dns_client(tcp).unwrap(),
+            DnsCallerProvenance::AttributionFailed
+        );
+
         write_dns_client_socket(&root, tcp, 502, false);
         write_trusted_process(&root, 300, 1001, 100, "workflow", 30, Some(502));
         assert_eq!(
@@ -1538,26 +1559,28 @@ pub(crate) mod tests {
         write_trusted_process(&root, 200, 1001, 100, RUNNER_WORKER_BASENAME, 20, None);
         let worker = TrustedRunnerWorker::discover(root.clone(), 1001).unwrap();
 
-        let udp = DnsClientSocket {
-            protocol: SocketProtocol::Udp,
+        let direct = DnsClientSocket {
+            protocol: SocketProtocol::Tcp,
+            accepted_inode: Some(900),
             peer: "127.0.0.1:43000".parse().unwrap(),
             listener: "127.0.0.1:53".parse().unwrap(),
         };
-        write_dns_client_socket(&root, udp, 801, true);
+        write_dns_client_socket(&root, direct, 801, false);
         write_trusted_process(&root, 300, 1001, 200, "node", 30, Some(801));
-        (root, worker, udp)
+        (root, worker, direct)
     }
 
     #[test]
     fn attributes_only_unique_runner_owned_worker_descendant_dns_sockets() {
-        let (root, worker, udp) = runner_owned_workflow_dns_client();
+        let (root, worker, direct) = runner_owned_workflow_dns_client();
         assert_eq!(
-            worker.classify_dns_client(udp).unwrap(),
+            worker.classify_dns_client(direct).unwrap(),
             DnsCallerProvenance::RunnerOwnedWorkflow
         );
 
         let tcp = DnsClientSocket {
             protocol: SocketProtocol::Tcp,
+            accepted_inode: Some(900),
             peer: "127.0.0.1:43001".parse().unwrap(),
             listener: "127.0.0.1:53".parse().unwrap(),
         };
@@ -1580,17 +1603,17 @@ pub(crate) mod tests {
             DnsCallerProvenance::AttributionFailed
         );
 
-        write_dns_client_socket(&root, udp, 803, true);
+        write_dns_client_socket(&root, direct, 803, false);
         write_trusted_process(&root, 302, 1002, 200, "other-node", 32, Some(803));
         assert_eq!(
-            worker.classify_dns_client(udp).unwrap(),
+            worker.classify_dns_client(direct).unwrap(),
             DnsCallerProvenance::Untrusted
         );
 
-        write_dns_client_socket(&root, udp, 804, true);
+        write_dns_client_socket(&root, direct, 804, false);
         write_trusted_process(&root, 303, 1001, 100, "unrelated-node", 33, Some(804));
         assert_eq!(
-            worker.classify_dns_client(udp).unwrap(),
+            worker.classify_dns_client(direct).unwrap(),
             DnsCallerProvenance::Untrusted
         );
 
@@ -1604,7 +1627,8 @@ pub(crate) mod tests {
         write_trusted_process(&root, 200, 1001, 100, RUNNER_WORKER_BASENAME, 20, Some(601));
         let worker = TrustedRunnerWorker::discover(root.clone(), 1001).unwrap();
         let client = DnsClientSocket {
-            protocol: SocketProtocol::Udp,
+            protocol: SocketProtocol::Tcp,
+            accepted_inode: Some(900),
             peer: "127.0.0.1:41000".parse().unwrap(),
             listener: "127.0.0.1:53".parse().unwrap(),
         };
@@ -1656,7 +1680,8 @@ pub(crate) mod tests {
         write_trusted_process(&root, 200, 1001, 100, RUNNER_WORKER_BASENAME, 20, Some(701));
         let worker = TrustedRunnerWorker::discover(root.clone(), 1001).unwrap();
         let client = DnsClientSocket {
-            protocol: SocketProtocol::Udp,
+            protocol: SocketProtocol::Tcp,
+            accepted_inode: Some(900),
             peer: "127.0.0.1:42000".parse().unwrap(),
             listener: "127.0.0.1:53".parse().unwrap(),
         };
@@ -1666,7 +1691,7 @@ pub(crate) mod tests {
         fs::write(
             root.join("net").join(table),
             format!(
-                "  sl  local_address rem_address st tx_queue tr tm->when retrnsmt uid timeout inode\n   0: {local} {remote} 01 00000000:00000000 00:00000000 00000000 1001 0 701\n   1: {local} {remote} 01 00000000:00000000 00:00000000 00000000 1001 0 702\n"
+                "  sl  local_address rem_address st tx_queue tr tm->when retrnsmt uid timeout inode\n   0: {local} {remote} 01 00000000:00000000 00:00000000 00000000 1001 0 701\n   1: {local} {remote} 01 00000000:00000000 00:00000000 00000000 1001 0 702\n   2: {remote} {local} 01 00000000:00000000 00:00000000 00000000 0 0 900\n"
             ),
         )
         .unwrap();
