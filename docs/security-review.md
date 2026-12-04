@@ -26,7 +26,7 @@ The local TCP DNS listeners previously served connections serially without a cli
 
 ### DNS upstream response binding
 
-The UDP mediator previously accepted the first datagram received on its ephemeral upstream socket without binding the socket to the fixed resolver or checking the transaction identifier. The mediator now connects every UDP upstream socket to the fixed resolver and rejects responses whose identifier does not match the mediator-owned upstream query for either local transport.
+On Linux, connecting a UDP socket can leave earlier datagrams from other senders queued. A local sender could supply an answer with the predictable transaction ID before the resolver replied. Fence now checks each datagram's source IP and port before accepting its ID. Startup probes, prehydration, refresh and live block-mode forwarding also use fresh random IDs.
 
 ### Docker DNS configuration file safety
 
