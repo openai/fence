@@ -974,6 +974,7 @@ enum DnsResponseDisposition {
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum DnsQueryAuthorization {
+    RetryOverTcp,
     Forward(Option<&'static str>),
     Refused(Option<&'static str>),
     RetryableFailure(Option<&'static str>),
@@ -1164,6 +1165,15 @@ impl ObservationRecorder {
                         &self.hostname_policy,
                     )
                 };
+                // Ask the host resolver to retry before attributing or spending an account slot.
+                if requires_runner_provenance
+                    && client.is_some_and(|client| {
+                        client.listener_kind == DnsListenerKind::Host
+                            && client.socket.protocol == SocketProtocol::Udp
+                    })
+                {
+                    return Ok(DnsQueryAuthorization::RetryOverTcp);
+                }
                 let provenance = if requires_runner_provenance {
                     self.results_storage_provenance(client)?
                 } else {
@@ -1216,7 +1226,9 @@ impl ObservationRecorder {
         let Some(client) = client else {
             return Ok(DnsQueryProvenance::AttributionFailed);
         };
-        if client.listener_kind != DnsListenerKind::Host {
+        if client.listener_kind != DnsListenerKind::Host
+            || client.socket.protocol != SocketProtocol::Tcp
+        {
             return Ok(DnsQueryProvenance::Untrusted);
         }
         let Some(worker) = &self.trusted_runner_worker else {
@@ -5653,6 +5665,7 @@ fn serve_udp(
             listener_kind,
             socket: DnsClientSocket {
                 protocol: SocketProtocol::Udp,
+                accepted_inode: None,
                 peer,
                 listener,
             },
@@ -5905,6 +5918,9 @@ fn serve_tcp_client(
         return Ok(());
     };
 
+    let accepted_inode = fs::metadata(format!("/proc/self/fd/{}", client.as_raw_fd()))
+        .ok()
+        .map(|metadata| metadata.ino());
     for _ in 0..MAX_DNS_TCP_FRAMES_PER_CLIENT {
         if shutdown.load(Ordering::Acquire) || recorder.shutdown.load(Ordering::Acquire) {
             return Ok(());
@@ -5928,6 +5944,7 @@ fn serve_tcp_client(
             listener_kind,
             socket: DnsClientSocket {
                 protocol: SocketProtocol::Tcp,
+                accepted_inode,
                 peer,
                 listener: local,
             },
@@ -6372,51 +6389,35 @@ fn query_for_upstream(
     if let Some(local) = local_name_dispatch(&recorder.local_name, query, parsed_question, client) {
         return Ok(local);
     }
-    match (recorder.scope, parsed_question) {
-        (DnsEvidenceScope::ProtectedHostAudit, Some((hostname, query_type))) => recorder
-            .forward_query(hostname, *query_type, client)
-            .map(|authorization| match authorization {
-                DnsQueryAuthorization::Forward(classification) => {
-                    DnsQueryDispatch::Forward(query.to_vec(), classification)
-                }
-                DnsQueryAuthorization::Refused(classification)
-                | DnsQueryAuthorization::RetryableFailure(classification) => {
-                    DnsQueryDispatch::Forward(query.to_vec(), classification)
-                }
-            }),
-        (DnsEvidenceScope::ProtectedHostAudit, None) => {
-            Ok(DnsQueryDispatch::Forward(query.to_vec(), None))
+    let Some((hostname, query_type)) = parsed_question else {
+        return Ok(if recorder.scope.is_block() {
+            DnsQueryDispatch::Refused(None)
+        } else {
+            DnsQueryDispatch::Forward(query.to_vec(), None)
+        });
+    };
+    let upstream = if recorder.scope.is_block() {
+        let Some(canonical) = canonical_block_query(hostname, *query_type, query) else {
+            return Ok(DnsQueryDispatch::Refused(None));
+        };
+        canonical
+    } else {
+        query.to_vec()
+    };
+    let authorization = recorder.forward_query(hostname, *query_type, client)?;
+    Ok(match authorization {
+        DnsQueryAuthorization::RetryOverTcp => {
+            // TC and RA, with NOERROR. The TCP request will be checked independently.
+            DnsQueryDispatch::Local(question_only_response(query, 0x0280))
         }
-        (
-            DnsEvidenceScope::SelectedProfileRuntimeTest
-            | DnsEvidenceScope::ProtectedHostBlock
-            | DnsEvidenceScope::ProtectedHostBlockDegraded,
-            Some((hostname, query_type)),
-        ) => {
-            let Some(canonical) = canonical_block_query(hostname, *query_type, query) else {
-                return Ok(DnsQueryDispatch::Refused(None));
-            };
-            recorder
-                .forward_query(hostname, *query_type, client)
-                .map(|authorization| match authorization {
-                    DnsQueryAuthorization::Forward(classification) => {
-                        DnsQueryDispatch::Forward(canonical, classification)
-                    }
-                    DnsQueryAuthorization::Refused(classification) => {
-                        DnsQueryDispatch::Refused(classification)
-                    }
-                    DnsQueryAuthorization::RetryableFailure(classification) => {
-                        DnsQueryDispatch::RetryableFailure(classification)
-                    }
-                })
+        DnsQueryAuthorization::Forward(classification) => {
+            DnsQueryDispatch::Forward(upstream, classification)
         }
-        (
-            DnsEvidenceScope::SelectedProfileRuntimeTest
-            | DnsEvidenceScope::ProtectedHostBlock
-            | DnsEvidenceScope::ProtectedHostBlockDegraded,
-            None,
-        ) => Ok(DnsQueryDispatch::Refused(None)),
-    }
+        DnsQueryAuthorization::Refused(classification) => DnsQueryDispatch::Refused(classification),
+        DnsQueryAuthorization::RetryableFailure(classification) => {
+            DnsQueryDispatch::RetryableFailure(classification)
+        }
+    })
 }
 
 fn record_rejected_query(
@@ -6490,10 +6491,7 @@ fn restore_client_query_id(response: &mut [u8], query: &[u8]) {
 }
 
 fn refused_response(query: &[u8]) -> Option<Vec<u8>> {
-    let mut response = server_failure_response(query)?;
-    let flags = u16::from_be_bytes([response[2], response[3]]);
-    response[2..4].copy_from_slice(&(flags & 0xfff0 | 0x0005).to_be_bytes());
-    Some(response)
+    question_only_response(query, 0x0005)
 }
 
 fn dns_response_for_disposition(
@@ -6536,6 +6534,10 @@ fn dns_response_for_disposition(
 }
 
 fn server_failure_response(query: &[u8]) -> Option<Vec<u8>> {
+    question_only_response(query, 0x0002)
+}
+
+fn question_only_response(query: &[u8], response_flags: u16) -> Option<Vec<u8>> {
     if query.len() < 12 || u16::from_be_bytes([query[4], query[5]]) != 1 {
         return None;
     }
@@ -6557,7 +6559,7 @@ fn server_failure_response(query: &[u8]) -> Option<Vec<u8>> {
     }
     let mut response = query[..question_end].to_vec();
     let flags = u16::from_be_bytes([response[2], response[3]]);
-    response[2..4].copy_from_slice(&(0x8000 | (flags & 0x7900) | 0x0002).to_be_bytes());
+    response[2..4].copy_from_slice(&(0x8000 | (flags & 0x7900) | response_flags).to_be_bytes());
     response[6..12].fill(0);
     Some(response)
 }
@@ -8207,6 +8209,7 @@ mod tests {
             listener_kind: DnsListenerKind::Host,
             socket: DnsClientSocket {
                 protocol: SocketProtocol::Udp,
+                accepted_inode: None,
                 peer: "127.0.0.1:42000".parse().unwrap(),
                 listener: "127.0.0.1:53".parse().unwrap(),
             },
@@ -11658,6 +11661,16 @@ mod tests {
             ),
             "runner_authorized_results_storage_cname_derived"
         );
+
+        let (recorder, _) =
+            test_recorder_with_policy(DnsEvidenceScope::ProtectedHostBlock, None, policy);
+        *recorder.cname_authorizations.lock().unwrap() = authorizations;
+        assert_eq!(
+            recorder
+                .forward_query("blob.region.store.core.windows.net", 1, Some(host_client()))
+                .unwrap(),
+            DnsQueryAuthorization::RetryOverTcp
+        );
     }
 
     #[test]
@@ -11745,6 +11758,59 @@ mod tests {
     }
 
     #[test]
+    fn host_udp_requests_tcp_before_any_results_storage_authorization() {
+        let hostname = "productionresultssa8.blob.core.windows.net";
+        let client = host_client();
+        for scope in [
+            DnsEvidenceScope::ProtectedHostBlock,
+            DnsEvidenceScope::ProtectedHostBlockDegraded,
+            DnsEvidenceScope::SelectedProfileRuntimeTest,
+        ] {
+            let (recorder, report_path) = test_recorder(scope, None);
+            for ty in [1, 28] {
+                let mut request = query(hostname, ty);
+                request[..4].copy_from_slice(&[0x12, 0x34, 0x01, 0x00]);
+                let mut expected = request.clone();
+                expected[2..4].copy_from_slice(&0x8380_u16.to_be_bytes());
+                // Do not echo the EDNS record or send the query upstream.
+                request[11] = 1;
+                request.extend_from_slice(&[0, 0, 41, 4, 0, 0, 0, 0, 0, 0, 0]);
+                assert_eq!(
+                    query_for_upstream(
+                        &recorder,
+                        &request,
+                        parse_dns_question(&request).as_ref(),
+                        Some(client)
+                    )
+                    .unwrap(),
+                    DnsQueryDispatch::Local(Some(expected))
+                );
+            }
+            assert_eq!(
+                *recorder.cname_authorizations.lock().unwrap(),
+                CnameAuthorizationState::default()
+            );
+            let state = recorder.state.lock().unwrap();
+            assert_eq!(state.results_storage_authorization_count, 0);
+            assert_eq!(state.results_storage_request_rejections, 0);
+            assert_eq!(state.results_storage_attribution_failures, 0);
+            drop(state);
+            let allowed = query("productionresultssa19.blob.core.windows.net", 1);
+            assert_eq!(
+                query_for_upstream(
+                    &recorder,
+                    &allowed,
+                    parse_dns_question(&allowed).as_ref(),
+                    Some(client)
+                )
+                .unwrap(),
+                DnsQueryDispatch::Forward(allowed, None)
+            );
+            let _ = fs::remove_file(report_path);
+        }
+    }
+
+    #[test]
     fn untrusted_and_unattributed_results_storage_queries_fail_closed() {
         let (recorder, report_path) = test_recorder(DnsEvidenceScope::ProtectedHostBlock, None);
         let request = query("productionresultssa8.blob.core.windows.net", 1);
@@ -11753,6 +11819,7 @@ mod tests {
             listener_kind: DnsListenerKind::Docker,
             socket: DnsClientSocket {
                 protocol: SocketProtocol::Udp,
+                accepted_inode: None,
                 peer: "172.17.0.2:40000".parse().unwrap(),
                 listener: "172.17.0.1:53".parse().unwrap(),
             },
@@ -11799,6 +11866,7 @@ mod tests {
             listener_kind: DnsListenerKind::Docker,
             socket: DnsClientSocket {
                 protocol: SocketProtocol::Udp,
+                accepted_inode: None,
                 peer: "172.17.0.2:40000".parse().unwrap(),
                 listener: "172.17.0.1:53".parse().unwrap(),
             },
@@ -11845,13 +11913,29 @@ mod tests {
         };
         let hostname = "productionresultssa10.blob.core.windows.net";
         let a = query(hostname, 1);
+        let udp = host_client();
+        let mut truncated = a.clone();
+        truncated[2..4].copy_from_slice(&0x8280_u16.to_be_bytes());
+        assert_eq!(
+            query_for_upstream(&recorder, &a, parse_dns_question(&a).as_ref(), Some(udp)).unwrap(),
+            DnsQueryDispatch::Local(Some(truncated))
+        );
+        assert!(
+            recorder
+                .cname_authorizations
+                .lock()
+                .unwrap()
+                .runner_authorized_results_storage
+                .is_empty()
+        );
+
         assert_eq!(
             query_for_upstream(&recorder, &a, parse_dns_question(&a).as_ref(), Some(client))
                 .unwrap(),
             DnsQueryDispatch::Forward(a, None),
         );
 
-        // The second question has the same hostname but no matching client socket.
+        // The AAAA question has the same hostname but no matching client socket.
         client.socket.peer.set_port(socket.peer.port() + 1);
         let aaaa = query(hostname, 28);
         assert_eq!(
@@ -11893,6 +11977,10 @@ mod tests {
         let (recorder, report_path) = test_recorder(DnsEvidenceScope::ProtectedHostAudit, None);
         let request = query("productionresultssa8.blob.core.windows.net", 1);
         let parsed = parse_dns_question(&request);
+        assert_eq!(
+            query_for_upstream(&recorder, &request, parsed.as_ref(), Some(host_client())).unwrap(),
+            DnsQueryDispatch::Forward(request.clone(), Some("outside_policy"))
+        );
         let dispatch = query_for_upstream(&recorder, &request, parsed.as_ref(), None).unwrap();
         assert_eq!(
             dispatch,

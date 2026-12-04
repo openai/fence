@@ -90,6 +90,8 @@ Artifact uploads, GitHub Pages, and caches sometimes need access to storage endp
 > [!IMPORTANT]
 > This setting gives the job another way to send data off the runner. It is off by default; turn it on only when the job needs artifacts, Pages, or caches.
 
+When Fence needs to verify which process requested a storage endpoint, it asks the host resolver to retry over TCP. DNS clients that only support UDP can't resolve those names in block mode.
+
 ## Docker 🐳
 
 Fence disables Docker by default. If your job needs containers, you can keep it available:
