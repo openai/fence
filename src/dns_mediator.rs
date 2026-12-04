@@ -4820,12 +4820,13 @@ fn query_fixed_upstream_for_prehydration_with_timeout_and_cancellation(
         return Err(PrehydrationQueryError::Transient);
     }
     let deadline = Instant::now() + timeout;
-    let query = canonical_dns_query(hostname, query_type, 0x0100).ok_or_else(|| {
+    let mut query = canonical_dns_query(hostname, query_type, 0x0100).ok_or_else(|| {
         PrehydrationQueryError::Fatal(DnsMediationError::new(
             "dns_block_prehydration_failed",
             "failed to build a fixed DNS-mediated bootstrap query",
         ))
     })?;
+    randomize_upstream_id(&mut query).map_err(|_| PrehydrationQueryError::Transient)?;
     let upstream = UdpSocket::bind("0.0.0.0:0").map_err(|_| PrehydrationQueryError::Transient)?;
     upstream
         .connect(cloud.dns_endpoint())
@@ -4840,53 +4841,16 @@ fn query_connected_upstream_for_prehydration(
     deadline: Instant,
     cancellation: Option<&AtomicBool>,
 ) -> Result<Vec<u8>, PrehydrationQueryError> {
-    let write_timeout = deadline.saturating_duration_since(Instant::now());
-    if write_timeout.is_zero()
-        || cancellation.is_some_and(|cancelled| cancelled.load(Ordering::Acquire))
-    {
-        return Err(PrehydrationQueryError::Transient);
-    }
-    upstream
-        .set_write_timeout(Some(write_timeout))
-        .map_err(|_| PrehydrationQueryError::Transient)?;
-    upstream
-        .send(query)
-        .map_err(|_| PrehydrationQueryError::Transient)?;
-
-    let mut response = [0_u8; MAX_DNS_PACKET_BYTES];
-    let response_length = loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero()
-            || cancellation.is_some_and(|cancelled| cancelled.load(Ordering::Acquire))
-        {
-            return Err(PrehydrationQueryError::Transient);
-        }
-        let read_timeout = if cancellation.is_some() {
-            remaining.min(STARTUP_PREHYDRATION_CANCELLATION_INTERVAL)
+    exchange_upstream_udp(upstream, query, deadline, cancellation).map_err(|error| {
+        if error.kind() == ErrorKind::InvalidData {
+            PrehydrationQueryError::Fatal(DnsMediationError::new(
+                "dns_block_prehydration_failed",
+                "fixed upstream DNS response did not match the bootstrap query",
+            ))
         } else {
-            remaining
-        };
-        upstream
-            .set_read_timeout(Some(read_timeout))
-            .map_err(|_| PrehydrationQueryError::Transient)?;
-        match upstream.recv(&mut response) {
-            Ok(length) => break length,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut
-                ) => {}
-            Err(_) => return Err(PrehydrationQueryError::Transient),
+            PrehydrationQueryError::Transient
         }
-    };
-    let response = response[..response_length].to_vec();
-    if !response_matches_upstream_query(&response, query) {
-        return Err(PrehydrationQueryError::Fatal(DnsMediationError::new(
-            "dns_block_prehydration_failed",
-            "fixed upstream DNS response did not match the bootstrap query",
-        )));
-    }
-    Ok(response)
+    })
 }
 
 fn pending_materializations_from_bootstrap_response(
@@ -5705,17 +5669,15 @@ fn serve_udp(
                     continue;
                 }
             };
-        let Ok(mut response) = forward_upstream_udp(recorder.cloud.dns_endpoint(), &upstream_query)
-        else {
+        let Ok(mut response) = forward_upstream_udp(
+            recorder.cloud.dns_endpoint(),
+            upstream_query,
+            recorder.scope,
+        ) else {
             recorder.record_upstream_request_failure();
             send_udp_retryable_failure(&socket, bytes, peer);
             continue;
         };
-        if !response_matches_upstream_query(&response, &upstream_query) {
-            recorder.record_upstream_request_failure();
-            send_udp_retryable_failure(&socket, bytes, peer);
-            continue;
-        }
         restore_client_query_id(&mut response, bytes);
         let disposition = parsed_question
             .as_ref()
@@ -5996,20 +5958,15 @@ fn serve_tcp_client(
                 continue;
             }
         };
-        let Ok(mut response) = forward_upstream_udp(upstream_address, &upstream_query) else {
+        let Ok(mut response) =
+            forward_upstream_udp(upstream_address, upstream_query, recorder.scope)
+        else {
             recorder.record_upstream_request_failure();
             if !write_tcp_retryable_failure(&mut client, &query, shutdown) {
                 return Ok(());
             }
             continue;
         };
-        if !response_matches_upstream_query(&response, &upstream_query) {
-            recorder.record_upstream_request_failure();
-            if !write_tcp_retryable_failure(&mut client, &query, shutdown) {
-                return Ok(());
-            }
-            continue;
-        }
         restore_client_query_id(&mut response, &query);
         let disposition = parsed_question
             .as_ref()
@@ -6142,15 +6099,66 @@ fn write_tcp_retryable_failure(
     )
 }
 
-fn forward_upstream_udp(upstream_address: &str, query: &[u8]) -> std::io::Result<Vec<u8>> {
+fn randomize_upstream_id(query: &mut [u8]) -> std::io::Result<()> {
+    fs::File::open("/dev/urandom")?.read_exact(&mut query[..2])
+}
+
+fn forward_upstream_udp(
+    upstream_address: &str,
+    mut query: Vec<u8>,
+    scope: DnsEvidenceScope,
+) -> std::io::Result<Vec<u8>> {
+    let deadline = Instant::now() + DNS_FORWARD_TIMEOUT;
+    if scope.is_block() {
+        randomize_upstream_id(&mut query)?;
+    }
     let upstream = UdpSocket::bind("0.0.0.0:0")?;
-    upstream.set_read_timeout(Some(DNS_FORWARD_TIMEOUT))?;
-    upstream.set_write_timeout(Some(DNS_FORWARD_TIMEOUT))?;
     upstream.connect(upstream_address)?;
+    exchange_upstream_udp(&upstream, &query, deadline, None)
+}
+
+fn exchange_upstream_udp(
+    upstream: &UdpSocket,
+    query: &[u8],
+    deadline: Instant,
+    cancellation: Option<&AtomicBool>,
+) -> std::io::Result<Vec<u8>> {
+    let remaining = || {
+        let timeout = deadline.saturating_duration_since(Instant::now());
+        if timeout.is_zero() || cancellation.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(ErrorKind::TimedOut);
+        }
+        Ok(timeout)
+    };
+    let resolver = upstream.peer_addr()?;
+    upstream.set_write_timeout(Some(remaining()?))?;
     upstream.send(query)?;
+
     let mut response = [0_u8; MAX_DNS_PACKET_BYTES];
-    let response_length = upstream.recv(&mut response)?;
-    Ok(response[..response_length].to_vec())
+    loop {
+        let mut timeout = remaining()?;
+        if cancellation.is_some() {
+            timeout = timeout.min(STARTUP_PREHYDRATION_CANCELLATION_INTERVAL);
+        }
+        upstream.set_read_timeout(Some(timeout))?;
+        // Linux can retain datagrams queued between bind and connect.
+        match upstream.recv_from(&mut response) {
+            Ok((_, sender)) if sender != resolver => continue,
+            Ok((length, _)) => {
+                remaining()?;
+                if !response_matches_upstream_query(&response[..length], query) {
+                    return Err(ErrorKind::InvalidData.into());
+                }
+                return Ok(response[..length].to_vec());
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut
+                ) => {}
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 fn set_dns_tcp_deadlines(stream: &TcpStream) -> std::io::Result<()> {
@@ -9291,6 +9299,7 @@ mod tests {
                     ("api.github.com", 11)
                 };
                 let (length, peer) = resolver.recv_from(&mut request).unwrap();
+                assert_eq!(request[..2], (0x1234 + index as u16).to_be_bytes());
                 assert_eq!(
                     parse_dns_question(&request[..length]),
                     Some((hostname.to_owned(), 1)),
@@ -9356,6 +9365,63 @@ mod tests {
         server.join().unwrap().unwrap();
         resolver_thread.join().unwrap();
         let _ = fs::remove_file(report_path);
+    }
+
+    #[test]
+    fn block_forwarding_checks_fresh_upstream_ids_and_questions_and_restores_the_client_id() {
+        let resolver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        resolver
+            .set_read_timeout(Some(DNS_FORWARD_TIMEOUT))
+            .unwrap();
+        let address = resolver.local_addr().unwrap().to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        set_dns_tcp_deadlines(&client).unwrap();
+        let (connection, peer) = listener.accept().unwrap();
+        let (recorder, report) = test_recorder(DnsEvidenceScope::ProtectedHostBlock, None);
+        let worker = thread::spawn(move || {
+            serve_tcp_client(
+                connection,
+                peer,
+                DnsListenerKind::Host,
+                recorder,
+                &address,
+                &AtomicBool::new(false),
+            )
+        });
+
+        let mut request = query("github.com", 1);
+        request[..2].copy_from_slice(&0x1234_u16.to_be_bytes());
+        let mut ids = BTreeSet::new();
+        for index in 0..8 {
+            client
+                .write_all(&(request.len() as u16).to_be_bytes())
+                .unwrap();
+            client.write_all(&request).unwrap();
+            let mut packet = [0_u8; MAX_DNS_PACKET_BYTES];
+            let (length, sender) = resolver.recv_from(&mut packet).unwrap();
+            assert_eq!(packet[2..length], request[2..]);
+            ids.insert([packet[0], packet[1]]);
+            packet[2..4].copy_from_slice(&0x8180_u16.to_be_bytes());
+            match index {
+                0 => packet[0] ^= 1,    // Wrong ID.
+                1 => packet[13] = b'x', // Wrong echoed hostname.
+                _ => {}                 // Valid response with no addresses.
+            }
+            resolver.send_to(&packet[..length], sender).unwrap();
+
+            let mut length = [0; 2];
+            client.read_exact(&mut length).unwrap();
+            let mut reply = vec![0; usize::from(u16::from_be_bytes(length))];
+            client.read_exact(&mut reply).unwrap();
+            assert_eq!(reply[..2], request[..2]);
+            assert_eq!(reply[3] & 0x0f, if index < 2 { 2 } else { 0 });
+        }
+        // Individual 16-bit IDs may collide. A fixed ID must not survive a series of queries.
+        assert!(ids.len() > 1);
+        drop(client);
+        worker.join().unwrap().unwrap();
+        let _ = fs::remove_file(report);
     }
 
     #[test]
@@ -14984,6 +15050,34 @@ mod tests {
         worker.join().unwrap();
 
         assert!(matches!(error, PrehydrationQueryError::Fatal(_)));
+    }
+
+    #[test]
+    fn bootstrap_upstream_socket_ignores_unrelated_datagrams_queued_before_connect() {
+        let resolver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let upstream = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let destination = upstream.local_addr().unwrap();
+        let address = resolver.local_addr().unwrap();
+        let query = canonical_dns_query("github.com", 1, 0x0100).unwrap();
+        let forged = response_with_address("github.com", 1, 60, &[192, 0, 2, 99]);
+        let expected = response_with_address("github.com", 1, 60, &[192, 0, 2, 10]);
+
+        // Both packets match the ID and question. Linux keeps them queued across connect.
+        let wrong_port = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let wrong_ip = UdpSocket::bind(("127.0.0.2", address.port())).unwrap();
+        wrong_port.send_to(&forged, destination).unwrap();
+        wrong_ip.send_to(&forged, destination).unwrap();
+        upstream.connect(address).unwrap();
+        resolver.send_to(&expected, destination).unwrap();
+
+        let response = query_connected_upstream_for_prehydration(
+            &upstream,
+            &query,
+            Instant::now() + DNS_FORWARD_TIMEOUT,
+            None,
+        )
+        .unwrap();
+        assert_eq!(response, expected);
     }
 
     #[test]
