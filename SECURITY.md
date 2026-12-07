@@ -4,7 +4,7 @@
 
 Security fixes land on `main` and in the latest stable release.
 
-Fence supports GitHub-hosted x64 runners using `ubuntu-24.04` or `ubuntu-latest`. Releases are validated on `ubuntu-24.04`, and `ubuntu-latest` is tested regularly. Fence does not support self-hosted runners, container jobs, or other operating systems and architectures.
+Fence supports only GitHub-hosted Ubuntu x64 jobs that meet the [runner requirements](docs/security.md#supported-runners). Self-hosted runners and container jobs are unsupported.
 
 Audit mode observes network activity without blocking it. `container_policy: unsafe_preserve` leaves Docker and containerd available, which weakens runner isolation.
 
@@ -19,26 +19,11 @@ Report vulnerabilities through [GitHub private vulnerability reporting](https://
 
 ## Dependency Policy
 
-- Pin direct Cargo dependencies to exact versions.
-- Commit `Cargo.lock` and the vendored dependencies in `vendor/cache`.
-- Use `script/update` for dependency updates.
-- Use `script/vendor-rust` for Rust toolchain updates.
-- Use `script/vendor-update-tools`, `script/vendor-release-tools`, and `script/vendor-test-tools` to update their pinned tools.
-- Keep routine builds and tests offline after the Rust toolchain is prepared.
+Pin direct Cargo dependencies to exact versions and commit `Cargo.lock` with `vendor/cache`. Use the [dependency update procedure](docs/development.md#update-dependencies) for changes to dependencies, toolchains and build tools.
 
 ## Offline Development
 
-Prepare the Rust toolchain, then run the normal project commands:
-
-```console
-script/prepare-rust
-script/bootstrap
-script/test
-script/lint
-script/build
-```
-
-`script/prepare-rust` downloads and verifies the pinned Rust toolchain. The remaining commands run offline using checked-in dependencies.
+Routine builds and tests must run offline after [toolchain preparation](docs/development.md#get-started).
 
 GitHub-hosted jobs are not completely air-gapped. Checkout, runner setup, artifact uploads, releases, and attestation verification still use GitHub's network services.
 

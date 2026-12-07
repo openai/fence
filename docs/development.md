@@ -1,56 +1,57 @@
 # Local Development 🛠️
 
-Fence keeps its Rust dependencies in the repository, so normal development commands run offline after you prepare the toolchain.
+Prepare the toolchain once. The checked-in Rust dependencies let you build, test and lint offline.
+
+> [!WARNING]
+> Run lockdown, live probes and other host-changing tests only on disposable GitHub-hosted Linux x64 runners. They can remove access and leave DNS, firewall or service changes in place until teardown.
 
 ## Get Started
 
+If you need the pinned toolchain, run [`script/prepare-rust`](../script/prepare-rust) with network access. It verifies the selected downloads against the [Rust lock](../.cargo/tooling/rust-toolchain.lock.toml) before replacing the matching local toolchain.
+
+Run the remaining steps offline.
+
 ```console
-script/prepare-rust
 script/bootstrap
 script/test
 script/lint
 script/build
 ```
 
-`script/prepare-rust` is the only normal setup step that needs the network. It downloads the pinned Rust toolchain and verifies its checksums before installing it.
-
-Once the toolchain is ready, `script/bootstrap`, `script/test`, `script/lint`, and `script/build` run offline using the checked-in dependencies and toolchain locks.
-
-`script/test` includes offline tests for the hosted blocked-event check. That check allows a bounded wait for all test events so DNS refreshes and security checks can finish between batches. Missing events still fail the check; enforcement and the protected-finalization deadline are unchanged.
-
 ## Update Dependencies
 
-These update scripts need network access:
+Use the online refresh script for the input you are changing. Review the [tool locks](../.cargo/tooling), upstream sources, checksums and retained licenses before accepting new inputs. Never hand-edit vendored files or add network installers to builds or tests.
 
-- `script/update` updates Rust dependencies.
-- `script/vendor-rust` updates the pinned Rust toolchain.
-- `script/vendor-update-tools` updates dependency-audit tools.
-- `script/vendor-release-tools` updates retained release tools.
-- `script/vendor-test-tools` updates retained test tools.
+| Input | Online refresh | Review and verification |
+| --- | --- | --- |
+| Cargo dependencies | [`script/update`](../script/update) | Only this script may move the offline Cargo configuration aside. Check the audit and deny results, review `Cargo.lock` and `vendor/cache` together, then repeat the offline steps above. |
+| Rust toolchain | [`script/vendor-rust`](../script/vendor-rust) | Check the selected hosts, targets and components. Run `script/validate-rust-toolchain --ci` before `script/prepare-rust`. Never commit Rust distribution archives. |
+| Dependency audit tools | [`script/vendor-update-tools`](../script/vendor-update-tools) | Verify the upstream crates and their packaged lockfiles with `script/validate-update-tools --ci`. |
+| Release tools | [`script/vendor-release-tools`](../script/vendor-release-tools) | Check the retained manifest with `script/validate-release-tools`. Run `script/install-zig` and `script/verify-release-toolchain` on the packaging host. |
+| Coverage tools | [`script/vendor-test-tools`](../script/vendor-test-tools) | Run `script/validate-test-tools`, then `script/install-test-tools` and `script/test --coverage` on a supported host. |
 
-Builds and tests must not install or download tools.
+Run [`script/validate-locks`](../script/validate-locks) offline to check consistency across the repository. Add `--ci` for online Rust and audit tool verification.
 
 ## Build The GitHub Action
 
-`script/assemble-action-bundle` builds an Action bundle from an existing agent artifact. It does not download an agent or policy.
+On source-only `main`, run `script/validate-action-bundle --allow-source` and `script/test-action-wrapper`. Keep generated files out of the source tree.
 
-The `main` branch does not contain generated Action binaries. Release automation adds the agent and its manifest to a separate signed distribution commit.
+Use [`script/assemble-action-bundle`](../script/assemble-action-bundle) with the existing agent artifact, version, source commit and an absolute output path under `target/`, `RUNNER_TEMP` or `TMPDIR`. From the checkout, run `script/validate-action-bundle --root <candidate-root>` without `--allow-source`. Both bundle scripts work offline.
 
 ## When The Release Canary Fails
 
-The scheduled check opens an issue on the first failure. Aim to give people a useful update the same working day, even if it's just "no safe workaround yet." The issue is a record of what failed, not a claim that every runner is affected. Report a possible security bypass [privately](../SECURITY.md).
+Keep the [canary](../.github/workflows/action-drift-canary.yml) read-only. The separate [reporter](../.github/workflows/release-canary-report.yml) opens a compatibility issue when the first attempt of a scheduled run on `main` fails. It reports only bounded diagnostics.
+
+On the first failure, check the report. Aim to give people a useful update the same working day, even if it's just "no safe workaround yet." Describe the failure without assuming every runner is affected. Report a possible security bypass [privately](../SECURITY.md).
 
 Keep the issue open until we can explain the first failure. For a Fence fix, reproduce the runner condition, show that a safe variation works and an unsafe one is still rejected, then record the [verified release pin](release-provenance.md#pin-the-published-action). A green run elsewhere isn't that evidence, and publishing a fix doesn't update anyone's pin.
 
-If reporting failed, rerun `release canary report` to recover the original result. If the problem was missing evidence rather than Fence, record what happened and how you verified it; no release is needed.
+If reporting failed, rerun `release canary report` to recover the original result. If only the evidence was missing, record what happened and how you verified it. No release is needed.
 
-After a month, count every scheduled first attempt, including refusals and missing results. Compare when we first saw the failure, when we gave useful guidance, and when a verified pin was available. Record downstream recovery only if someone volunteers it; these checks don't measure customer availability.
+After a month, count every scheduled first attempt, including refusals and missing results. Compare when we first saw the failure, when we gave useful guidance, and when a verified pin was available. Record downstream recovery only if someone volunteers it. These checks don't measure customer availability.
 
 ## Temporary Files
 
 Local builds and tool preparation use `target/tmp` unless `TMPDIR` or `RUNNER_TEMP` is already set.
 
-> [!WARNING]
-> Do not run hosted-runner or lockdown tests on your computer or a reusable runner. They change host settings and are intended for disposable GitHub-hosted runners.
-
-For the complete build and test contracts, see [AGENTS.md](../AGENTS.md) and the [v0 specification](v0.md#hermetic-repository-contract).
+See [choosing validation](../AGENTS.md#choosing-validation) for checks by change type and the [offline build contract](v0.md#hermetic-repository-contract) for the full requirements.

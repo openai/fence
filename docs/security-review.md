@@ -6,7 +6,7 @@ This review covers Fence's Linux agent, DNS policy, firewall, root-owned runtime
 
 The [threat model](threat-model.md) describes attacker capabilities, trust assumptions, and remaining risks. The [v0 specification](v0.md) defines the full technical contract.
 
-Fence supports GitHub-hosted x64 jobs running `ubuntu-24.04`, `ubuntu-26.04`, or `ubuntu-latest`. Releases are tested on all three runner labels in block and audit mode. Fence verifies actual runner security controls instead of rejecting routine image updates. Standard block mode limits outbound connections, disables passwordless sudo and container access, and keeps those protections active until the job ends. Fence is not a sandbox and does not prevent data from being sent to allowed destinations.
+On [supported runners](security.md#supported-runners), Fence verifies actual security controls even when GitHub updates its images. Standard block mode limits outbound connections, disables passwordless sudo and container access, and keeps those protections active until the job ends. Fence is not a sandbox and does not prevent data from being sent to allowed destinations.
 
 The default network policy allows the GitHub and runner services needed for compatibility. `disable_broad_github_domains: true` removes optional GitHub destinations while preserving required job-reporting connections. Fence also permits five reviewed storage endpoints and up to four additional accounts requested by the verified `Runner.Worker`. Enabling `allow_github_artifacts` lets verified descendants of that worker use the same four-account limit; it does not prove GitHub owns an account or that an upload is safe. Fence releases an approved DNS response only after applying and verifying its TCP `443` firewall rule.
 
@@ -78,7 +78,7 @@ Fence keeps the runner's sudo policy only in bounded memory and checks it again 
 
 ### Source-before-bundle host compatibility
 
-The source-built candidate and published Action use the same runner checks. Fence validates complete, bounded runner observations before its agent checks executable identity, sudo access, container controls, and local services. Release validation tests block and audit modes on `ubuntu-24.04` and `ubuntu-latest`; no test can skip agent activation. Malformed observations, incomplete evidence, or unsafe runner changes fail closed.
+The source-built candidate and published Action use the same runner checks. Fence validates complete, bounded runner observations before its agent checks executable identity, sudo access, container controls, and local services. Release validation requires agent activation in block and audit modes on every [supported runner label](security.md#supported-runners). Malformed observations, incomplete evidence, or unsafe runner changes fail closed.
 
 ### Invocation slug consistency
 
