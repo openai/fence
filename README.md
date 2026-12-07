@@ -71,12 +71,6 @@ Not sure what your workflow needs? Start with audit mode:
 
 Audit mode shows what Fence would block while leaving network, `sudo`, and Docker access available. For example, if DNS requests exceed the user wildcard hostname limit, audit forwards them and reports what block mode would deny. It may still restore root ownership of `/etc` and `/usr`. Use the job summary to build your allowlist, then switch back to block mode.
 
-On Ubuntu 26.04, the system manager can hold several listeners for the same socket name. Fence verifies the owner and tracks each backing file. Both block modes restrict every file, including ones without a name. Audit checks the original permissions without changing them. This layout requires the image's verified Perl executable and kernel support for obtaining the file handles. If Fence can't verify the whole group, startup fails. Look for `socket_check` and `socket_detail` in the Actions error or post hook. The [troubleshooting guide](docs/troubleshooting.md#socket-verification) explains these labels.
-
-When the Ubuntu ACPI event socket is present, Fence verifies its two owners, `systemd` and `acpid`. Both block modes deny the workflow access to the socket. Audit preserves access. A change to either owner fails verification.
-
-On supported runners, Fence accepts normal Ubuntu UUID service activation (for example, by `az version`) in audit and block modes. Fence checks socket access in batches to reduce the work on busy runners. Incomplete checks or unexpected owners still fail the job. The [troubleshooting guide](docs/troubleshooting.md#incomplete-socket-inventory) explains how to distinguish a timeout from a failed ownership check at startup or during the job.
-
 ## GitHub Artifacts And Pages 📦
 
 Artifact uploads, GitHub Pages, and caches sometimes need access to storage endpoints used by GitHub Actions:
@@ -107,40 +101,15 @@ Fence disables Docker by default. If your job needs containers, you can keep it 
 
 ## How It Works 🔧
 
-Run Fence once per job. If [setup fails](docs/troubleshooting.md#fence-fails-to-start), start with that error, even if the post-job step also fails. Fence won't guess whether protection started or cleanup succeeded, and it never undoes the lockdown after reporting ready.
+Run Fence once per job, before checkout. In block mode it verifies that the firewall and requested restrictions are active before reporting ready. Fence continues checking them throughout the [job lifecycle](docs/how-it-works.md#job-lifecycle) and never undoes lockdown after readiness. Leave the runner's `noexec` mount restrictions in place.
 
-Fence runs before the rest of your job and controls which network destinations the runner can reach:
-
-1. It checks that the runner and bundled agent are supported. You don't need to change `/etc/resolv.conf` if the runner provides it as a regular file instead of a symlink.
-2. It allows required GitHub and runner connections, plus your `allowlist`.
-3. It blocks other outbound connections and turns off passwordless `sudo` and Docker.
-4. It checks that the firewall is active, not just that its rules exist, before reporting readiness and throughout the job.
-5. At job end, it verifies that readiness was committed and its protections are still healthy, reports network activity, and fails the job if they changed unexpectedly.
-
-See [how Fence works](docs/how-it-works.md) for more detail.
-
-Fence can start when `/run` is mounted with `noexec`. It keeps its verified executable in a separate root-owned directory and leaves the mount restrictions in place.
-
-During startup, Fence can retry its read-only Docker check once if the command times out silently. The job proceeds only after Fence verifies the requested container policy.
-
-Fence checks listening services without counting unrelated TCP connections against the inspection limit. At startup, it can check again if a known socket has no visible owner. If it still can't verify ownership, it stops. The setup error can identify an ownership gap, a mismatch with the expected inventory, or a restricted listener that still appeared reachable. See [troubleshooting](docs/troubleshooting.md#fence-fails-to-start).
-
-If Fence can't verify the runner's local services during a job, the [post-job diagnostic](docs/troubleshooting.md#post-job-evidence-validation-fails) can show what the first failed check saw. The job still fails.
+If [setup fails](docs/troubleshooting.md#fence-fails-to-start), start with that error even if the post hook also fails. For local service errors, check [socket verification](docs/troubleshooting.md#socket-verification) and [incomplete socket inventory](docs/troubleshooting.md#incomplete-socket-inventory). If setup succeeded, the [post hook](docs/troubleshooting.md#post-job-evidence-validation-fails) can still fail the job when it can't verify readiness or continued protection.
 
 ## Network Reports 📋
 
-After evidence validation, Fence writes a network activity table and a `FENCE_REPORT_JSON=` line to the post-job log. It also adds the activity table to the job summary when available. You can fetch the report through the GitHub API:
+After validating the evidence, Fence writes a network activity table and a `FENCE_REPORT_JSON=` line to the post-job log. It also adds the table to the job summary when available. Anyone who can read the job log can [fetch the report](docs/how-it-works.md#fetch-a-report).
 
-```bash
-gh api repos/OWNER/REPO/actions/runs/RUN_ID/jobs \
-  --jq '.jobs[] | {id, name}'
-
-gh api repos/OWNER/REPO/actions/jobs/JOB_ID/logs \
-  | sed -n 's/^.*FENCE_REPORT_JSON=//p' \
-  | jq .
-```
-
-The report shows network activity and warnings. In audit mode, it lists DNS names and connection IPs separately and suggests allowlist entries. You'll still see the activity when an allowlist entry can't grant access. A recent DNS match can help Fence avoid suggesting an unnecessary IP entry; it doesn't prove what block mode would allow. Some activity may be missing, and a DNS warning can mean Fence safely refused an answer. Anyone who can read the job log can read the report.
+The report shows network activity and warnings. In audit mode, it lists DNS names and connection IPs separately and suggests allowlist entries. You'll still see the activity when an allowlist entry can't grant access. A recent DNS match can help Fence avoid suggesting an unnecessary IP entry; it doesn't prove what block mode would allow. Some activity may be missing, and a DNS warning can mean Fence safely refused an answer.
 
 Fence counts DNS lookups for names that look like IP addresses under `Other DNS names`. That means a DNS query was observed, not a connection to that IP address.
 
@@ -150,8 +119,7 @@ See [Network reports](docs/how-it-works.md#network-reports) for an example.
 
 Fence makes it harder for later workflow steps to send data to unexpected destinations or undo the runner's network restrictions. It is not a full sandbox.
 
-- **Supported runners** are GitHub-hosted x64 jobs using `ubuntu-24.04`, `ubuntu-26.04`, or `ubuntu-latest` on reviewed Azure and AWS hosts. An Ubuntu label does not identify the cloud. If Fence cannot identify the platform, including on GCP, it stops before readiness.
-- **Snap service:** Fence can start while Ubuntu's Snap daemon is active. It checks that systemd still owns each reviewed listener and verifies the identity of the service sharing it.
+- [Supported runners](docs/security.md#supported-runners) must run on a reviewed Azure or AWS host. An Ubuntu label does not identify the cloud. Fence stops before readiness on unsupported or unidentified platforms, including GCP.
 - **DNS** uses one fixed resolver for the detected cloud. Block and audit both check that it can resolve a required GitHub Actions name and ignore replies from any other IP address or port. Fence never tries another cloud's resolver or adopts a DNS server from the job. The VM's own short hostname can resolve locally to loopback without opening network access.
 - **UDP:** Block mode stops outgoing packets when their allowance ends, even from the same source port. Audit mode reports those packets without blocking them. Replies to allowed requests still work.
 - **Azure** needs two platform services. In block mode, only root-owned host sockets can reach WireServer. Azure instance metadata remains reachable at `169.254.169.254:80`.
@@ -164,7 +132,7 @@ See the [security guide](docs/security.md) for more details.
 
 ## Development 🛠️
 
-See [Local development](docs/development.md) for build and test instructions. Hosted CI allows a bounded wait for complete blocked-event evidence without changing enforcement or the protected-finalization deadline.
+See [Local development](docs/development.md) for build and test instructions.
 
 ## Further Reading 📚
 
