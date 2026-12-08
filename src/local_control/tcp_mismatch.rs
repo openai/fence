@@ -22,6 +22,8 @@ pub(super) enum Role {
     SshSession,
     CloudAgent,
     Container,
+    RunnerProvisioner,
+    ServiceAddon,
     SystemService,
     Other,
     Unknown,
@@ -31,6 +33,7 @@ pub(super) enum Role {
 #[serde(rename_all = "snake_case")]
 enum Listener {
     Ssh,
+    Loopback,
     Other,
     Unknown,
 }
@@ -49,13 +52,14 @@ pub(super) fn candidate(path: &[u8], reason: Reason) -> Rejection {
         b"/usr/lib/openssh/sshd-session" | b"/usr/lib/openssh/sshd-auth" => Role::SshSession,
         b"/usr/lib/systemd/systemd-executor" => Role::SystemService,
         _ if reason != Reason::UnreviewedExecutable => Role::SystemService,
+        p if p.starts_with(b"/opt/") => Role::ServiceAddon,
         _ => Role::Other,
     };
     (role, reason)
 }
 
 pub(super) fn with_unit(rejection: Rejection, unit: &str) -> Rejection {
-    if rejection.0 != Role::Other {
+    if !matches!(rejection.0, Role::Other | Role::ServiceAddon) {
         return rejection;
     }
     let role = match unit {
@@ -68,7 +72,14 @@ pub(super) fn with_unit(rejection: Rejection, unit: &str) -> Rejection {
         | "/system.slice/azure-vm-agent.service"
         | "/azure.slice/azure-vm-agent.service" => Role::CloudAgent,
         "/system.slice/docker.service" | "/system.slice/containerd.service" => Role::Container,
+        "/system.slice/runner-provisioner.service" => Role::RunnerProvisioner,
         ubuntu26::SSHD_CGROUP => Role::Ssh,
+        unit if rejection.0 == Role::ServiceAddon
+            && unit.starts_with("/system.slice/")
+            && unit.ends_with(".service") =>
+        {
+            Role::ServiceAddon
+        }
         _ => Role::Other,
     };
     (role, rejection.1)
@@ -78,10 +89,10 @@ impl Mismatch {
     const UNKNOWN: Self = Self(Listener::Unknown, Role::Unknown, Reason::Unknown);
 
     pub(super) fn record(slot: &mut Option<Self>, row: &ParsedTcpListener, rejection: Rejection) {
-        let listener = if row.bind_class == BindClass::Wildcard && row.port == 22 {
-            Listener::Ssh
-        } else {
-            Listener::Other
+        let listener = match row.bind_class {
+            BindClass::Wildcard if row.port == 22 => Listener::Ssh,
+            BindClass::Loopback => Listener::Loopback,
+            _ => Listener::Other,
         };
         let value = Self(listener, rejection.0, rejection.1);
         *slot = Some(
@@ -138,6 +149,27 @@ mod tests {
         ] {
             assert_eq!(with_unit((Role::Other, UnreviewedExecutable), unit).0, role);
         }
+    }
+
+    #[test]
+    fn service_hints_require_a_matching_unit_and_never_approve_a_binary() {
+        let addon = candidate(b"/opt/fixture/bin/tool", UnreviewedExecutable);
+        for (unit, role) in [
+            (
+                "/system.slice/runner-provisioner.service",
+                Role::RunnerProvisioner,
+            ),
+            ("/system.slice/other.service", Role::ServiceAddon),
+            ("/system.slice/docker.service", Role::Container),
+            ("/init.scope", Role::Other),
+        ] {
+            assert_eq!(with_unit(addon, unit), (role, UnreviewedExecutable));
+        }
+        let other = candidate(b"/optional/fixture", UnreviewedExecutable);
+        assert_eq!(
+            with_unit(other, "/system.slice/other.service").0,
+            Role::Other
+        );
     }
 
     #[test]

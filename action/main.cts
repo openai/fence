@@ -223,10 +223,10 @@ function tcpMismatchSuffix(value: unknown, details: string[]): string {
       .every((detail) => details.includes(detail))) return "";
   const [listener, owner, reason] = value;
   if (value.every((label) => label === "unknown")) return "; tcp_mismatch=unknown/unknown/unknown";
-  if (listener !== "ssh" && listener !== "other") return "";
+  if (listener !== "ssh" && listener !== "loopback" && listener !== "other") return "";
   const valid = (reason === "manager_identity" && owner === "manager") ||
     (reason === "unreviewed_executable" &&
-      ["ssh", "ssh_session", "cloud_agent", "container", "system_service", "other"].includes(owner)) ||
+      ["ssh", "ssh_session", "cloud_agent", "container", "runner_provisioner", "service_addon", "system_service", "other"].includes(owner)) ||
     (["not_direct", "package_unavailable", "package_unsafe", "file_mismatch"].includes(reason) &&
       ["manager", "ssh", "system_service"].includes(owner));
   return valid ? `; tcp_mismatch=${listener}/${owner}/${reason}` : "";

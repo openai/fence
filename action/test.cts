@@ -1662,8 +1662,8 @@ test("startup TCP mismatch requires a complete, compatible tuple from the reject
   const summary = localControlDiagnosticFromJournal(line());
   const valid = ["ssh", "manager", "manager_identity"];
   for (const tuple of [
-    valid, ["unknown", "unknown", "unknown"],
-    ...["ssh", "ssh_session", "cloud_agent", "container", "system_service", "other"]
+    valid, ["unknown", "unknown", "unknown"], ["loopback", "other", "unreviewed_executable"],
+    ...["ssh", "ssh_session", "cloud_agent", "container", "runner_provisioner", "service_addon", "system_service", "other"]
       .map((owner) => ["other", owner, "unreviewed_executable"]),
     ...["manager", "ssh", "system_service"].flatMap((owner) =>
       ["not_direct", "package_unavailable", "package_unsafe", "file_mismatch"].map((reason) => ["ssh", owner, reason])),
@@ -1674,6 +1674,7 @@ test("startup TCP mismatch requires a complete, compatible tuple from the reject
     null, {}, valid.join("/"), [valid], valid.slice(1), [...valid, "extra"], [["ssh"], "manager", "manager_identity"],
     ["unknown", "ssh", "not_direct"], ["ssh", "unknown", "unknown"], ["other", "ssh", "manager_identity"],
     ["ssh", "manager", "unreviewed_executable"], ["ssh", "cloud_agent", "package_unsafe"],
+    ["loopback", "runner_provisioner", "file_mismatch"], ["loopback", "service_addon", "manager_identity"],
     ...valid.map((_, i) => valid.with(i, "private_fixture_value\n::error::injected")),
   ]) {
     assert.equal(localControlDiagnosticFromJournal(line(invalid)), summary);

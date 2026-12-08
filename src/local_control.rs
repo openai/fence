@@ -7458,7 +7458,7 @@ mod tests {
         let diagnostic = report(&observed, startup);
         assert_eq!(
             diagnostic["tcp_mismatch"],
-            serde_json::json!(["other", "other", "unreviewed_executable"])
+            serde_json::json!(["loopback", "other", "unreviewed_executable"])
         );
         assert!(!diagnostic.to_string().contains("fixture"));
         assert!(report(&observed, None).get("tcp_mismatch").is_none());

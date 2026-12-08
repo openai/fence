@@ -71,7 +71,9 @@ When the samples match, socket ownership is the only unavailable input, and the 
 
 These fields omit socket and process identifiers. Reasons can come from different listeners in the same scan. They don't identify a particular process or grant a retry. When comparing jobs, check the cloud in the setup log as well as the runner image and build.
 
-For an unverified TCP executable, `tcp_mismatch` groups three labels from the same rejection. For example, `ssh/manager/manager_identity` means the listener matched the SSH endpoint and a candidate manager failed the manager identity check. The middle label suggests a role based on a known executable or service. It does not establish who owned the listener. `other` means there was no specific match. Conflicting evidence yields `unknown/unknown/unknown`.
+For an unverified TCP executable, `tcp_mismatch` groups three labels from the same rejection. For example, `ssh/manager/manager_identity` means the listener matched the SSH endpoint and a candidate manager failed the manager identity check. The middle label suggests a role based on the executable or service. It does not establish who owned the listener. `other` means there was no specific match. Conflicting evidence yields `unknown/unknown/unknown`.
+
+For a `loopback` listener, local clients may still reach the service. A `runner_provisioner` hint matches the exact provisioning unit. The broader `service_addon` hint means the executable was in the optional software tree and associated with a system service. Neither grants access or permits a retry.
 
 - `unreviewed_executable` means the executable was outside the reviewed set.
 - `not_direct` or `manager_identity` means a packaged candidate failed the direct executable or system manager check.
