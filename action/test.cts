@@ -1651,6 +1651,43 @@ test("startup socket ownership details require a recognized check and compatible
   }
 });
 
+test("startup TCP mismatch requires a complete, compatible tuple from the rejected scan", () => {
+  const ownership_detail = ["observed_ownership_incomplete", "identity_not_reviewed", "tcp_socket_check_failed", "executable_unverified"];
+  const scan = {
+    status: "unavailable", attempts: 1, unavailable_inputs: ["socket_ownership"], bounds_exceeded: [],
+    startup_check: "initial_inventory", ownership_detail,
+  };
+  const line = (tcp_mismatch?: unknown, fields = {}) =>
+    JSON.stringify({ fence_local_control: { ...scan, ...fields, tcp_mismatch } });
+  const summary = localControlDiagnosticFromJournal(line());
+  const valid = ["ssh", "manager", "manager_identity"];
+  for (const tuple of [
+    valid, ["unknown", "unknown", "unknown"],
+    ...["ssh", "ssh_session", "cloud_agent", "container", "system_service", "other"]
+      .map((owner) => ["other", owner, "unreviewed_executable"]),
+    ...["manager", "ssh", "system_service"].flatMap((owner) =>
+      ["not_direct", "package_unavailable", "package_unsafe", "file_mismatch"].map((reason) => ["ssh", owner, reason])),
+  ]) {
+    assert.equal(localControlDiagnosticFromJournal(line(tuple)), `${summary}; tcp_mismatch=${tuple.join("/")}`);
+  }
+  for (const invalid of [
+    null, {}, valid.join("/"), [valid], valid.slice(1), [...valid, "extra"], [["ssh"], "manager", "manager_identity"],
+    ["unknown", "ssh", "not_direct"], ["ssh", "unknown", "unknown"], ["other", "ssh", "manager_identity"],
+    ["ssh", "manager", "unreviewed_executable"], ["ssh", "cloud_agent", "package_unsafe"],
+    ...valid.map((_, i) => valid.with(i, "private_fixture_value\n::error::injected")),
+  ]) {
+    assert.equal(localControlDiagnosticFromJournal(line(invalid)), summary);
+  }
+  const duplicate = line(valid).replace('"tcp_mismatch"', '"tcp_mismatch":null,"tcp_mismatch"');
+  assert.equal(localControlDiagnosticFromJournal(duplicate), summary);
+  for (const fields of [
+    { startup_check: "invalid" }, { unavailable_inputs: ["proc"] }, { bounds_exceeded: ["total_fds"] },
+    ...ownership_detail.map((_, i) => ({ ownership_detail: ownership_detail.filter((_, j) => i !== j) })),
+  ]) {
+    assert.equal(localControlDiagnosticFromJournal(line(valid, fields)), localControlDiagnosticFromJournal(line(undefined, fields)));
+  }
+});
+
 test("host command diagnostics exclude arbitrary data and accept only known programs, principals and bounds", () => {
   const diagnostic = {
     executable: "docker", principal: "runner", code: "lockdown_command_timeout", timeout_ms: 5000,

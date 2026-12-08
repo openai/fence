@@ -71,6 +71,14 @@ When the samples match, socket ownership is the only unavailable input, and the 
 
 These fields omit socket and process identifiers. Reasons can come from different listeners in the same scan. They don't identify a particular process or grant a retry. When comparing jobs, check the cloud in the setup log as well as the runner image and build.
 
+For an unverified TCP executable, `tcp_mismatch` groups three labels from the same rejection. For example, `ssh/manager/manager_identity` means the listener matched the SSH endpoint and a candidate manager failed the manager identity check. The middle label suggests a role based on a known executable or service. It does not establish who owned the listener. `other` means there was no specific match. Conflicting evidence yields `unknown/unknown/unknown`.
+
+- `unreviewed_executable` means the executable was outside the reviewed set.
+- `not_direct` or `manager_identity` means a packaged candidate failed the direct executable or system manager check.
+- `package_unavailable`, `package_unsafe` or `file_mismatch` means Fence could not read the package identity, found unsafe file or directory metadata, or saw a different running file.
+
+Keep the first failure and compare jobs on the same image build. A successful retry on a fresh runner cannot establish the original owner's identity.
+
 `dns_proxy_bind_failed` means Fence could not start a required DNS listener. For example, `docker UDP bind: address unavailable` means the required Docker address was not available. If only the error code is shown, the specific listener and reason aren't known. Changing the allowlist will not fix this error.
 
 `unsupported_resolver_layout` means Fence could not verify `/etc/resolv.conf`. It can be a root-owned regular file or a symlink to a supported systemd-resolved file; you don't need to convert one to the other. The setup error can name the failed check, never observed paths, ownership, permissions, or process IDs. Changing the allowlist will not help.

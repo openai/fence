@@ -217,6 +217,21 @@ const OWNERSHIP_DETAILS = new Set([
   ...OWNERSHIP_IDENTITY_DETAILS,
 ]);
 
+function tcpMismatchSuffix(value: unknown, details: string[]): string {
+  if (!Array.isArray(value) || value.length !== 3 ||
+    !["observed_ownership_incomplete", "identity_not_reviewed", "tcp_socket_check_failed", "executable_unverified"]
+      .every((detail) => details.includes(detail))) return "";
+  const [listener, owner, reason] = value;
+  if (value.every((label) => label === "unknown")) return "; tcp_mismatch=unknown/unknown/unknown";
+  if (listener !== "ssh" && listener !== "other") return "";
+  const valid = (reason === "manager_identity" && owner === "manager") ||
+    (reason === "unreviewed_executable" &&
+      ["ssh", "ssh_session", "cloud_agent", "container", "system_service", "other"].includes(owner)) ||
+    (["not_direct", "package_unavailable", "package_unsafe", "file_mismatch"].includes(reason) &&
+      ["manager", "ssh", "system_service"].includes(owner));
+  return valid ? `; tcp_mismatch=${listener}/${owner}/${reason}` : "";
+}
+
 function localControlDiagnosticFromJournal(output: string, expectedStatus?: string): string | undefined {
   for (const line of output.split(/\r?\n/).reverse()) {
     if (line.length === 0 || line.length > 4096) continue;
@@ -245,7 +260,8 @@ function localControlDiagnosticFromJournal(output: string, expectedStatus?: stri
         ownership_detail.includes("retry_inventory_mismatch") ===
           (ownership_detail.includes("no_owner_observed") && diagnostic.attempts < LOCAL_CONTROL_SCAN_ATTEMPTS)
       ) {
-        return `${summary}; startup_check=${startup_check}; ownership_detail=${ownership_detail.join(",")}`;
+        const suffix = JSON.stringify(document) === line ? tcpMismatchSuffix(record.tcp_mismatch, ownership_detail) : "";
+        return `${summary}; startup_check=${startup_check}; ownership_detail=${ownership_detail.join(",")}${suffix}`;
       }
       return summary;
     } catch {

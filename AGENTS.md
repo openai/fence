@@ -39,6 +39,7 @@ Read the linked contract for the area you touch. Keep the following decisions ex
 
 - Follow the [reporting contract](docs/v0.md#reporting). Publish resident and DNS evidence through the same exclusive, no-follow atomic replacement path. Clean up only pending files created by the failed attempt and preserve the original error.
 - Preserve the first failure. Keep fixed native codes, wrapper allowlists, regression tests and [troubleshooting guidance](docs/troubleshooting.md) in sync. Only display validated combinations for the relevant failure. Never use diagnostics to decide whether to retry, trust a result, roll back or report readiness.
+- Derive `tcp_mismatch` from the rejected owner on a retained TCP listener. Keep candidate roles separate from verified identities. Conflicting evidence must never name a candidate or influence snapshot matching.
 - Keep debug output bounded, sanitized and gated by Actions debug mode. Never print raw inventories, process details, helper replies, packet contents, configuration, environment dumps or signed URLs. Keep audit observations distinct from policy recommendations. A DNS match alone cannot establish the destination of a connection.
 
 ## Development and review

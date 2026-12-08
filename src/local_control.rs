@@ -21,6 +21,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 mod manager_binding;
+mod tcp_mismatch;
+use tcp_mismatch::{Mismatch as TcpMismatch, Reason as ExecutableFailure};
 
 pub const MAX_PROCESSES: usize = 2_048;
 pub const MAX_FILE_DESCRIPTORS_PER_PROCESS: usize = 2_048;
@@ -330,6 +332,8 @@ pub struct LocalControlObservation {
     pub snapshot: LocalControlSnapshot,
     #[serde(skip)]
     socket_probe_failure: Option<SocketProbeFailure>,
+    #[serde(skip)]
+    tcp_mismatch: Option<TcpMismatch>,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
@@ -487,14 +491,14 @@ impl PinnedCurrentFenceOwner {
     pub fn capture(proc_root: &Path) -> Result<Self, LocalControlVerificationError> {
         let pid = std::process::id();
         let process_root = proc_root.join(pid.to_string());
-        let before = observe_process(&process_root, false, 0).map_err(|_| {
+        let (before, _) = observe_process(&process_root, false, 0).map_err(|_| {
             verification_error(
                 LocalControlVerificationErrorKind::Unavailable,
                 "local_control_current_process_unavailable",
                 "current Fence process identity could not be pinned",
             )
         })?;
-        let after = observe_process(&process_root, false, 0).map_err(|_| {
+        let (after, _) = observe_process(&process_root, false, 0).map_err(|_| {
             verification_error(
                 LocalControlVerificationErrorKind::Unavailable,
                 "local_control_current_process_unavailable",
@@ -1505,6 +1509,8 @@ struct ExcludedUnixListener {
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 struct PrivateSnapshot {
+    // Evidence only. Excluded from the stability key and the public inventory.
+    tcp_mismatch: Option<TcpMismatch>,
     ubuntu26: bool,
     acpi_unreachable: bool,
     manager_unreachable: bool,
@@ -1549,6 +1555,7 @@ impl PrivateSnapshot {
 
     fn unavailable(reason: UnavailableReason) -> Self {
         Self {
+            tcp_mismatch: None,
             ubuntu26: false,
             acpi_unreachable: false,
             manager_unreachable: false,
@@ -1896,8 +1903,15 @@ fn local_control_failure_diagnostic(
             MissingOwnerRetry::Never
         };
         diagnostic["startup_check"] = serde_json::json!(check);
-        diagnostic["ownership_detail"] =
-            serde_json::json!(ownership_detail(snapshot, evaluated_retry));
+        let details = ownership_detail(snapshot, evaluated_retry);
+        diagnostic["ownership_detail"] = serde_json::json!(details);
+        if let Some(mismatch) = observed.tcp_mismatch
+            && details.contains(&OwnershipDetail::TcpSocketCheckFailed)
+            && details.contains(&OwnershipDetail::ExecutableUnverified)
+            && details.contains(&OwnershipDetail::ObservedOwnershipIncomplete)
+        {
+            diagnostic["tcp_mismatch"] = serde_json::json!(mismatch);
+        }
     }
     Some(serde_json::json!({ "fence_local_control": diagnostic }))
 }
@@ -2044,6 +2058,7 @@ where
         let second = capture();
         last = second.clone();
         if first.security_relevant_stability_key() == second.security_relevant_stability_key() {
+            let tcp_mismatch = TcpMismatch::reconcile(first.tcp_mismatch, second.tcp_mismatch);
             let snapshot = public_snapshot(second);
             let status = match snapshot.scan_status {
                 ScanStatus::WithinBounds => ObservationStatus::Stable,
@@ -2070,6 +2085,7 @@ where
                 interval_milliseconds: STABILITY_INTERVAL_MILLISECONDS,
                 limits: LocalControlLimits::reviewed(),
                 snapshot,
+                tcp_mismatch,
                 socket_probe_failure: socket_access.first_probe_failure(),
             };
         }
@@ -2081,6 +2097,7 @@ where
         interval_milliseconds: STABILITY_INTERVAL_MILLISECONDS,
         limits: LocalControlLimits::reviewed(),
         snapshot: public_snapshot(last),
+        tcp_mismatch: None,
         socket_probe_failure: socket_access.first_probe_failure(),
     }
 }
@@ -2331,6 +2348,7 @@ fn collect_private_snapshot(
     }
 
     let mut tcp_listeners = Vec::new();
+    let mut tcp_mismatch = None;
     for row in all_tcp {
         let (owners, owners_truncated) = bounded_owners(&scan.owners, row.inode, &mut bounds);
         let has_root_owner = owners.iter().any(|owner| owner.key.uid == 0);
@@ -2352,6 +2370,9 @@ fn collect_private_snapshot(
             current_fence,
         ) {
             continue;
+        }
+        if let Some(&rejection) = scan.rejected_executables.get(&row.inode) {
+            TcpMismatch::record(&mut tcp_mismatch, &row, rejection);
         }
         tcp_listeners.push(PrivateTcpListener {
             socket_inode: row.inode,
@@ -2377,6 +2398,7 @@ fn collect_private_snapshot(
     }
 
     PrivateSnapshot {
+        tcp_mismatch,
         ubuntu26,
         acpi_unreachable,
         manager_unreachable: manager_unreachable.unwrap_or(false),
@@ -2494,6 +2516,7 @@ fn bounded_owners(
 
 #[derive(Default)]
 struct ProcessScan {
+    rejected_executables: BTreeMap<u64, tcp_mismatch::Rejection>,
     owners: BTreeMap<u64, BTreeMap<PrivateOwnerKey, PrivateOwner>>,
     unresolved_owner_inodes: BTreeSet<u64>,
     unresolved_root_inodes: BTreeSet<u64>,
@@ -2523,7 +2546,7 @@ fn scan_processes(
     process_entries.sort_by_key(|(pid, _)| *pid);
     let mut total_descriptors = 0_usize;
     'processes: for (pid, process_root) in process_entries {
-        let before = match observe_process(&process_root, ubuntu26, pid) {
+        let (before, before_rejection) = match observe_process(&process_root, ubuntu26, pid) {
             Ok(observation) => observation,
             Err(AcquisitionError::Missing) => continue,
             Err(_) => {
@@ -2588,7 +2611,7 @@ fn scan_processes(
             continue;
         }
 
-        let after = match observe_process(&process_root, ubuntu26, pid) {
+        let (after, after_rejection) = match observe_process(&process_root, ubuntu26, pid) {
             Ok(observation) => observation,
             Err(AcquisitionError::Missing) => {
                 mark_process_drift(
@@ -2640,17 +2663,30 @@ fn scan_processes(
         for inode in socket_inodes {
             let mut socket_key = key.clone();
             if let Some(&service) = shared_inodes.get(&inode) {
-                socket_key.canonical_executable = shared_owner_executable(
-                    service,
-                    &process_root,
-                    &pin,
-                    &key,
-                    packaged_service_identity,
-                )
-                .to_string();
+                socket_key.canonical_executable =
+                    shared_owner_executable(service, &process_root, &pin, &key, |path| {
+                        packaged_service_identity(path).ok()
+                    })
+                    .to_string();
             }
             let identity_complete =
                 cgroup_reviewed && socket_key.canonical_executable != UNREVIEWED_EXECUTABLE_PATH;
+            if socket_key.canonical_executable == UNREVIEWED_EXECUTABLE_PATH {
+                let rejection = match (before_rejection, after_rejection) {
+                    (Some(a), Some(b)) if a == b && cgroup_matches => {
+                        tcp_mismatch::with_unit(a, &socket_key.unified_cgroup)
+                    }
+                    _ => tcp_mismatch::UNKNOWN,
+                };
+                scan.rejected_executables
+                    .entry(inode)
+                    .and_modify(|prior| {
+                        if *prior != rejection {
+                            *prior = tcp_mismatch::UNKNOWN;
+                        }
+                    })
+                    .or_insert(rejection);
+            }
             let owner = scan
                 .owners
                 .entry(inode)
@@ -2781,7 +2817,7 @@ fn observe_process(
     process_root: &Path,
     ubuntu26: bool,
     pid: u32,
-) -> Result<ProcessObservation, AcquisitionError> {
+) -> Result<(ProcessObservation, Option<tcp_mismatch::Rejection>), AcquisitionError> {
     let process_metadata = fs::metadata(process_root).map_err(acquisition_io)?;
     let stat_contents = read_bounded(&process_root.join("stat"), MAX_PROCESS_FILE_BYTES)?;
     let start_time_ticks = parse_process_start_time(&stat_contents)?;
@@ -2793,6 +2829,7 @@ fn observe_process(
     let executable_target = fs::read_link(executable_link).map_err(acquisition_io)?;
     let executable_bytes = strip_deleted_suffix(executable_target.as_os_str().as_bytes());
     let mut canonical_executable = reviewed_executable(executable_bytes);
+    let mut reason = ExecutableFailure::UnreviewedExecutable;
     if ubuntu26 {
         let candidate = matches!(
             executable_bytes,
@@ -2806,28 +2843,56 @@ fn observe_process(
                 | b"/usr/sbin/sshd"
         );
         if candidate {
-            let direct = executable_target.as_os_str().as_bytes() == executable_bytes;
-            let is_manager = executable_bytes == b"/usr/lib/systemd/systemd";
-            canonical_executable = if direct
-                && (!is_manager || pid == 1)
-                && packaged_service_identity(&executable_target)
-                    == Some((executable_metadata.dev(), executable_metadata.ino()))
-            {
-                executable_target.to_string_lossy().into_owned()
-            } else {
-                UNREVIEWED_EXECUTABLE_PATH.to_owned()
+            let proof = verify_service_executable(
+                executable_target.as_os_str().as_bytes() == executable_bytes,
+                executable_bytes == b"/usr/lib/systemd/systemd" && pid != 1,
+                (executable_metadata.dev(), executable_metadata.ino()),
+                || packaged_service_identity(&executable_target),
+            );
+            canonical_executable = match proof {
+                Ok(()) => executable_target.to_string_lossy().into_owned(),
+                Err(failure) => {
+                    reason = failure;
+                    UNREVIEWED_EXECUTABLE_PATH.to_owned()
+                }
             };
         }
     }
-    Ok(ProcessObservation {
-        uid: process_metadata.uid(),
-        start_time_ticks,
-        executable_device: executable_metadata.dev(),
-        executable_inode: executable_metadata.ino(),
-        executable_basename: safe_basename(executable_bytes),
-        canonical_executable,
-        executable_path_fingerprint: domain_hash(b"fence-executable-path-v1\0", executable_bytes),
-    })
+    let rejection = (canonical_executable == UNREVIEWED_EXECUTABLE_PATH)
+        .then(|| tcp_mismatch::candidate(executable_bytes, reason));
+    Ok((
+        ProcessObservation {
+            uid: process_metadata.uid(),
+            start_time_ticks,
+            executable_device: executable_metadata.dev(),
+            executable_inode: executable_metadata.ino(),
+            executable_basename: safe_basename(executable_bytes),
+            canonical_executable,
+            executable_path_fingerprint: domain_hash(
+                b"fence-executable-path-v1\0",
+                executable_bytes,
+            ),
+        },
+        rejection,
+    ))
+}
+
+fn verify_service_executable(
+    direct: bool,
+    wrong_manager: bool,
+    running: (u64, u64),
+    package: impl FnOnce() -> Result<(u64, u64), ExecutableFailure>,
+) -> Result<(), ExecutableFailure> {
+    if !direct {
+        return Err(ExecutableFailure::NotDirect);
+    }
+    if wrong_manager {
+        return Err(ExecutableFailure::ManagerIdentity);
+    }
+    if package()? != running {
+        return Err(ExecutableFailure::FileMismatch);
+    }
+    Ok(())
 }
 
 // Classify holders of each reviewed socket independently. A daemon that also
@@ -2870,17 +2935,20 @@ fn shared_owner_executable(
 }
 
 // Read the identity only from a reviewed package file in Fence's host namespace.
-fn packaged_service_identity(path: &Path) -> Option<(u64, u64)> {
-    if !path.ancestors().skip(1).all(|ancestor| {
-        fs::symlink_metadata(ancestor).is_ok_and(|meta| {
-            meta.is_dir() && meta.uid() == 0 && meta.gid() == 0 && meta.mode() & 0o022 == 0
-        })
-    }) {
-        return None;
+fn packaged_service_identity(path: &Path) -> Result<(u64, u64), ExecutableFailure> {
+    let metadata =
+        |path: &Path| fs::symlink_metadata(path).map_err(|_| ExecutableFailure::PackageUnavailable);
+    for ancestor in path.ancestors().skip(1) {
+        let meta = metadata(ancestor)?;
+        if !meta.is_dir() || meta.uid() != 0 || meta.gid() != 0 || meta.mode() & 0o022 != 0 {
+            return Err(ExecutableFailure::PackageUnsafe);
+        }
     }
-    let meta = fs::symlink_metadata(path).ok()?;
-    (meta.is_file() && meta.uid() == 0 && meta.gid() == 0 && meta.mode() & 0o7777 == 0o755)
-        .then_some((meta.dev(), meta.ino()))
+    let meta = metadata(path)?;
+    if !meta.is_file() || meta.uid() != 0 || meta.gid() != 0 || meta.mode() & 0o7777 != 0o755 {
+        return Err(ExecutableFailure::PackageUnsafe);
+    }
+    Ok((meta.dev(), meta.ino()))
 }
 
 fn observe_cgroup(process_root: &Path) -> CgroupObservation {
@@ -4900,6 +4968,7 @@ mod tests {
             interval_milliseconds: 50,
             limits: LocalControlLimits::reviewed(),
             socket_probe_failure: None,
+            tcp_mismatch: None,
             snapshot: LocalControlSnapshot {
                 ubuntu26: false,
                 endpoint_pins: BTreeMap::new(),
@@ -4967,6 +5036,7 @@ mod tests {
 
     fn empty_private() -> PrivateSnapshot {
         PrivateSnapshot {
+            tcp_mismatch: None,
             ubuntu26: false,
             acpi_unreachable: false,
             manager_unreachable: false,
@@ -7308,6 +7378,106 @@ mod tests {
             &[],
             &EveryFenceProcess,
         ));
+    }
+
+    #[test]
+    fn service_proof_preserves_the_first_failure_and_requires_the_same_file() {
+        use ExecutableFailure::*;
+        let running = (7, 9);
+        for (direct, wrong_manager, package, result) in [
+            (false, true, Err(PackageUnsafe), Err(NotDirect)),
+            (true, true, Ok(running), Err(ManagerIdentity)),
+            (
+                true,
+                false,
+                Err(PackageUnavailable),
+                Err(PackageUnavailable),
+            ),
+            (true, false, Err(PackageUnsafe), Err(PackageUnsafe)),
+            (true, false, Ok((7, 10)), Err(FileMismatch)),
+            (true, false, Ok((8, 9)), Err(FileMismatch)),
+            (true, false, Ok(running), Ok(())),
+        ] {
+            assert_eq!(
+                verify_service_executable(direct, wrong_manager, running, || package),
+                result
+            );
+        }
+    }
+
+    #[test]
+    fn tcp_mismatch_stays_private_until_a_matching_startup_rejection() {
+        use std::os::unix::fs::symlink;
+        let root = TestRoot::new();
+        fs::write(
+            root.0.join("net/unix"),
+            "Num RefCount Protocol Flags Type St Inode Path\n",
+        )
+        .unwrap();
+        let process = root.0.join("42");
+        fs::create_dir_all(process.join("fd")).unwrap();
+        let executable = root.0.join("private-fixture");
+        fs::write(&executable, "").unwrap();
+        symlink(&executable, process.join("exe")).unwrap();
+        symlink("socket:[12345]", process.join("fd/3")).unwrap();
+        fs::write(
+            process.join("stat"),
+            format!("42 (fixture) S {}7", "0 ".repeat(18)),
+        )
+        .unwrap();
+        fs::write(process.join("cgroup"), "0::/system.slice/fixture.service\n").unwrap();
+        let sample = collect_private_snapshot(
+            &root.0,
+            &TestSocketAccess::default(),
+            &NoCurrentFenceOwner,
+            true,
+            |family, _| {
+                Ok(if family == InternetAddressFamily::Ipv4 {
+                    vec![ParsedTcpListener {
+                        inode: 12345,
+                        socket_uid: 0,
+                        family,
+                        bind_class: BindClass::Loopback,
+                        port: 22,
+                    }]
+                } else {
+                    Vec::new()
+                })
+            },
+        );
+        let baseline = public_snapshot(empty_private());
+        let retry = MissingOwnerRetry::Baseline(&baseline);
+        let observed = observe_samples_with([sample.clone(), sample.clone()], retry);
+        assert_eq!(observed.attempts, 1);
+        assert!(verify_local_control_observation(&baseline, &observed).is_err());
+        let report = |obs: &LocalControlObservation, check| {
+            local_control_failure_diagnostic(obs, retry, check).unwrap()["fence_local_control"]
+                .clone()
+        };
+        let startup = Some(StartupCheck::InitialInventory);
+        let diagnostic = report(&observed, startup);
+        assert_eq!(
+            diagnostic["tcp_mismatch"],
+            serde_json::json!(["other", "other", "unreviewed_executable"])
+        );
+        assert!(!diagnostic.to_string().contains("fixture"));
+        assert!(report(&observed, None).get("tcp_mismatch").is_none());
+        assert!(
+            serde_json::to_value(&observed)
+                .unwrap()
+                .get("tcp_mismatch")
+                .is_none()
+        );
+
+        let mut ambiguous = sample.clone();
+        ambiguous.tcp_mismatch = None;
+        let observed = observe_samples_with([sample, ambiguous], retry);
+        assert_eq!(observed.attempts, 1);
+        assert!(verify_complete_local_control_observation(&observed).is_err());
+        assert_eq!(
+            report(&observed, startup)["tcp_mismatch"],
+            serde_json::json!(["unknown", "unknown", "unknown"])
+        );
     }
 
     #[test]
