@@ -703,6 +703,8 @@ pub struct DnsMediatedBlockEvidence {
     pub allow_github_artifacts: bool,
     pub allow_hosted_egress: bool,
     pub hosted_egress_active: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    hosted_listener_retried: bool,
     pub profile_realization_id: &'static str,
     pub platform_profile_id: &'static str,
     pub policy_hash_schema_version: u32,
@@ -787,6 +789,8 @@ pub struct DnsMediatedAuditEvidence {
     pub allow_github_artifacts: bool,
     pub allow_hosted_egress: bool,
     pub hosted_egress_active: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    hosted_listener_retried: bool,
     pub profile_realization_id: &'static str,
     pub platform_profile_id: &'static str,
     pub policy_hash_schema_version: u32,
@@ -2728,7 +2732,7 @@ impl<R: RuntimeDocumentStore> DnsMediatedAuditSession<R> {
             plan,
             ruleset_hash.clone(),
             initial_health.clone(),
-            mediation.routing.executables.hosted_egress_active(),
+            HostedStartup::observed(&mediation.routing.executables),
         );
         if let Err(error) = runtime.write_state_exclusive(&DnsMediatedAuditState {
             cloud: plan.cloud,
@@ -3163,7 +3167,7 @@ impl<R: RuntimeDocumentStore> DnsMediatedBlockSession<R> {
             ruleset_hash.clone(),
             scope,
             initial_health.clone(),
-            mediation.routing.executables.hosted_egress_active(),
+            HostedStartup::observed(&mediation.routing.executables),
         );
         if let Err(error) = runtime.write_state_exclusive(&DnsMediatedBlockState {
             cloud: plan.cloud,
@@ -3958,6 +3962,23 @@ pub fn run_selected_profile_runtime_test_service(
     }
 }
 
+struct HostedStartup {
+    active: bool,
+    listener_retried: bool,
+}
+
+impl HostedStartup {
+    fn observed(tools: &TrustedExecutableSet) -> Self {
+        Self {
+            active: tools.hosted_egress_active(),
+            listener_retried: tools
+                .hosted_egress
+                .get()
+                .is_some_and(|guard| guard.listener_retried()),
+        }
+    }
+}
+
 fn initial_dns_block_evidence(
     plan: &PlanData,
     active: &BTreeMap<ActiveMaterializationKey, ActiveMaterialization>,
@@ -3965,7 +3986,7 @@ fn initial_dns_block_evidence(
     ruleset_hash: String,
     scope: DnsBlockRuntimeScope,
     resident_health: ResidentHealth,
-    hosted_egress_active: bool,
+    hosted: HostedStartup,
 ) -> DnsMediatedBlockEvidence {
     let mut limitations = scope.limitations(
         plan.cloud,
@@ -3981,7 +4002,8 @@ fn initial_dns_block_evidence(
         mode: Mode::Block,
         allow_github_artifacts: plan.allow_github_artifacts,
         allow_hosted_egress: plan.allow_hosted_egress,
-        hosted_egress_active,
+        hosted_egress_active: hosted.active,
+        hosted_listener_retried: hosted.listener_retried,
         profile_realization_id: DNS_MEDIATED_PROFILE_REALIZATION_ID,
         platform_profile_id: GITHUB_HOSTED_WORKFLOW_BOOTSTRAP_PROFILE_ID,
         policy_hash_schema_version: plan.policy_hash_schema_version,
@@ -4014,7 +4036,7 @@ fn initial_dns_block_evidence(
         first_failed_local_control_scan: None,
         first_socket_failure: None,
         resident_health,
-        protection_available: scope.dns_scope().protection_available(hosted_egress_active),
+        protection_available: scope.dns_scope().protection_available(hosted.active),
         limitations,
     }
 }
@@ -4023,7 +4045,7 @@ fn initial_dns_audit_evidence(
     plan: &PlanData,
     ruleset_hash: String,
     resident_health: ResidentHealth,
-    hosted_egress_active: bool,
+    hosted: HostedStartup,
 ) -> DnsMediatedAuditEvidence {
     let mut limitations =
         protected_audit_limitations(plan.runtime_hostname_policy.has_user_wildcards());
@@ -4035,7 +4057,8 @@ fn initial_dns_audit_evidence(
         mode: Mode::Audit,
         allow_github_artifacts: plan.allow_github_artifacts,
         allow_hosted_egress: plan.allow_hosted_egress,
-        hosted_egress_active,
+        hosted_egress_active: hosted.active,
+        hosted_listener_retried: hosted.listener_retried,
         profile_realization_id: DNS_MEDIATED_PROFILE_REALIZATION_ID,
         platform_profile_id: GITHUB_HOSTED_WORKFLOW_BOOTSTRAP_PROFILE_ID,
         policy_hash_schema_version: plan.policy_hash_schema_version,
@@ -15599,7 +15622,12 @@ mod tests {
     #[test]
     fn hosted_egress_reports_opt_in_separately_from_observed_activation() {
         for mode in ["block", "audit"] {
-            for (enabled, active) in [(false, false), (true, false), (true, true)] {
+            for (enabled, active, listener_retried) in [
+                (false, false, false),
+                (true, false, false),
+                (true, true, false),
+                (true, true, true),
+            ] {
                 let config = format!(
                     r#"{{"schema_version":1,"mode":"{mode}","invocation_id":"hosted-egress","allow_hosted_egress":{enabled},"allowlist":[]}}"#
                 );
@@ -15617,18 +15645,30 @@ mod tests {
                         plan.ruleset_hash.clone(),
                         DnsBlockRuntimeScope::ProductionStandardBlock,
                         health,
-                        active,
+                        HostedStartup {
+                            active,
+                            listener_retried,
+                        },
                     )),
                     Mode::Audit => serde_json::to_value(initial_dns_audit_evidence(
                         &plan,
                         plan.ruleset_hash.clone(),
                         health,
-                        active,
+                        HostedStartup {
+                            active,
+                            listener_retried,
+                        },
                     )),
                 }
                 .unwrap();
                 assert_eq!(report["allow_hosted_egress"], enabled);
                 assert_eq!(report["hosted_egress_active"], active);
+                assert_eq!(
+                    report
+                        .get("hosted_listener_retried")
+                        .and_then(serde_json::Value::as_bool),
+                    listener_retried.then_some(true)
+                );
                 let protected = plan.selected_mode == Mode::Block && !active;
                 assert_eq!(report["protection_available"], protected);
                 let scope = match plan.selected_mode {

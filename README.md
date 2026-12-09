@@ -93,7 +93,7 @@ Some Azure Ubuntu 26.04 jobs start with an extra proxy and DNS resolver. In bloc
 > [!WARNING]
 > When the pair is active, Fence still checks network rules but cannot guarantee containment. Use this option only if you trust the [hosted services and their startup files](docs/security.md#hosted-networking).
 
-If setup stops during a socket ownership check, look for the [hosted reason](docs/troubleshooting.md#incomplete-socket-inventory) in `ownership_detail`.
+If the proxy starts listening late, Fence can use the remaining startup checks to verify it. If setup stops during a socket ownership check, look for the [hosted reason](docs/troubleshooting.md#incomplete-socket-inventory) in `ownership_detail`.
 
 ## Docker 🐳
 

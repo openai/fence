@@ -392,6 +392,9 @@ enum OwnershipDetail {
     HostedServiceChanged,
     HostedDirectoryGuardUnverified,
     HostedListenerMissing,
+    HostedListenerTimeout,
+    HostedListenerLate,
+    HostedListenerUnverified,
     HostedListenerDuplicate,
     HostedListenerChanged,
 }
@@ -1519,6 +1522,8 @@ struct ExcludedUnixListener {
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 struct PrivateSnapshot {
+    // Checked separately against the first binding for each hosted role.
+    hosted_sockets: HostedBindings,
     // Evidence only. Excluded from the stability key and the public inventory.
     tcp_mismatch: Option<TcpMismatch>,
     ubuntu26: bool,
@@ -1565,6 +1570,7 @@ impl PrivateSnapshot {
 
     fn unavailable(reason: UnavailableReason) -> Self {
         Self {
+            hosted_sockets: [None, None],
             tcp_mismatch: None,
             ubuntu26: false,
             acpi_unreachable: false,
@@ -1623,7 +1629,10 @@ pub(crate) struct HostedEgress {
     pair: Option<hosted_pair::HostedPair>,
     guards: std::sync::Mutex<Vec<hosted_pair::Guard>>,
     committed: std::sync::OnceLock<()>,
-    bindings: std::sync::OnceLock<HostedBindings>,
+    proxy: std::sync::OnceLock<ParsedTcpListener>,
+    resolver: std::sync::OnceLock<Option<ParsedTcpListener>>,
+    // Evidence only. Never consulted when matching or deciding to retry.
+    listener_retried: std::sync::OnceLock<()>,
     drift: std::sync::OnceLock<()>,
     // Diagnostic only. The drift latch and live checks decide verification.
     first_failure: std::sync::OnceLock<OwnershipDetail>,
@@ -1644,7 +1653,9 @@ impl HostedEgress {
                 pair,
                 guards: Default::default(),
                 committed: Default::default(),
-                bindings: std::sync::OnceLock::new(),
+                proxy: Default::default(),
+                resolver: Default::default(),
+                listener_retried: Default::default(),
                 drift: std::sync::OnceLock::new(),
                 first_failure: Default::default(),
             })
@@ -1699,7 +1710,7 @@ impl HostedEgress {
             }
         };
         if let Err(reason) = result {
-            let _ = self.first_failure.set(reason);
+            self.reject_binding(reason);
         }
         result.is_ok()
     }
@@ -1709,16 +1720,95 @@ impl HostedEgress {
         let _ = self.first_failure.set(reason);
     }
 
-    fn matches_bindings(&self, observed: HostedBindings) -> bool {
-        // A replacement must not become the baseline on a later scan attempt.
-        if observed[0].is_none() {
-            self.reject_binding(OwnershipDetail::HostedListenerMissing);
-        } else if matches!(&observed, [Some(a), Some(b)] if a.cookie == b.cookie) {
-            self.reject_binding(OwnershipDetail::HostedListenerDuplicate);
-        } else if self.bindings.get_or_init(|| observed.clone()) != &observed {
-            self.reject_binding(OwnershipDetail::HostedListenerChanged);
+    pub(crate) fn listener_retried(&self) -> bool {
+        self.listener_retried.get().is_some()
+    }
+
+    fn observe_bindings(&self, [proxy, resolver]: &HostedBindings) -> HostedBinding {
+        // Pin the optional resolver (including absence) even while the proxy starts.
+        if self.drift.get().is_some() {
+            return HostedBinding::Rejected;
         }
-        self.drift.get().is_none()
+        if matches!((proxy, resolver), (Some(a), Some(b)) if a.cookie == b.cookie) {
+            self.reject_binding(OwnershipDetail::HostedListenerDuplicate);
+        } else if self.resolver.get_or_init(|| resolver.clone()) != resolver {
+            self.reject_binding(OwnershipDetail::HostedListenerChanged);
+        } else if let Some(proxy) = proxy {
+            if self.proxy.get_or_init(|| proxy.clone()) == proxy {
+                return HostedBinding::Verified;
+            }
+            self.reject_binding(OwnershipDetail::HostedListenerChanged);
+        } else if self.proxy.get().is_some() {
+            self.reject_binding(OwnershipDetail::HostedListenerMissing);
+        } else {
+            return HostedBinding::Pending;
+        }
+        HostedBinding::Rejected
+    }
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum HostedBinding {
+    Pending,
+    Verified,
+    Rejected,
+}
+
+struct HostedScan<'a> {
+    guard: &'a HostedEgress,
+    recheck: &'a dyn Fn() -> bool,
+}
+
+impl HostedScan<'_> {
+    fn check_pair(
+        &self,
+        first: &PrivateSnapshot,
+        second: &PrivateSnapshot,
+        retry: MissingOwnerRetry<'_>,
+        attempt: u32,
+    ) -> HostedBinding {
+        use HostedBinding::*;
+        let a = self.guard.observe_bindings(&first.hosted_sockets);
+        let b = self.guard.observe_bindings(&second.hosted_sockets);
+        match (a, b) {
+            (Verified, Verified) => return Verified,
+            (Rejected, _) | (_, Rejected) => return Rejected,
+            _ => {}
+        }
+
+        // Only a never-seen proxy may be pending. Both ordinary inventories
+        // must already match and pass the caller's full owner checks.
+        let reviewed = match retry {
+            MissingOwnerRetry::Reviewed(expected)
+                if self.guard.committed.get().is_none()
+                    && first.security_relevant_stability_key()
+                        == second.security_relevant_stability_key() =>
+            {
+                let snapshot = public_snapshot(second.clone());
+                snapshot.scan_status == ScanStatus::WithinBounds
+                    && reviewed_inventory_subset(expected, &snapshot, Owners::Required)
+            }
+            _ => false,
+        };
+        if !reviewed {
+            self.guard
+                .reject_binding(OwnershipDetail::HostedListenerUnverified);
+        } else if !(self.recheck)() {
+            // Preserve the first failure from the live service and guard recheck.
+            self.guard
+                .reject_binding(OwnershipDetail::HostedPairUnverified);
+        } else if attempt == STABILITY_ATTEMPTS {
+            self.guard.reject_binding(if b == Pending {
+                OwnershipDetail::HostedListenerTimeout
+            } else {
+                OwnershipDetail::HostedListenerLate
+            });
+        } else {
+            // Never count a mixed pair as stable, even if the second sample matched.
+            let _ = self.guard.listener_retried.set(());
+            return Pending;
+        }
+        Rejected
     }
 }
 
@@ -1756,6 +1846,8 @@ pub(crate) fn observe_local_control_inventory(
     startup_check: Option<StartupCheck>,
 ) -> LocalControlObservation {
     let ubuntu26 = tools.uses_ubuntu26_layout();
+    let hosted = tools.hosted_egress.get().filter(|guard| guard.active());
+    let recheck = || hosted.is_some_and(|guard| guard.verify(tools));
     let mut observed = observe_local_control_with(
         || {
             collect_private_snapshot(
@@ -1763,20 +1855,26 @@ pub(crate) fn observe_local_control_inventory(
                 socket_access,
                 current_fence,
                 ubuntu26,
-                tools.hosted_egress.get(),
+                hosted,
                 read_tcp_listeners,
             )
         },
         || thread::sleep(Duration::from_millis(STABILITY_INTERVAL_MILLISECONDS)),
         retry,
         socket_access,
+        hosted.map(|guard| HostedScan {
+            guard,
+            recheck: &recheck,
+        }),
     );
     let mut hosted_failure = None;
     if let Some(guard) = tools.hosted_egress.get()
         && !guard.verify(tools)
     {
         hosted_failure = guard.first_failure.get().copied();
-        observed.status = ObservationStatus::Unavailable;
+        if observed.stable {
+            observed.status = ObservationStatus::Unavailable;
+        }
         observed.snapshot.scan_status = ScanStatus::Unavailable;
         observed.snapshot.ownership_complete = false;
         if !observed
@@ -2211,6 +2309,7 @@ fn observe_local_control_with<C, S>(
     mut sleep: S,
     retry: MissingOwnerRetry<'_>,
     socket_access: &dyn UnixSocketAccess,
+    hosted: Option<HostedScan<'_>>,
 ) -> LocalControlObservation
 where
     C: FnMut() -> PrivateSnapshot,
@@ -2222,9 +2321,23 @@ where
         socket_access.reset_probe_failure();
         let first = capture();
         sleep();
-        let second = capture();
+        let mut second = capture();
+        let stable =
+            first.security_relevant_stability_key() == second.security_relevant_stability_key();
+        let binding = hosted
+            .as_ref()
+            .map(|scan| scan.check_pair(&first, &second, retry, attempt));
+        if binding == Some(HostedBinding::Pending) {
+            continue;
+        }
+        let rejected = binding == Some(HostedBinding::Rejected);
+        if rejected {
+            second
+                .unavailable_inputs
+                .insert(UnavailableReason::SocketOwnership);
+        }
         last = second.clone();
-        if first.security_relevant_stability_key() == second.security_relevant_stability_key() {
+        if stable || rejected {
             let tcp_mismatch = TcpMismatch::reconcile(first.tcp_mismatch, second.tcp_mismatch);
             let snapshot = public_snapshot(second);
             let status = match snapshot.scan_status {
@@ -2233,7 +2346,8 @@ where
                 ScanStatus::Unavailable => ObservationStatus::Unavailable,
             };
             // Resample, never accept, an incomplete pair. Keep the original scan budget.
-            if status == ObservationStatus::Unavailable
+            if !rejected
+                && status == ObservationStatus::Unavailable
                 && attempt < STABILITY_ATTEMPTS
                 && snapshot.bounds_exceeded.is_empty()
                 && snapshot.malformed_row_count == 0
@@ -2246,8 +2360,12 @@ where
                 continue;
             }
             return LocalControlObservation {
-                status,
-                stable: true,
+                status: if stable {
+                    status
+                } else {
+                    ObservationStatus::Unstable
+                },
+                stable,
                 attempts: attempt,
                 interval_milliseconds: STABILITY_INTERVAL_MILLISECONDS,
                 limits: LocalControlLimits::reviewed(),
@@ -2580,14 +2698,8 @@ fn collect_private_snapshot(
         tcp_listeners.truncate(MAX_TCP_LISTENERS);
     }
 
-    if let Some(guard) = hosted
-        && guard.active()
-        && !guard.matches_bindings(hosted_sockets)
-    {
-        unavailable.insert(UnavailableReason::SocketOwnership);
-    }
-
     PrivateSnapshot {
+        hosted_sockets,
         tcp_mismatch,
         ubuntu26,
         acpi_unreachable,
@@ -5230,6 +5342,7 @@ mod tests {
 
     fn empty_private() -> PrivateSnapshot {
         PrivateSnapshot {
+            hosted_sockets: [None, None],
             tcp_mismatch: None,
             ubuntu26: false,
             acpi_unreachable: false,
@@ -5346,40 +5459,211 @@ mod tests {
         }
     }
 
-    #[test]
-    fn hosted_socket_pins_cannot_be_rebased_during_or_after_startup() {
-        let dns = ParsedTcpListener {
-            cookie: 13,
-            inode: 46,
-            port: 53,
-            ..hosted_proxy()
-        };
-        let initial = [Some(hosted_proxy()), None];
-        let guard = || HostedEgress {
+    fn hosted_guard() -> HostedEgress {
+        HostedEgress {
             pair: None,
             guards: Default::default(),
             committed: Default::default(),
-            bindings: Default::default(),
+            proxy: Default::default(),
+            resolver: Default::default(),
+            listener_retried: Default::default(),
             drift: Default::default(),
             first_failure: Default::default(),
-        };
-        let missing = guard();
-        assert!(!missing.matches_bindings([None, None]));
-        assert!(!missing.matches_bindings([Some(hosted_proxy()), Some(hosted_proxy())]));
+        }
+    }
+
+    fn hosted_sample(proxy: bool, resolver: bool) -> PrivateSnapshot {
+        PrivateSnapshot {
+            ubuntu26: true,
+            hosted_sockets: [
+                proxy.then(hosted_proxy),
+                resolver.then(|| ParsedTcpListener {
+                    cookie: 13,
+                    inode: 46,
+                    port: 53,
+                    ..hosted_proxy()
+                }),
+            ],
+            ..empty_private()
+        }
+    }
+
+    fn observe_hosted(
+        guard: &HostedEgress,
+        samples: impl IntoIterator<Item = PrivateSnapshot>,
+        retry: MissingOwnerRetry<'_>,
+        recheck: &dyn Fn() -> bool,
+    ) -> LocalControlObservation {
+        let mut samples = samples.into_iter();
+        let observed = observe_local_control_with(
+            || samples.next().expect("unexpected resample"),
+            || {},
+            retry,
+            &TestSocketAccess::default(),
+            Some(HostedScan { guard, recheck }),
+        );
+        assert!(samples.next().is_none(), "unused hosted samples");
+        observed
+    }
+
+    #[test]
+    fn late_proxy_requires_an_entire_verified_pair_within_the_original_budget() {
+        let expected = public_snapshot(hosted_sample(true, true));
+        let retry = MissingOwnerRetry::Reviewed(&expected);
+        for resolver in [true, false] {
+            for missing in 0..=2 * STABILITY_ATTEMPTS {
+                let guard = hosted_guard();
+                let waited = missing.div_ceil(2);
+                let attempts = (waited + 1).min(STABILITY_ATTEMPTS);
+                let checks = std::cell::Cell::new(0);
+                let result = observe_hosted(
+                    &guard,
+                    (0..attempts * 2).map(|i| hosted_sample(i >= missing, resolver)),
+                    retry,
+                    &|| {
+                        checks.set(checks.get() + 1);
+                        true
+                    },
+                );
+                assert_eq!(result.attempts, attempts);
+                assert_eq!(checks.get(), waited);
+                assert_eq!(guard.listener_retried(), missing > 0);
+                if waited < STABILITY_ATTEMPTS {
+                    assert!(
+                        verify_reviewed_local_control_snapshot(&expected, &result, None).is_ok()
+                    );
+                    assert!(guard.first_failure.get().is_none());
+                    assert_eq!(guard.proxy.get(), Some(&hosted_proxy()));
+                } else {
+                    assert!(verify_complete_local_control_observation(&result).is_err());
+                    let reason = if missing == 2 * STABILITY_ATTEMPTS {
+                        OwnershipDetail::HostedListenerTimeout
+                    } else {
+                        OwnershipDetail::HostedListenerLate
+                    };
+                    assert_eq!(guard.first_failure.get(), Some(&reason));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pending_proxy_cannot_hide_an_incomplete_or_unreviewed_inventory() {
+        let expected = public_snapshot(hosted_sample(true, false));
+        let retry = MissingOwnerRetry::Reviewed(&expected);
+        let missing = hosted_sample(false, false);
+        let mut bounded = missing.clone();
+        bounded.bounds_exceeded.insert(BoundReason::Processes);
+        let mut malformed = missing.clone();
+        malformed.malformed_row_count = 1;
+        let mut partial = owned_listeners();
+        partial.tcp_listeners[0].ownership_complete = false;
+        let mut unknown = owned_listeners();
+        unknown.tcp_listeners[0].owners = vec![private_owner(0, false, &[2])];
+        for bad in [
+            bounded,
+            malformed,
+            partial,
+            unknown,
+            owned_listeners(),
+            without_tcp_owner(owned_listeners()),
+            PrivateSnapshot::unavailable(UnavailableReason::Ipv4Table),
+        ] {
+            for second in [bad.clone(), hosted_sample(true, false)] {
+                let guard = hosted_guard();
+                let result = observe_hosted(&guard, [bad.clone(), second], retry, &|| {
+                    panic!("unexpected recheck")
+                });
+                assert!(verify_complete_local_control_observation(&result).is_err());
+                assert!(!guard.listener_retried());
+                assert_eq!(
+                    guard.first_failure.get(),
+                    Some(&OwnershipDetail::HostedListenerUnverified)
+                );
+            }
+        }
+        for retry in [
+            MissingOwnerRetry::Never,
+            MissingOwnerRetry::Baseline(&expected),
+        ] {
+            let guard = hosted_guard();
+            let result =
+                observe_hosted(&guard, [missing.clone(), missing.clone()], retry, &|| false);
+            assert!(verify_complete_local_control_observation(&result).is_err());
+            assert!(!guard.listener_retried());
+        }
+    }
+
+    #[test]
+    fn waiting_for_proxy_never_rebases_the_resolver_or_ignores_failed_guards() {
+        let expected = public_snapshot(hosted_sample(true, true));
+        let retry = MissingOwnerRetry::Reviewed(&expected);
+        let mut replaced = hosted_sample(true, true);
+        replaced.hosted_sockets[1].as_mut().unwrap().cookie += 1;
+        for (a, b) in [
+            (hosted_sample(false, true), hosted_sample(true, false)),
+            (hosted_sample(false, false), hosted_sample(false, true)),
+            (hosted_sample(false, true), replaced),
+        ] {
+            let guard = hosted_guard();
+            let result = observe_hosted(&guard, [a, b], retry, &|| panic!("unexpected recheck"));
+            assert!(verify_complete_local_control_observation(&result).is_err());
+            assert_eq!(
+                guard.first_failure.get(),
+                Some(&OwnershipDetail::HostedListenerChanged)
+            );
+        }
+        let guard = hosted_guard();
+        let result = observe_hosted(
+            &guard,
+            [hosted_sample(false, true), hosted_sample(true, true)],
+            retry,
+            &|| {
+                guard.reject_binding(OwnershipDetail::HostedServiceChanged);
+                false
+            },
+        );
+        assert!(verify_complete_local_control_observation(&result).is_err());
         assert_eq!(
-            missing.first_failure.get(),
+            guard.first_failure.get(),
+            Some(&OwnershipDetail::HostedServiceChanged)
+        );
+        assert!(!guard.listener_retried());
+    }
+
+    #[test]
+    fn proxy_loss_after_a_single_late_sighting_stops_the_scan() {
+        let guard = hosted_guard();
+        let expected = public_snapshot(hosted_sample(true, false));
+        let observed = observe_hosted(
+            &guard,
+            [false, true, false, true].map(|present| hosted_sample(present, false)),
+            MissingOwnerRetry::Reviewed(&expected),
+            &|| true,
+        );
+        assert!(verify_complete_local_control_observation(&observed).is_err());
+        assert_eq!(
+            guard.first_failure.get(),
             Some(&OwnershipDetail::HostedListenerMissing)
         );
-        let duplicate = guard();
-        assert!(!duplicate.matches_bindings([Some(hosted_proxy()), Some(hosted_proxy())]));
+    }
+
+    #[test]
+    fn hosted_socket_pins_cannot_be_rebased_during_or_after_startup() {
+        use HostedBinding::*;
+        let initial = hosted_sample(true, false).hosted_sockets;
+        let duplicate = hosted_guard();
+        assert_eq!(
+            duplicate.observe_bindings(&[Some(hosted_proxy()), Some(hosted_proxy())]),
+            Rejected
+        );
         assert_eq!(
             duplicate.first_failure.get(),
             Some(&OwnershipDetail::HostedListenerDuplicate)
         );
-        assert!(guard().matches_bindings([Some(hosted_proxy()), Some(dns.clone())]));
         for changed in [
             [None, None],
-            [Some(hosted_proxy()), Some(dns)],
+            hosted_sample(true, true).hosted_sockets,
             [
                 Some(ParsedTcpListener {
                     cookie: 14,
@@ -5402,16 +5686,16 @@ mod tests {
                 None,
             ],
         ] {
-            let guard = guard();
-            assert!(guard.matches_bindings(initial.clone()));
-            assert!(guard.matches_bindings(initial.clone()));
+            let guard = hosted_guard();
+            assert_eq!(guard.observe_bindings(&initial), Verified);
+            assert_eq!(guard.observe_bindings(&initial), Verified);
             let expected = if changed[0].is_none() {
                 OwnershipDetail::HostedListenerMissing
             } else {
                 OwnershipDetail::HostedListenerChanged
             };
-            assert!(!guard.matches_bindings(changed));
-            assert!(!guard.matches_bindings(initial.clone()));
+            assert_eq!(guard.observe_bindings(&changed), Rejected);
+            assert_eq!(guard.observe_bindings(&initial), Rejected);
             assert_eq!(guard.first_failure.get(), Some(&expected));
         }
     }
@@ -5440,6 +5724,9 @@ mod tests {
                 "hosted_directory_guard_unverified",
             ),
             (HostedListenerMissing, "hosted_listener_missing"),
+            (HostedListenerTimeout, "hosted_listener_timeout"),
+            (HostedListenerLate, "hosted_listener_late"),
+            (HostedListenerUnverified, "hosted_listener_unverified"),
             (HostedListenerDuplicate, "hosted_listener_duplicate"),
             (HostedListenerChanged, "hosted_listener_changed"),
         ] {
@@ -6862,6 +7149,7 @@ mod tests {
             || {},
             retry,
             &TestSocketAccess::default(),
+            None,
         );
         assert!(samples.next().is_none(), "unused inventory retry samples");
         observed
@@ -7271,6 +7559,7 @@ mod tests {
             || {},
             MissingOwnerRetry::Never,
             &access,
+            None,
         );
         let journal = local_control_failure_diagnostic(
             &observed,
@@ -7311,8 +7600,13 @@ mod tests {
                 "socket_probe_failure": "probe_timeout",
             }})
         );
-        let recovered =
-            observe_local_control_with(empty_private, || {}, MissingOwnerRetry::Never, &access);
+        let recovered = observe_local_control_with(
+            empty_private,
+            || {},
+            MissingOwnerRetry::Never,
+            &access,
+            None,
+        );
         assert!(recovered.socket_probe_failure.is_none());
         assert!(verify_complete_local_control_observation(&recovered).is_ok());
     }
@@ -7511,6 +7805,7 @@ mod tests {
             || sleeps.set(sleeps.get() + 1),
             MissingOwnerRetry::Never,
             &TestSocketAccess::default(),
+            None,
         );
         assert_eq!(observation.status, ObservationStatus::Stable);
         assert_eq!(observation.attempts, 1);
@@ -7613,6 +7908,7 @@ mod tests {
                 || {},
                 MissingOwnerRetry::Never,
                 &TestSocketAccess::default(),
+                None,
             );
             assert_eq!(observation.status, ObservationStatus::Unstable);
             assert!(!observation.stable);
@@ -7655,6 +7951,7 @@ mod tests {
             || {},
             MissingOwnerRetry::Never,
             &TestSocketAccess::default(),
+            None,
         );
         assert_eq!(observation.status, ObservationStatus::Stable);
         assert_eq!(
@@ -7983,6 +8280,7 @@ mod tests {
             || {},
             MissingOwnerRetry::Never,
             &access,
+            None,
         );
         assert_eq!(observation.status, ObservationStatus::Unavailable);
         assert!(observation.stable);

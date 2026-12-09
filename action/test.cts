@@ -56,6 +56,7 @@ const {
   emitCapturedServiceDiagnostics,
   emitError,
   fenceErrorCodeFromJournal,
+  hostedListenerRecovered,
   launchResidentService,
   localControlDiagnosticFromJournal,
   lockdownCommandDiagnosticFromJournal,
@@ -1694,13 +1695,22 @@ test("startup ownership reports only the first fixed hosted reason with a valid 
   const reasons = [
     "hosted_absence_unverified", "hosted_pair_appeared", "hosted_pair_unverified", "hosted_pair_missing",
     "hosted_service_changed", "hosted_directory_guard_unverified", "hosted_listener_missing",
-    "hosted_listener_duplicate", "hosted_listener_changed",
+    "hosted_listener_duplicate", "hosted_listener_changed", "hosted_listener_unverified",
   ];
   for (const reason of reasons) {
     for (const details of [[reason], ["observed_ownership_incomplete", reason]]) {
       assert.equal(localControlDiagnosticFromJournal(line(details, { path: "private_fixture_value" })),
         summary + "; startup_check=initial_inventory; ownership_detail=" + details.join(","));
     }
+  }
+  const exhausted = { attempts: LOCAL_CONTROL_SCAN_ATTEMPTS };
+  const last = summary.replace("attempts=1", `attempts=${LOCAL_CONTROL_SCAN_ATTEMPTS}`);
+  for (const reason of ["hosted_listener_timeout", "hosted_listener_late"]) {
+    assert.equal(localControlDiagnosticFromJournal(line([reason], exhausted)),
+      last + "; startup_check=initial_inventory; ownership_detail=" + reason);
+    assert.equal(localControlDiagnosticFromJournal(line([reason])), summary);
+    assert.equal(localControlDiagnosticFromJournal(line([reason], { ...exhausted, startup_check: "final_readiness" })), last);
+    assert.equal(localControlDiagnosticFromJournal(line([reason, "observed_ownership_incomplete"], exhausted)), last);
   }
   for (const bad of [
     line([reasons[0], reasons[1]]), line([reasons[0], reasons[0]]),
@@ -1710,6 +1720,15 @@ test("startup ownership reports only the first fixed hosted reason with a valid 
   ]) {
     assert.equal(localControlDiagnosticFromJournal(bad), summary);
   }
+});
+
+test("listener recovery is diagnostic only and requires the active Azure pair", () => {
+  const report = { cloud: "azure", allow_hosted_egress: true, hosted_egress_active: true, hosted_listener_retried: true };
+  assert.equal(hostedListenerRecovered(report), true);
+  for (const change of [
+    { cloud: "aws" }, { allow_hosted_egress: false }, { hosted_egress_active: false },
+    { hosted_listener_retried: false }, { hosted_listener_retried: undefined }, { hosted_listener_retried: "private_fixture_value" },
+  ]) assert.equal(hostedListenerRecovered({ ...report, ...change }), false);
 });
 
 test("startup TCP mismatch requires a complete, compatible tuple from the rejected scan", () => {

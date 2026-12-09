@@ -49,7 +49,7 @@ Either label can be `unverified` when the evidence is insufficient. These labels
 
 ### Incomplete socket inventory
 
-`hosted_egress_unverified` means Fence couldn't confirm the optional hosted service pair. `hosted_egress_guard_unverified` means Fence couldn't verify the directory mounts or their cleanup. A TCP rejection alone doesn't identify the pair. Check the [security tradeoff](security.md#hosted-networking) before opting in. A successful setup logs `hosted_egress_active=true` only when Fence actually recognized the pair.
+`hosted_egress_unverified` means Fence couldn't confirm the optional hosted service pair. `hosted_egress_guard_unverified` means Fence couldn't verify the directory mounts or their cleanup. A TCP rejection alone doesn't identify the pair. Check the [security tradeoff](security.md#hosted-networking) before opting in. A successful setup logs `hosted_egress_active=true` only when Fence actually recognized the pair. `hosted_listener_startup=verified_after_retry` means the proxy was missing from an early scan and later passed two consecutive checks.
 
 `local_control_inventory_unavailable` means Fence could not fully inspect local services and their socket owners. Fence retries read failures within a fixed limit. At startup, it can also retry if the only missing detail is who owns a known socket. It won't accept an unexpected owner or start with incomplete checks, even in audit mode. The setup error can include the scan status, attempt count, and fixed reason codes, without process names or paths. An allowlist change will not fix this error.
 
@@ -81,7 +81,10 @@ With `allow_hosted_egress: true`, the same list can include the first hosted che
 | `hosted_pair_missing` | Both previously active services were absent. |
 | `hosted_service_changed` | A service identity differed from the one Fence recorded at startup. |
 | `hosted_directory_guard_unverified` | Fence couldn't verify the directory mounts still protected the original directories. |
-| `hosted_listener_missing` | Fence couldn't find the required proxy listener. |
+| `hosted_listener_missing` | A previously verified proxy listener disappeared. |
+| `hosted_listener_timeout` | Fence never observed the required proxy listener within the startup scan budget. |
+| `hosted_listener_late` | The proxy first matched on the final sample. Fence needed another complete pair to verify it. |
+| `hosted_listener_unverified` | Fence couldn't establish that a missing proxy was the only gap eligible for a startup retry. |
 | `hosted_listener_duplicate` | Multiple listeners matched one role, or both roles shared a listener identity. |
 | `hosted_listener_changed` | The listeners differed from those recorded at startup. |
 

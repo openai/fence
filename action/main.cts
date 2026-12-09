@@ -216,7 +216,8 @@ const OWNERSHIP_IDENTITY_DETAILS = new Set([
 const HOSTED_OWNERSHIP_DETAILS = new Set([
   "hosted_absence_unverified", "hosted_pair_appeared", "hosted_pair_unverified", "hosted_pair_missing",
   "hosted_service_changed", "hosted_directory_guard_unverified", "hosted_listener_missing",
-  "hosted_listener_duplicate", "hosted_listener_changed",
+  "hosted_listener_duplicate", "hosted_listener_changed", "hosted_listener_timeout", "hosted_listener_late",
+  "hosted_listener_unverified",
 ]);
 const OWNERSHIP_DETAILS = new Set([
   "no_owner_observed", "observed_ownership_incomplete", "identity_not_reviewed", "retry_inventory_mismatch",
@@ -269,6 +270,9 @@ function localControlDiagnosticFromJournal(output: string, expectedStatus?: stri
         const hosted = ownership_detail.filter((reason) => HOSTED_OWNERSHIP_DETAILS.has(reason));
         const canonical = JSON.stringify(document) === line;
         if (hosted.length > 1 || (hosted.length === 1 && !canonical)) return summary;
+        if (["hosted_listener_timeout", "hosted_listener_late"].includes(hosted[0]) &&
+          (diagnostic.attempts !== LOCAL_CONTROL_SCAN_ATTEMPTS ||
+          !["initial_inventory", "initial_host"].includes(startup_check) || ownership_detail.length !== 1)) return summary;
         const suffix = canonical ? tcpMismatchSuffix(record.tcp_mismatch, ownership_detail) : "";
         return `${summary}; startup_check=${startup_check}; ownership_detail=${ownership_detail.join(",")}${suffix}`;
       }
@@ -978,6 +982,11 @@ function waitForReady(
   throw new ResidentReadinessError("Fence timed out waiting for readiness");
 }
 
+function hostedListenerRecovered(report: Record<string, unknown>): boolean {
+  return report.cloud === "azure" && report.allow_hosted_egress === true &&
+    report.hosted_egress_active === true && report.hosted_listener_retried === true;
+}
+
 function main(): void {
   if (process.platform !== "linux" || process.arch !== "x64") {
     throw new Error("Fence Action supports only Linux x64");
@@ -1041,6 +1050,7 @@ function main(): void {
   log.info(`Fence platform: cloud=${report.cloud}; dns_probe=pass`);
   if (config.allowHostedEgress) {
     log.info(`Fence hosted_egress_active=${report.hosted_egress_active}`);
+    if (hostedListenerRecovered(report)) log.info("Fence hosted_listener_startup=verified_after_retry");
   }
   log.ready(report);
 }
@@ -1058,4 +1068,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { dnsStartupDiagnosticFromJournal, emitCapturedServiceDiagnostics, emitError, fenceErrorCodeFromJournal, launchResidentService, localControlDiagnosticFromJournal, lockdownCommandDiagnosticFromJournal, main, provisionalCleanupPreservationReason, residentServiceArgs, resolverLayoutDiagnosticFromJournal, run, terminalServiceStatus };
+module.exports = { dnsStartupDiagnosticFromJournal, emitCapturedServiceDiagnostics, emitError, fenceErrorCodeFromJournal, hostedListenerRecovered, launchResidentService, localControlDiagnosticFromJournal, lockdownCommandDiagnosticFromJournal, main, provisionalCleanupPreservationReason, residentServiceArgs, resolverLayoutDiagnosticFromJournal, run, terminalServiceStatus };
