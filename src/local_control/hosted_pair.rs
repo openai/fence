@@ -1,8 +1,8 @@
 //! Private continuity checks for the reduced-assurance hosted profile.
 //! Matching an existing process does not establish the provenance of its code.
 use super::{
-    MAX_PROCESS_FILE_BYTES, ProcessPin, TrustedExecutableSet, domain_hash, observe_process,
-    read_bounded,
+    MAX_PROCESS_FILE_BYTES, OwnershipDetail, ProcessPin, TrustedExecutableSet, domain_hash,
+    observe_process, read_bounded,
 };
 use crate::{lockdown::fixed_command, trusted_executable::TrustedExecutable};
 use std::collections::BTreeMap;
@@ -110,8 +110,30 @@ impl HostedPair {
         guards.len() == count && guards.iter().all(Guard::verify)
     }
 
-    pub(super) fn verify(&self, tools: &TrustedExecutableSet) -> bool {
-        matches!(Self::capture(tools), Ok(Some(current)) if self == &current)
+    pub(super) fn recheck_absence(
+        current: Result<Option<Self>, ()>,
+    ) -> Result<(), OwnershipDetail> {
+        match current {
+            Ok(None) => Ok(()),
+            Ok(Some(_)) => Err(OwnershipDetail::HostedPairAppeared),
+            Err(()) => Err(OwnershipDetail::HostedAbsenceUnverified),
+        }
+    }
+
+    pub(super) fn recheck(
+        &self,
+        guards: &[Guard],
+        capture: impl FnOnce() -> Result<Option<Self>, ()>,
+    ) -> Result<(), OwnershipDetail> {
+        if !self.guards_match(guards) {
+            return Err(OwnershipDetail::HostedDirectoryGuardUnverified);
+        }
+        match capture() {
+            Ok(Some(current)) if self == &current => Ok(()),
+            Ok(Some(_)) => Err(OwnershipDetail::HostedServiceChanged),
+            Ok(None) => Err(OwnershipDetail::HostedPairMissing),
+            Err(()) => Err(OwnershipDetail::HostedPairUnverified),
+        }
     }
 
     pub(super) fn role(
@@ -502,6 +524,38 @@ mod tests {
             executable: vec![],
             anchor: None,
         }
+    }
+
+    #[test]
+    fn hosted_rechecks_distinguish_inconclusive_reads_from_confirmed_changes() {
+        use OwnershipDetail::*;
+        let pair = || HostedPair([fixture(2), fixture(3)]);
+        let mut baseline = pair();
+        assert_eq!(HostedPair::recheck_absence(Ok(None)), Ok(()));
+        assert_eq!(
+            HostedPair::recheck_absence(Err(())),
+            Err(HostedAbsenceUnverified)
+        );
+        assert_eq!(
+            HostedPair::recheck_absence(Ok(Some(pair()))),
+            Err(HostedPairAppeared)
+        );
+        assert_eq!(baseline.recheck(&[], || Ok(Some(pair()))), Ok(()));
+        assert_eq!(baseline.recheck(&[], || Err(())), Err(HostedPairUnverified));
+        assert_eq!(baseline.recheck(&[], || Ok(None)), Err(HostedPairMissing));
+        for index in 0..2 {
+            let mut changed = pair();
+            changed.0[index].invocation = "private_fixture".into();
+            assert_eq!(
+                baseline.recheck(&[], || Ok(Some(changed))),
+                Err(HostedServiceChanged)
+            );
+        }
+        baseline.0[0].anchor = Some("/opt/example".into());
+        assert_eq!(
+            baseline.recheck(&[], || panic!("guard must fail first")),
+            Err(HostedDirectoryGuardUnverified)
+        );
     }
 
     #[test]

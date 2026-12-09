@@ -1685,6 +1685,33 @@ test("startup socket ownership details require a recognized check and compatible
   }
 });
 
+test("startup ownership reports only the first fixed hosted reason with a valid phase", () => {
+  const scan = { status: "unavailable", attempts: 1, unavailable_inputs: ["socket_ownership"], bounds_exceeded: [] };
+  const line = (ownership_detail: string[], fields = {}) => JSON.stringify({
+    fence_local_control: { ...scan, startup_check: "initial_inventory", ownership_detail, ...fields },
+  });
+  const summary = "status=unavailable; attempts=1; unavailable=socket_ownership; bounds=none";
+  const reasons = [
+    "hosted_absence_unverified", "hosted_pair_appeared", "hosted_pair_unverified", "hosted_pair_missing",
+    "hosted_service_changed", "hosted_directory_guard_unverified", "hosted_listener_missing",
+    "hosted_listener_duplicate", "hosted_listener_changed",
+  ];
+  for (const reason of reasons) {
+    for (const details of [[reason], ["observed_ownership_incomplete", reason]]) {
+      assert.equal(localControlDiagnosticFromJournal(line(details, { path: "private_fixture_value" })),
+        summary + "; startup_check=initial_inventory; ownership_detail=" + details.join(","));
+    }
+  }
+  for (const bad of [
+    line([reasons[0], reasons[1]]), line([reasons[0], reasons[0]]),
+    line(["hosted_unknown"]), line(["hosted_listener_missing\n::error::injected"]),
+    line([reasons[0]], { startup_check: undefined }), line([reasons[0]], { startup_check: "unknown" }),
+    line([reasons[0]]).replace('"ownership_detail"', '"ownership_detail":[],"ownership_detail"'),
+  ]) {
+    assert.equal(localControlDiagnosticFromJournal(bad), summary);
+  }
+});
+
 test("startup TCP mismatch requires a complete, compatible tuple from the rejected scan", () => {
   const ownership_detail = ["observed_ownership_incomplete", "identity_not_reviewed", "tcp_socket_check_failed", "executable_unverified"];
   const scan = {

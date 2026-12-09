@@ -385,6 +385,15 @@ enum OwnershipDetail {
     ExecutableUnverified,
     CgroupUnverified,
     RetryInventoryMismatch,
+    HostedAbsenceUnverified,
+    HostedPairAppeared,
+    HostedPairUnverified,
+    HostedPairMissing,
+    HostedServiceChanged,
+    HostedDirectoryGuardUnverified,
+    HostedListenerMissing,
+    HostedListenerDuplicate,
+    HostedListenerChanged,
 }
 
 impl LocalControlObservation {
@@ -1616,6 +1625,8 @@ pub(crate) struct HostedEgress {
     committed: std::sync::OnceLock<()>,
     bindings: std::sync::OnceLock<HostedBindings>,
     drift: std::sync::OnceLock<()>,
+    // Diagnostic only. The drift latch and live checks decide verification.
+    first_failure: std::sync::OnceLock<OwnershipDetail>,
 }
 
 impl std::fmt::Debug for HostedEgress {
@@ -1635,6 +1646,7 @@ impl HostedEgress {
                 committed: Default::default(),
                 bindings: std::sync::OnceLock::new(),
                 drift: std::sync::OnceLock::new(),
+                first_failure: Default::default(),
             })
             .map_err(|_| ())
     }
@@ -1671,23 +1683,40 @@ impl HostedEgress {
     }
 
     fn verify(&self, tools: &TrustedExecutableSet) -> bool {
-        self.drift.get().is_none()
-            && match &self.pair {
-                Some(pair) => self
-                    .guards
-                    .lock()
-                    .is_ok_and(|guards| pair.guards_match(&guards) && pair.verify(tools)),
-                None => matches!(hosted_pair::HostedPair::capture(tools), Ok(None)),
+        if self.drift.get().is_some() {
+            return false;
+        }
+        let result = match &self.pair {
+            Some(pair) => self
+                .guards
+                .lock()
+                .map_err(|_| OwnershipDetail::HostedDirectoryGuardUnverified)
+                .and_then(|guards| {
+                    pair.recheck(&guards, || hosted_pair::HostedPair::capture(tools))
+                }),
+            None => {
+                hosted_pair::HostedPair::recheck_absence(hosted_pair::HostedPair::capture(tools))
             }
+        };
+        if let Err(reason) = result {
+            let _ = self.first_failure.set(reason);
+        }
+        result.is_ok()
+    }
+
+    fn reject_binding(&self, reason: OwnershipDetail) {
+        let _ = self.drift.set(());
+        let _ = self.first_failure.set(reason);
     }
 
     fn matches_bindings(&self, observed: HostedBindings) -> bool {
         // A replacement must not become the baseline on a later scan attempt.
-        if observed[0].is_none()
-            || matches!(&observed, [Some(a), Some(b)] if a.cookie == b.cookie)
-            || self.bindings.get_or_init(|| observed.clone()) != &observed
-        {
-            let _ = self.drift.set(());
+        if observed[0].is_none() {
+            self.reject_binding(OwnershipDetail::HostedListenerMissing);
+        } else if matches!(&observed, [Some(a), Some(b)] if a.cookie == b.cookie) {
+            self.reject_binding(OwnershipDetail::HostedListenerDuplicate);
+        } else if self.bindings.get_or_init(|| observed.clone()) != &observed {
+            self.reject_binding(OwnershipDetail::HostedListenerChanged);
         }
         self.drift.get().is_none()
     }
@@ -1742,9 +1771,11 @@ pub(crate) fn observe_local_control_inventory(
         retry,
         socket_access,
     );
+    let mut hosted_failure = None;
     if let Some(guard) = tools.hosted_egress.get()
         && !guard.verify(tools)
     {
+        hosted_failure = guard.first_failure.get().copied();
         observed.status = ObservationStatus::Unavailable;
         observed.snapshot.scan_status = ScanStatus::Unavailable;
         observed.snapshot.ownership_complete = false;
@@ -1782,7 +1813,9 @@ pub(crate) fn observe_local_control_inventory(
                 .push(UnavailableReason::SocketOwnership);
         }
     }
-    if let Some(diagnostic) = local_control_failure_diagnostic(&observed, retry, startup_check) {
+    if let Some(diagnostic) =
+        local_control_failure_diagnostic(&observed, retry, startup_check, hosted_failure)
+    {
         let _ = writeln!(std::io::stderr().lock(), "{diagnostic}");
     }
     observed
@@ -2017,6 +2050,7 @@ fn local_control_failure_diagnostic(
     observed: &LocalControlObservation,
     retry: MissingOwnerRetry<'_>,
     startup_check: Option<StartupCheck>,
+    hosted_failure: Option<OwnershipDetail>,
 ) -> Option<serde_json::Value> {
     if observed.status == ObservationStatus::Stable {
         return None;
@@ -2035,7 +2069,8 @@ fn local_control_failure_diagnostic(
             MissingOwnerRetry::Never
         };
         diagnostic["startup_check"] = serde_json::json!(check);
-        let details = ownership_detail(snapshot, evaluated_retry);
+        let mut details = ownership_detail(snapshot, evaluated_retry);
+        details.extend(hosted_failure);
         diagnostic["ownership_detail"] = serde_json::json!(details);
         if let Some(mismatch) = observed.tcp_mismatch
             && details.contains(&OwnershipDetail::TcpSocketCheckFailed)
@@ -2513,7 +2548,7 @@ fn collect_private_snapshot(
         {
             if hosted_sockets[slot].replace(row).is_some() {
                 if let Some(guard) = hosted {
-                    let _ = guard.drift.set(());
+                    guard.reject_binding(OwnershipDetail::HostedListenerDuplicate);
                 }
                 unavailable.insert(UnavailableReason::SocketOwnership);
             }
@@ -5326,9 +5361,21 @@ mod tests {
             committed: Default::default(),
             bindings: Default::default(),
             drift: Default::default(),
+            first_failure: Default::default(),
         };
-        assert!(!guard().matches_bindings([None, None]));
-        assert!(!guard().matches_bindings([Some(hosted_proxy()), Some(hosted_proxy())]));
+        let missing = guard();
+        assert!(!missing.matches_bindings([None, None]));
+        assert!(!missing.matches_bindings([Some(hosted_proxy()), Some(hosted_proxy())]));
+        assert_eq!(
+            missing.first_failure.get(),
+            Some(&OwnershipDetail::HostedListenerMissing)
+        );
+        let duplicate = guard();
+        assert!(!duplicate.matches_bindings([Some(hosted_proxy()), Some(hosted_proxy())]));
+        assert_eq!(
+            duplicate.first_failure.get(),
+            Some(&OwnershipDetail::HostedListenerDuplicate)
+        );
         assert!(guard().matches_bindings([Some(hosted_proxy()), Some(dns.clone())]));
         for changed in [
             [None, None],
@@ -5358,9 +5405,71 @@ mod tests {
             let guard = guard();
             assert!(guard.matches_bindings(initial.clone()));
             assert!(guard.matches_bindings(initial.clone()));
+            let expected = if changed[0].is_none() {
+                OwnershipDetail::HostedListenerMissing
+            } else {
+                OwnershipDetail::HostedListenerChanged
+            };
             assert!(!guard.matches_bindings(changed));
             assert!(!guard.matches_bindings(initial.clone()));
+            assert_eq!(guard.first_failure.get(), Some(&expected));
         }
+    }
+
+    #[test]
+    fn hosted_failure_explains_only_a_failed_startup_ownership_check() {
+        use OwnershipDetail::*;
+        let mut observed = accepted_observation();
+        let report = |obs: &LocalControlObservation, phase, detail| {
+            local_control_failure_diagnostic(obs, MissingOwnerRetry::Never, phase, Some(detail))
+        };
+        let phase = Some(StartupCheck::InitialInventory);
+        assert!(report(&observed, phase, HostedListenerMissing).is_none());
+        observed.status = ObservationStatus::Unavailable;
+        observed.snapshot.scan_status = ScanStatus::Unavailable;
+        observed.snapshot.ownership_complete = false;
+        observed.snapshot.unavailable_inputs = vec![UnavailableReason::SocketOwnership];
+        for (detail, label) in [
+            (HostedAbsenceUnverified, "hosted_absence_unverified"),
+            (HostedPairAppeared, "hosted_pair_appeared"),
+            (HostedPairUnverified, "hosted_pair_unverified"),
+            (HostedPairMissing, "hosted_pair_missing"),
+            (HostedServiceChanged, "hosted_service_changed"),
+            (
+                HostedDirectoryGuardUnverified,
+                "hosted_directory_guard_unverified",
+            ),
+            (HostedListenerMissing, "hosted_listener_missing"),
+            (HostedListenerDuplicate, "hosted_listener_duplicate"),
+            (HostedListenerChanged, "hosted_listener_changed"),
+        ] {
+            assert_eq!(
+                report(&observed, phase, detail).unwrap(),
+                serde_json::json!({
+                    "fence_local_control": {
+                        "status":"unavailable", "attempts":1, "unavailable_inputs":["socket_ownership"],
+                        "bounds_exceeded":[], "startup_check":"initial_inventory", "ownership_detail":[label],
+                    }
+                })
+            );
+            assert!(verify_complete_local_control_observation(&observed).is_err());
+        }
+        let resident = report(&observed, None, HostedListenerMissing).unwrap();
+        assert!(
+            resident["fence_local_control"]
+                .get("ownership_detail")
+                .is_none()
+        );
+        observed
+            .snapshot
+            .unavailable_inputs
+            .push(UnavailableReason::UnixReachability);
+        let other = report(&observed, phase, HostedListenerMissing).unwrap();
+        assert!(
+            other["fence_local_control"]
+                .get("ownership_detail")
+                .is_none()
+        );
     }
 
     fn snapd_sockets(ubuntu26: bool, daemon: Option<u32>) -> PrivateSnapshot {
@@ -5533,6 +5642,7 @@ mod tests {
                     &observed,
                     retry,
                     Some(StartupCheck::InitialInventory),
+                    None,
                 )
                 .unwrap()
                 .to_string();
@@ -6889,6 +6999,7 @@ mod tests {
                 &observed,
                 retry,
                 Some(StartupCheck::FinalReadiness),
+                None,
             )
             .unwrap();
             let diagnostic = &journal["fence_local_control"];
@@ -6918,9 +7029,13 @@ mod tests {
             .chain([mismatch.clone(), mismatch]);
         let observed = observe_samples_with(samples, retry);
         assert_eq!(observed.attempts, STABILITY_ATTEMPTS);
-        let journal =
-            local_control_failure_diagnostic(&observed, retry, Some(StartupCheck::FinalReadiness))
-                .unwrap();
+        let journal = local_control_failure_diagnostic(
+            &observed,
+            retry,
+            Some(StartupCheck::FinalReadiness),
+            None,
+        )
+        .unwrap();
         assert_eq!(
             journal["fence_local_control"]["ownership_detail"],
             serde_json::json!(["no_owner_observed"])
@@ -6946,6 +7061,7 @@ mod tests {
                     &observed,
                     retry,
                     Some(StartupCheck::SetupHost),
+                    None,
                 )
                 .unwrap();
                 assert!(
@@ -7071,7 +7187,7 @@ mod tests {
             assert_eq!(observed.attempts, failed_attempts + 1);
             verify_local_control_observation(&public_snapshot(empty_private()), &observed).unwrap();
             assert!(
-                local_control_failure_diagnostic(&observed, MissingOwnerRetry::Never, None)
+                local_control_failure_diagnostic(&observed, MissingOwnerRetry::Never, None, None)
                     .is_none()
             );
         }
@@ -7160,6 +7276,7 @@ mod tests {
             &observed,
             MissingOwnerRetry::Never,
             Some(StartupCheck::FinalReadiness),
+            None,
         )
         .unwrap();
         let mut first = None;
@@ -7223,6 +7340,7 @@ mod tests {
             &observed,
             MissingOwnerRetry::Never,
             Some(StartupCheck::InitialInventory),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -7327,7 +7445,7 @@ mod tests {
         let observed = observe_samples_with([private.clone(), private], retry);
         assert_eq!(observed.attempts, 1);
         assert_eq!(
-            local_control_failure_diagnostic(&observed, retry, None).unwrap(),
+            local_control_failure_diagnostic(&observed, retry, None, None).unwrap(),
             serde_json::json!({
                 "fence_local_control": {
                     "status": "unavailable", "attempts": 1,
@@ -7339,7 +7457,8 @@ mod tests {
             local_control_failure_diagnostic(
                 &observed,
                 retry,
-                Some(StartupCheck::InitialInventory)
+                Some(StartupCheck::InitialInventory),
+                None
             )
             .unwrap(),
             serde_json::json!({"fence_local_control": {
@@ -7747,7 +7866,7 @@ mod tests {
         assert_eq!(observed.attempts, 1);
         assert!(verify_local_control_observation(&baseline, &observed).is_err());
         let report = |obs: &LocalControlObservation, check| {
-            local_control_failure_diagnostic(obs, retry, check).unwrap()["fence_local_control"]
+            local_control_failure_diagnostic(obs, retry, check, None).unwrap()["fence_local_control"]
                 .clone()
         };
         let startup = Some(StartupCheck::InitialInventory);

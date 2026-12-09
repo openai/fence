@@ -213,9 +213,14 @@ const OWNERSHIP_IDENTITY_DETAILS = new Set([
   "snapd_pin_conflict", "snap_socket_check_failed", "unix_socket_check_failed", "tcp_socket_check_failed",
   "executable_unverified", "cgroup_unverified",
 ]);
+const HOSTED_OWNERSHIP_DETAILS = new Set([
+  "hosted_absence_unverified", "hosted_pair_appeared", "hosted_pair_unverified", "hosted_pair_missing",
+  "hosted_service_changed", "hosted_directory_guard_unverified", "hosted_listener_missing",
+  "hosted_listener_duplicate", "hosted_listener_changed",
+]);
 const OWNERSHIP_DETAILS = new Set([
   "no_owner_observed", "observed_ownership_incomplete", "identity_not_reviewed", "retry_inventory_mismatch",
-  ...OWNERSHIP_IDENTITY_DETAILS,
+  ...OWNERSHIP_IDENTITY_DETAILS, ...HOSTED_OWNERSHIP_DETAILS,
 ]);
 
 function tcpMismatchSuffix(value: unknown, details: string[]): string {
@@ -261,7 +266,10 @@ function localControlDiagnosticFromJournal(output: string, expectedStatus?: stri
         ownership_detail.includes("retry_inventory_mismatch") ===
           (ownership_detail.includes("no_owner_observed") && diagnostic.attempts < LOCAL_CONTROL_SCAN_ATTEMPTS)
       ) {
-        const suffix = JSON.stringify(document) === line ? tcpMismatchSuffix(record.tcp_mismatch, ownership_detail) : "";
+        const hosted = ownership_detail.filter((reason) => HOSTED_OWNERSHIP_DETAILS.has(reason));
+        const canonical = JSON.stringify(document) === line;
+        if (hosted.length > 1 || (hosted.length === 1 && !canonical)) return summary;
+        const suffix = canonical ? tcpMismatchSuffix(record.tcp_mismatch, ownership_detail) : "";
         return `${summary}; startup_check=${startup_check}; ownership_detail=${ownership_detail.join(",")}${suffix}`;
       }
       return summary;

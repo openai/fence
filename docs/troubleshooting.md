@@ -71,6 +71,20 @@ When the samples match, socket ownership is the only unavailable input, and the 
 - `executable_unverified` and `cgroup_unverified` mean Fence could not verify an owner's executable or control group.
 - `retry_inventory_mismatch` means that even after allowing for the missing owner, the inventory did not match what that startup check permits.
 
+With `allow_hosted_egress: true`, the same list can include the first hosted check that failed. A failed read alone doesn't prove a service appeared, disappeared or changed.
+
+| Hosted reason | What Fence observed |
+| --- | --- |
+| `hosted_absence_unverified` | Both services were absent at startup. Fence couldn't confirm they were still absent. |
+| `hosted_pair_appeared` | Both services appeared after the initial check. |
+| `hosted_pair_unverified` | Fence couldn't reverify a previously active pair. |
+| `hosted_pair_missing` | Both previously active services were absent. |
+| `hosted_service_changed` | A service identity differed from the one Fence recorded at startup. |
+| `hosted_directory_guard_unverified` | Fence couldn't verify the directory mounts still protected the original directories. |
+| `hosted_listener_missing` | Fence couldn't find the required proxy listener. |
+| `hosted_listener_duplicate` | Multiple listeners matched one role, or both roles shared a listener identity. |
+| `hosted_listener_changed` | The listeners differed from those recorded at startup. |
+
 These fields omit socket and process identifiers. Reasons can come from different listeners in the same scan. They don't identify a particular process or grant a retry. When comparing jobs, check the cloud in the setup log as well as the runner image and build.
 
 For an unverified TCP executable, `tcp_mismatch` groups three labels from the same rejection. For example, `ssh/manager/manager_identity` means the listener matched the SSH endpoint and a candidate manager failed the manager identity check. The middle label suggests a role based on the executable or service. It does not establish who owned the listener. `other` means there was no specific match. Conflicting evidence yields `unknown/unknown/unknown`.
