@@ -1705,6 +1705,25 @@ test("startup ownership reports only the first fixed hosted reason with a valid 
   }
   const exhausted = { attempts: LOCAL_CONTROL_SCAN_ATTEMPTS };
   const last = summary.replace("attempts=1", `attempts=${LOCAL_CONTROL_SCAN_ATTEMPTS}`);
+  const timeout = ["hosted_listener_timeout"];
+  const original = last + "; startup_check=initial_inventory; ownership_detail=hosted_listener_timeout";
+  const after = (value: unknown) => ({ ...exhausted, hosted_listener_after_timeout: value });
+  for (const result of ["late_verified", "late_unconfirmed", "still_absent", "changed", "unverified"]) {
+    assert.equal(localControlDiagnosticFromJournal(line(timeout, after(result))),
+      original + "; hosted_listener_after_timeout=" + result);
+  }
+  for (const invalid of [null, false, ["late_verified"], {}, "late_verified\n::error::private_fixture_value", "unknown"]) {
+    assert.equal(localControlDiagnosticFromJournal(line(timeout, after(invalid))), original);
+  }
+  const extra = after("late_verified");
+  for (const reason of [...reasons, "hosted_listener_late"]) {
+    assert.equal(localControlDiagnosticFromJournal(line([reason], extra)),
+      localControlDiagnosticFromJournal(line([reason], exhausted)));
+  }
+  assert.equal(localControlDiagnosticFromJournal(line(timeout, { ...extra, attempts: 1 })), summary);
+  assert.equal(localControlDiagnosticFromJournal(line(timeout, { ...extra, startup_check: "final_readiness" })), last);
+  assert.equal(localControlDiagnosticFromJournal(line(timeout, extra)
+    .replace('"hosted_listener_after_timeout"', '"hosted_listener_after_timeout":"changed","hosted_listener_after_timeout"')), last);
   for (const reason of ["hosted_listener_timeout", "hosted_listener_late"]) {
     assert.equal(localControlDiagnosticFromJournal(line([reason], exhausted)),
       last + "; startup_check=initial_inventory; ownership_detail=" + reason);

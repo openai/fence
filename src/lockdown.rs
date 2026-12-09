@@ -2277,7 +2277,7 @@ pub(crate) fn fixed_command(
     fixed_command_with_timeout(executables, executable, arguments, COMMAND_TIMEOUT)
 }
 
-fn fixed_command_with_timeout(
+pub(crate) fn fixed_command_with_timeout(
     executables: &TrustedExecutableSet,
     executable: TrustedExecutable,
     arguments: &[&str],

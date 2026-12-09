@@ -88,6 +88,16 @@ With `allow_hosted_egress: true`, the same list can include the first hosted che
 | `hosted_listener_duplicate` | Multiple listeners matched one role, or both roles shared a listener identity. |
 | `hosted_listener_changed` | The listeners differed from those recorded at startup. |
 
+After `hosted_listener_timeout`, Fence waits two seconds if the original observation budget allows, then checks the same runner twice before cleanup. Setup still fails. The optional `hosted_listener_after_timeout` field describes those later samples.
+
+| Result | What Fence observed |
+| --- | --- |
+| `late_verified` | The same verified proxy listener appeared in both samples. |
+| `late_unconfirmed` | The listener appeared only in the second sample. |
+| `still_absent` | Neither sample showed a qualifying proxy listener. It could still appear later. |
+| `changed` | A service or binding changed or disappeared. |
+| `unverified` | Time ran out or Fence couldn't verify the evidence. |
+
 These fields omit socket and process identifiers. Reasons can come from different listeners in the same scan. They don't identify a particular process or grant a retry. When comparing jobs, check the cloud in the setup log as well as the runner image and build.
 
 For an unverified TCP executable, `tcp_mismatch` groups three labels from the same rejection. For example, `ssh/manager/manager_identity` means the listener matched the SSH endpoint and a candidate manager failed the manager identity check. The middle label suggests a role based on the executable or service. It does not establish who owned the listener. `other` means there was no specific match. Conflicting evidence yields `unknown/unknown/unknown`.

@@ -4,12 +4,16 @@ use super::{
     MAX_PROCESS_FILE_BYTES, OwnershipDetail, ProcessPin, TrustedExecutableSet, domain_hash,
     observe_process, read_bounded,
 };
-use crate::{lockdown::fixed_command, trusted_executable::TrustedExecutable};
+use crate::{
+    lockdown::{fixed_command, fixed_command_with_timeout},
+    trusted_executable::TrustedExecutable,
+};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 mod guard;
 pub(super) use guard::Guard;
@@ -47,23 +51,45 @@ struct Identity {
     file: Option<(i64, i64, u64)>,
 }
 
+// A diagnostic recheck must not give each command a fresh observation budget.
+fn read_command(
+    tools: &TrustedExecutableSet,
+    executable: TrustedExecutable,
+    args: &[&str],
+    deadline: Option<Instant>,
+) -> Result<std::process::Output, ()> {
+    match deadline {
+        Some(end) => {
+            let remaining = end.checked_duration_since(Instant::now()).ok_or(())?;
+            fixed_command_with_timeout(tools, executable, args, remaining)
+        }
+        None => fixed_command(tools, executable, args),
+    }
+    .map_err(|_| ())
+}
+
 impl HostedPair {
-    pub(super) fn capture(tools: &TrustedExecutableSet) -> Result<Option<Self>, ()> {
+    pub(super) fn capture(
+        tools: &TrustedExecutableSet,
+        deadline: Option<Instant>,
+    ) -> Result<Option<Self>, ()> {
         if !tools.uses_ubuntu26_layout() {
             return Err(());
         }
         let [proxy, resolver] = UNITS.map(|name| {
-            let output = fixed_command(
+            let output = read_command(
                 tools,
                 TrustedExecutable::Systemctl,
                 &["show", "--no-pager", "--all", PROPERTIES, "--", name],
-            )
-            .map_err(|_| ())?;
+                deadline,
+            )?;
             if !output.status.success() || !output.stderr.is_empty() {
                 return Err(());
             }
             let text = std::str::from_utf8(&output.stdout).map_err(|_| ())?;
-            parse(name, text)?.map(|unit| unit.pin(tools)).transpose()
+            parse(name, text)?
+                .map(|unit| unit.pin(tools, deadline))
+                .transpose()
         });
         Self::pair(proxy?, resolver?)
     }
@@ -224,7 +250,7 @@ fn parse<'a>(name: &str, text: &'a str) -> Result<Option<Unit<'a>>, ()> {
 }
 
 impl Unit<'_> {
-    fn pin(&self, tools: &TrustedExecutableSet) -> Result<Service, ()> {
+    fn pin(&self, tools: &TrustedExecutableSet, deadline: Option<Instant>) -> Result<Service, ()> {
         let root = Path::new("/proc").join(self.pid.to_string());
         let observe = || {
             observe_process(&root, true, self.pid)
@@ -246,7 +272,7 @@ impl Unit<'_> {
         let fragment = chain(self.fragment, (0, 0), &mut writable)?;
         let executable = chain(self.executable, runner, &mut writable)?;
         let anchor = guard_path(Path::new(self.executable), &executable, runner.0)?;
-        let directory_acls = access_acls(tools, &writable, runner)?;
+        let directory_acls = access_acls(tools, &writable, runner, deadline)?;
         let file = executable.last().ok_or(())?;
         if file.device != process.executable_device
             || file.inode != process.executable_inode
@@ -389,6 +415,7 @@ fn access_acls(
     tools: &TrustedExecutableSet,
     files: &[(File, bool)],
     runner: (u32, u32),
+    deadline: Option<Instant>,
 ) -> Result<Option<String>, ()> {
     if files.is_empty() {
         return Ok(None);
@@ -406,7 +433,7 @@ fn access_acls(
         "--",
     ];
     args.extend(paths.iter().map(String::as_str));
-    let output = fixed_command(tools, TrustedExecutable::Getfacl, &args).map_err(|_| ())?;
+    let output = read_command(tools, TrustedExecutable::Getfacl, &args, deadline)?;
     let text = std::str::from_utf8(&output.stdout).map_err(|_| ())?;
     let mut blocks = text.trim_end_matches('\n').split("\n\n");
     if !output.status.success()

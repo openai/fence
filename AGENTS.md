@@ -30,6 +30,8 @@ Read the linked contract for the area you touch. Keep the following decisions ex
 
 Keep hosted egress compatibility opt-in and limited to the verified Azure Ubuntu 26.04 service pair. Pin the pair and its loopback TCP listeners privately through residency. Only a never-observed proxy may use remaining initial scan attempts. Pin the optional resolver immediately, recheck both services and guards, and require two complete matches. Never retry a changed binding or a rejected owner. For the reviewed shared parent, guard only the direct service directories with verified bind mounts in both modes. Preserve existing permissions and contents. Never execute either binary or change the services. Report only the first failed hosted recheck in `ownership_detail` alongside `startup_check`. Keep these labels out of trust and retry decisions. An active pair must report reduced assurance and no containment claim.
 
+After a hosted listener timeout, keep the failure latched. Use the remaining observation time only for diagnostics. Recheck the original pins without replacing them and report only a fixed `hosted_listener_after_timeout` value.
+
 ### DNS and firewall
 
 - Only the trusted service may [select a cloud](src/cloud.rs) from reviewed system identity. Bind it to the policy and recheck it throughout the job. Never infer it from a label, workflow input, nameserver or successful lookup. Adding a provider requires reviewed identity, resolver, service and metadata rules, negative tests and hosted evidence.

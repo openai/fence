@@ -1646,7 +1646,7 @@ impl std::fmt::Debug for HostedEgress {
 
 impl HostedEgress {
     pub(crate) fn capture(tools: &TrustedExecutableSet) -> Result<(), ()> {
-        let pair = hosted_pair::HostedPair::capture(tools)?;
+        let pair = hosted_pair::HostedPair::capture(tools, None)?;
         tools
             .hosted_egress
             .set(Self {
@@ -1697,22 +1697,27 @@ impl HostedEgress {
         if self.drift.get().is_some() {
             return false;
         }
-        let result = match &self.pair {
-            Some(pair) => self
-                .guards
-                .lock()
-                .map_err(|_| OwnershipDetail::HostedDirectoryGuardUnverified)
-                .and_then(|guards| {
-                    pair.recheck(&guards, || hosted_pair::HostedPair::capture(tools))
-                }),
-            None => {
-                hosted_pair::HostedPair::recheck_absence(hosted_pair::HostedPair::capture(tools))
-            }
-        };
+        let result = self.recheck_pins(tools, None);
         if let Err(reason) = result {
             self.reject_binding(reason);
         }
         result.is_ok()
+    }
+
+    fn recheck_pins(
+        &self,
+        tools: &TrustedExecutableSet,
+        deadline: Option<Instant>,
+    ) -> Result<(), OwnershipDetail> {
+        let capture = || hosted_pair::HostedPair::capture(tools, deadline);
+        match &self.pair {
+            Some(pair) => self
+                .guards
+                .lock()
+                .map_err(|_| OwnershipDetail::HostedDirectoryGuardUnverified)
+                .and_then(|guards| pair.recheck(&guards, capture)),
+            None => hosted_pair::HostedPair::recheck_absence(capture()),
+        }
     }
 
     fn reject_binding(&self, reason: OwnershipDetail) {
@@ -1752,6 +1757,85 @@ enum HostedBinding {
     Pending,
     Verified,
     Rejected,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum HostedAfterTimeout {
+    LateVerified,
+    LateUnconfirmed,
+    StillAbsent,
+    Changed,
+    Unverified,
+}
+
+// Evidence only, after the original timeout is irrevocable. Never pass these
+// samples through observe_bindings or install a new pin on the failed guard.
+fn hosted_after_timeout(
+    guard: &HostedEgress,
+    expected: &LocalControlSnapshot,
+    deadline: Instant,
+    mut capture: impl FnMut() -> PrivateSnapshot,
+    recheck: impl FnOnce() -> Result<(), OwnershipDetail>,
+    sleep: impl Fn(Duration),
+) -> HostedAfterTimeout {
+    use HostedAfterTimeout::*;
+    let Some(resolver) = guard.resolver.get() else {
+        return Unverified;
+    };
+    if guard.first_failure.get() != Some(&OwnershipDetail::HostedListenerTimeout)
+        || guard.drift.get().is_none()
+        || guard.committed.get().is_some()
+        || guard.proxy.get().is_some()
+    {
+        return Unverified;
+    }
+    let delay = Duration::from_secs(2);
+    let interval = Duration::from_millis(STABILITY_INTERVAL_MILLISECONDS);
+    let mut sample = |wait| {
+        if Instant::now() + wait >= deadline {
+            return None;
+        }
+        sleep(wait);
+        (Instant::now() < deadline).then(&mut capture)
+    };
+    let Some(first) = sample(delay) else {
+        return Unverified;
+    };
+    let Some(second) = sample(interval) else {
+        return Unverified;
+    };
+    if Instant::now() >= deadline
+        || first.security_relevant_stability_key() != second.security_relevant_stability_key()
+    {
+        return Unverified;
+    }
+    let [a, dns_a] = &first.hosted_sockets;
+    let [b, dns_b] = &second.hosted_sockets;
+    let ordinary = public_snapshot(second.clone());
+    if ordinary.scan_status != ScanStatus::WithinBounds
+        || !reviewed_inventory_subset(expected, &ordinary, Owners::Required)
+        || [a, b]
+            .iter()
+            .any(|proxy| matches!((proxy, resolver), (Some(p), Some(r)) if p.cookie == r.cookie))
+    {
+        return Unverified;
+    }
+    let pins = recheck();
+    if Instant::now() >= deadline {
+        return Unverified;
+    }
+    match pins {
+        Err(OwnershipDetail::HostedServiceChanged | OwnershipDetail::HostedPairMissing) => Changed,
+        Err(_) => Unverified,
+        Ok(()) if dns_a != resolver || dns_b != resolver => Changed,
+        Ok(()) => match (a, b) {
+            (None, None) => StillAbsent,
+            (None, Some(_)) => LateUnconfirmed,
+            (Some(x), Some(y)) if x == y => LateVerified,
+            _ => Changed,
+        },
+    }
 }
 
 struct HostedScan<'a> {
@@ -1848,17 +1932,19 @@ pub(crate) fn observe_local_control_inventory(
     let ubuntu26 = tools.uses_ubuntu26_layout();
     let hosted = tools.hosted_egress.get().filter(|guard| guard.active());
     let recheck = || hosted.is_some_and(|guard| guard.verify(tools));
+    let deadline = Instant::now() + OBSERVATION_TIMEOUT;
+    let capture = |limit: Option<Instant>| {
+        collect_private_snapshot(
+            proc_root,
+            socket_access,
+            current_fence,
+            ubuntu26,
+            hosted,
+            |family, end| read_tcp_listeners(family, limit.map_or(end, |limit| limit.min(end))),
+        )
+    };
     let mut observed = observe_local_control_with(
-        || {
-            collect_private_snapshot(
-                proc_root,
-                socket_access,
-                current_fence,
-                ubuntu26,
-                hosted,
-                read_tcp_listeners,
-            )
-        },
+        || capture(None),
         || thread::sleep(Duration::from_millis(STABILITY_INTERVAL_MILLISECONDS)),
         retry,
         socket_access,
@@ -1911,9 +1997,29 @@ pub(crate) fn observe_local_control_inventory(
                 .push(UnavailableReason::SocketOwnership);
         }
     }
-    if let Some(diagnostic) =
+    if let Some(mut diagnostic) =
         local_control_failure_diagnostic(&observed, retry, startup_check, hosted_failure)
     {
+        if hosted_failure == Some(OwnershipDetail::HostedListenerTimeout)
+            && observed.attempts == STABILITY_ATTEMPTS
+            && matches!(
+                startup_check,
+                Some(StartupCheck::InitialInventory | StartupCheck::InitialHost)
+            )
+            && let MissingOwnerRetry::Reviewed(expected) = retry
+            && let Some(guard) = hosted
+        {
+            let outcome = hosted_after_timeout(
+                guard,
+                expected,
+                deadline,
+                || capture(Some(deadline)),
+                || guard.recheck_pins(tools, Some(deadline)),
+                thread::sleep,
+            );
+            diagnostic["fence_local_control"]["hosted_listener_after_timeout"] =
+                serde_json::json!(outcome);
+        }
         let _ = writeln!(std::io::stderr().lock(), "{diagnostic}");
     }
     observed
@@ -5545,6 +5651,114 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn post_timeout_samples_can_explain_but_never_recover_a_failed_startup() {
+        use HostedAfterTimeout::*;
+        let expected = public_snapshot(hosted_sample(true, true));
+        for dns in [true, false] {
+            let guard = hosted_guard();
+            let observed = observe_hosted(
+                &guard,
+                (0..2 * STABILITY_ATTEMPTS).map(|_| hosted_sample(false, dns)),
+                MissingOwnerRetry::Reviewed(&expected),
+                &|| true,
+            );
+            let check = |a, b, pins| {
+                let mut samples = [a, b].into_iter();
+                let outcome = hosted_after_timeout(
+                    &guard,
+                    &expected,
+                    Instant::now() + OBSERVATION_TIMEOUT,
+                    || samples.next().expect("unexpected third sample"),
+                    || pins,
+                    |_| {},
+                );
+                assert!(samples.next().is_none());
+                assert!(guard.proxy.get().is_none());
+                assert_eq!(
+                    guard.resolver.get(),
+                    Some(&hosted_sample(false, dns).hosted_sockets[1])
+                );
+                assert_eq!(
+                    guard.first_failure.get(),
+                    Some(&OwnershipDetail::HostedListenerTimeout)
+                );
+                assert_eq!(
+                    guard.observe_bindings(&hosted_sample(true, dns).hosted_sockets),
+                    HostedBinding::Rejected
+                );
+                assert!(
+                    verify_reviewed_local_control_snapshot(&expected, &observed, None).is_err()
+                );
+                outcome
+            };
+            let absent = hosted_sample(false, dns);
+            let late = hosted_sample(true, dns);
+            for (a, b, outcome, label) in [
+                (false, false, StillAbsent, "still_absent"),
+                (false, true, LateUnconfirmed, "late_unconfirmed"),
+                (true, true, LateVerified, "late_verified"),
+                (true, false, Changed, "changed"),
+            ] {
+                let result = check(hosted_sample(a, dns), hosted_sample(b, dns), Ok(()));
+                assert_eq!(result, outcome);
+                assert_eq!(serde_json::json!(result), label);
+            }
+            let mut replacement = late.clone();
+            replacement.hosted_sockets[0].as_mut().unwrap().cookie += 1;
+            assert_eq!(check(late.clone(), replacement, Ok(())), Changed);
+            assert_eq!(check(absent, hosted_sample(false, !dns), Ok(())), Changed);
+            for (reason, outcome) in [
+                (OwnershipDetail::HostedServiceChanged, Changed),
+                (OwnershipDetail::HostedPairMissing, Changed),
+                (OwnershipDetail::HostedDirectoryGuardUnverified, Unverified),
+                (OwnershipDetail::HostedPairUnverified, Unverified),
+            ] {
+                assert_eq!(check(late.clone(), late.clone(), Err(reason)), outcome);
+            }
+            let mut malformed = late.clone();
+            malformed.malformed_row_count = 1;
+            let mut bounded = late.clone();
+            bounded.bounds_exceeded.insert(BoundReason::Processes);
+            for bad in [
+                malformed,
+                bounded,
+                owned_listeners(),
+                PrivateSnapshot::unavailable(UnavailableReason::SocketOwnership),
+            ] {
+                let result = check(bad.clone(), bad, Ok(()));
+                assert_eq!(result, Unverified);
+                assert_eq!(serde_json::json!(result), "unverified");
+            }
+            assert_eq!(check(late, owned_listeners(), Ok(())), Unverified);
+        }
+    }
+
+    #[test]
+    fn post_timeout_diagnostics_require_a_latched_timeout_and_remaining_time() {
+        let guard = hosted_guard();
+        let expected = public_snapshot(hosted_sample(true, false));
+        let no_work = |deadline| {
+            assert_eq!(
+                hosted_after_timeout(
+                    &guard,
+                    &expected,
+                    deadline,
+                    || panic!("unexpected sample"),
+                    || panic!("unexpected recheck"),
+                    |_| panic!("unexpected delay")
+                ),
+                HostedAfterTimeout::Unverified
+            );
+        };
+        guard.observe_bindings(&[None, None]);
+        no_work(Instant::now() + OBSERVATION_TIMEOUT);
+        guard.reject_binding(OwnershipDetail::HostedListenerTimeout);
+        no_work(Instant::now());
+        guard.commit_no_restore();
+        no_work(Instant::now() + OBSERVATION_TIMEOUT);
     }
 
     #[test]

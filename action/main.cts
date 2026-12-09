@@ -223,6 +223,7 @@ const OWNERSHIP_DETAILS = new Set([
   "no_owner_observed", "observed_ownership_incomplete", "identity_not_reviewed", "retry_inventory_mismatch",
   ...OWNERSHIP_IDENTITY_DETAILS, ...HOSTED_OWNERSHIP_DETAILS,
 ]);
+const HOSTED_AFTER_TIMEOUT = new Set(["late_verified", "late_unconfirmed", "still_absent", "changed", "unverified"]);
 
 function tcpMismatchSuffix(value: unknown, details: string[]): string {
   if (!Array.isArray(value) || value.length !== 3 ||
@@ -273,7 +274,10 @@ function localControlDiagnosticFromJournal(output: string, expectedStatus?: stri
         if (["hosted_listener_timeout", "hosted_listener_late"].includes(hosted[0]) &&
           (diagnostic.attempts !== LOCAL_CONTROL_SCAN_ATTEMPTS ||
           !["initial_inventory", "initial_host"].includes(startup_check) || ownership_detail.length !== 1)) return summary;
-        const suffix = canonical ? tcpMismatchSuffix(record.tcp_mismatch, ownership_detail) : "";
+        const after = record.hosted_listener_after_timeout;
+        const suffix = hosted[0] === "hosted_listener_timeout" && HOSTED_AFTER_TIMEOUT.has(after)
+          ? `; hosted_listener_after_timeout=${after}`
+          : canonical ? tcpMismatchSuffix(record.tcp_mismatch, ownership_detail) : "";
         return `${summary}; startup_check=${startup_check}; ownership_detail=${ownership_detail.join(",")}${suffix}`;
       }
       return summary;
