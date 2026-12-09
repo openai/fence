@@ -3770,7 +3770,6 @@ pub fn run_protected_service(config: &Path) -> Result<(), DnsMediationError> {
             "protected run accepts only reviewed block or audit modes with the hosted workflow-bootstrap profile",
         ));
     }
-    let hostname_policy = plan.runtime_hostname_policy.clone();
     if plan.allow_hosted_egress && pin.cloud == Cloud::Azure && executables.uses_ubuntu26_layout() {
         crate::local_control::HostedEgress::capture(&executables).map_err(|()| {
             DnsMediationError::new(
@@ -3779,6 +3778,33 @@ pub fn run_protected_service(config: &Path) -> Result<(), DnsMediationError> {
             )
         })?;
     }
+    let result = run_verified_service(runtime, pin, plan, Arc::clone(&executables));
+    if let Some(hosted) = executables.hosted_egress.get()
+        && hosted.rollback_if_provisional(&executables).is_err()
+    {
+        return Err(DnsMediationError::new(
+            "hosted_egress_guard_unverified",
+            "could not verify provisional hosted directory cleanup",
+        ));
+    }
+    result
+}
+
+fn run_verified_service(
+    runtime: ProductionRuntimeStore,
+    pin: CloudPin,
+    plan: PlanData,
+    executables: Arc<TrustedExecutableSet>,
+) -> Result<(), DnsMediationError> {
+    if let Some(hosted) = executables.hosted_egress.get() {
+        hosted.install_guards(&executables).map_err(|()| {
+            DnsMediationError::new(
+                "hosted_egress_guard_unverified",
+                "could not verify the hosted service directories",
+            )
+        })?;
+    }
+    let hostname_policy = plan.runtime_hostname_policy.clone();
     let mut lockdown = SystemLockdownControl::new(Arc::clone(&executables));
     lockdown
         .verify_supported_host_at(StartupCheck::InitialHost)

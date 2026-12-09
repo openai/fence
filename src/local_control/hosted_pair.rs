@@ -9,7 +9,10 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+mod guard;
+pub(super) use guard::Guard;
 
 const UNITS: [&str; 2] = [
     "egress-outbound-proxy.service",
@@ -29,6 +32,7 @@ struct Service {
     directory_acls: Option<String>,
     fragment: Vec<Identity>,
     executable: Vec<Identity>,
+    anchor: Option<PathBuf>,
 }
 
 #[derive(Eq, PartialEq)]
@@ -74,6 +78,36 @@ impl HostedPair {
             }
             _ => Err(()),
         }
+    }
+
+    pub(super) fn install_guards(
+        &self,
+        tools: &TrustedExecutableSet,
+        guards: &mut Vec<Guard>,
+    ) -> Result<(), ()> {
+        let mut anchors = BTreeMap::new();
+        for service in &self.0 {
+            if let Some(path) = &service.anchor {
+                let expected = service.executable.get(2).ok_or(())?;
+                if anchors
+                    .insert(path, expected)
+                    .is_some_and(|prior| prior != expected)
+                {
+                    return Err(());
+                }
+            }
+        }
+        for (path, expected) in anchors {
+            guards.push(Guard::install(tools, path, expected)?);
+        }
+        Ok(())
+    }
+
+    pub(super) fn guards_match(&self, guards: &[Guard]) -> bool {
+        let [a, b] = &self.0;
+        let count = usize::from(a.anchor.is_some())
+            + usize::from(b.anchor.is_some() && a.anchor != b.anchor);
+        guards.len() == count && guards.iter().all(Guard::verify)
     }
 
     pub(super) fn verify(&self, tools: &TrustedExecutableSet) -> bool {
@@ -189,6 +223,7 @@ impl Unit<'_> {
         let mut writable = Vec::new();
         let fragment = chain(self.fragment, (0, 0), &mut writable)?;
         let executable = chain(self.executable, runner, &mut writable)?;
+        let anchor = guard_path(Path::new(self.executable), &executable, runner.0)?;
         let directory_acls = access_acls(tools, &writable, runner)?;
         let file = executable.last().ok_or(())?;
         if file.device != process.executable_device
@@ -205,6 +240,7 @@ impl Unit<'_> {
             directory_acls,
             fragment,
             executable,
+            anchor,
         })
     }
 }
@@ -222,7 +258,11 @@ fn root_uids(status: &[u8]) -> bool {
 
 // Resolve each component relative to the already opened parent, never via a
 // symlink. A writable parent can change between scans, so re-walk on every check.
-fn chain(path: &str, allowed: (u32, u32), writable: &mut Vec<File>) -> Result<Vec<Identity>, ()> {
+fn chain(
+    path: &str,
+    allowed: (u32, u32),
+    writable: &mut Vec<(File, bool)>,
+) -> Result<Vec<Identity>, ()> {
     let open = |p: &str| {
         OpenOptions::new()
             .read(true)
@@ -231,7 +271,7 @@ fn chain(path: &str, allowed: (u32, u32), writable: &mut Vec<File>) -> Result<Ve
             .map_err(|_| ())
     };
     let mut parent = open("/")?;
-    let mut result = vec![identity(&parent, true, (0, 0))?];
+    let mut result = vec![identity(&parent, true, (0, 0), false)?];
     let mut parts = path.strip_prefix('/').ok_or(())?.split('/').peekable();
     while let Some(part) = parts.next() {
         if result.len() >= 24
@@ -243,19 +283,45 @@ fn chain(path: &str, allowed: (u32, u32), writable: &mut Vec<File>) -> Result<Ve
             return Err(());
         }
         parent = open(&format!("/proc/self/fd/{}/{part}", parent.as_raw_fd()))?;
-        let item = identity(&parent, parts.peek().is_some(), allowed)?;
+        let shared_parent = result.len() == 1 && part == "opt" && allowed.0 != 0;
+        let item = identity(&parent, parts.peek().is_some(), allowed, shared_parent)?;
         if item.mode & 0o020 != 0 {
-            writable.push(parent.try_clone().map_err(|_| ())?);
+            writable.push((parent.try_clone().map_err(|_| ())?, item.mode & 0o002 != 0));
         }
         result.push(item);
     }
     Ok(result)
 }
 
-fn identity(file: &File, directory: bool, allowed: (u32, u32)) -> Result<Identity, ()> {
+// Only this one ancestor can require an anchor. Never extend the exception
+// to a unit, a leaf, or a directory below the mount.
+fn guard_path(path: &Path, chain: &[Identity], runner: u32) -> Result<Option<PathBuf>, ()> {
+    let parent = chain.get(1).ok_or(())?;
+    if parent.mode & 0o002 == 0 {
+        return Ok(None);
+    }
+    let child = chain.get(2).ok_or(())?;
+    if !path.starts_with("/opt") || child.file.is_some() || child.uid != runner || runner == 0 {
+        return Err(());
+    }
+    Ok(Some(path.components().take(3).collect()))
+}
+
+fn identity(
+    file: &File,
+    directory: bool,
+    allowed: (u32, u32),
+    shared_parent: bool,
+) -> Result<Identity, ()> {
     let m = file.metadata().map_err(|_| ())?;
-    if !allowed_metadata(m.uid(), m.gid(), m.mode(), directory, allowed)
-        || (directory && !m.is_dir())
+    if !reviewed_mode(
+        m.uid(),
+        m.gid(),
+        m.mode(),
+        directory,
+        allowed,
+        shared_parent,
+    ) || (directory && !m.is_dir())
         || (!directory && (!m.is_file() || m.nlink() != 1 || m.mode() & 0o6000 != 0))
         || (!directory && allowed.0 != 0 && m.mode() & 0o111 == 0)
     {
@@ -271,6 +337,23 @@ fn identity(file: &File, directory: bool, allowed: (u32, u32)) -> Result<Identit
     })
 }
 
+fn reviewed_mode(
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    directory: bool,
+    allowed: (u32, u32),
+    shared_parent: bool,
+) -> bool {
+    allowed_metadata(uid, gid, mode, directory, allowed)
+        || (shared_parent
+            && allowed.0 != 0
+            && directory
+            && uid == 0
+            && gid == 0
+            && mode & 0o7777 == 0o777)
+}
+
 fn allowed_metadata(uid: u32, gid: u32, mode: u32, directory: bool, allowed: (u32, u32)) -> bool {
     (uid == 0 || uid == allowed.0)
         && (gid == 0 || gid == allowed.1)
@@ -282,7 +365,7 @@ fn allowed_metadata(uid: u32, gid: u32, mode: u32, directory: bool, allowed: (u3
 // using one bounded command over the original directory descriptors.
 fn access_acls(
     tools: &TrustedExecutableSet,
-    files: &[File],
+    files: &[(File, bool)],
     runner: (u32, u32),
 ) -> Result<Option<String>, ()> {
     if files.is_empty() {
@@ -290,7 +373,7 @@ fn access_acls(
     }
     let paths: Vec<_> = files
         .iter()
-        .map(|file| format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd()))
+        .map(|(file, _)| format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd()))
         .collect();
     let mut args = vec![
         "--absolute-names",
@@ -306,14 +389,24 @@ fn access_acls(
     let mut blocks = text.trim_end_matches('\n').split("\n\n");
     if !output.status.success()
         || !output.stderr.is_empty()
-        || !files
-            .iter()
-            .all(|_| blocks.next().is_some_and(|acl| reviewed_acl(acl, runner)))
+        || !files.iter().all(|(_, shared)| {
+            blocks
+                .next()
+                .is_some_and(|acl| directory_acl(acl, runner, *shared))
+        })
         || blocks.next().is_some()
     {
         return Err(());
     }
     Ok(Some(domain_hash(b"fence-hosted-acls-v1\0", &output.stdout)))
+}
+
+fn directory_acl(text: &str, runner: (u32, u32), shared: bool) -> bool {
+    if shared {
+        text == "user::rwx\ngroup::rwx\nother::rwx"
+    } else {
+        reviewed_acl(text, runner)
+    }
 }
 
 fn reviewed_acl(text: &str, runner: (u32, u32)) -> bool {
@@ -407,6 +500,7 @@ mod tests {
             path_fingerprint: "expected".into(),
             fragment: vec![],
             executable: vec![],
+            anchor: None,
         }
     }
 
@@ -458,6 +552,47 @@ mod tests {
         ] {
             assert!(!reviewed_acl(&acl.replace(old, new), runner));
         }
+    }
+
+    #[test]
+    fn shared_parent_requires_an_exact_mode_acl_and_pinned_child() {
+        let runner = (1001, 1002);
+        assert!(reviewed_mode(0, 0, 0o777, true, runner, true));
+        assert!(!reviewed_mode(0, 0, 0o777, true, runner, false));
+        assert!(!reviewed_mode(0, 0, 0o777, false, runner, true));
+        assert!(!reviewed_mode(0, 0, 0o777, true, (0, 0), true));
+        for (uid, gid, mode) in [(0, 0, 0o1777), (0, 0, 0o707), (1, 0, 0o777), (0, 1, 0o777)] {
+            assert!(!reviewed_mode(uid, gid, mode, true, runner, true));
+        }
+        let acl = "user::rwx\ngroup::rwx\nother::rwx";
+        assert!(directory_acl(acl, runner, true));
+        assert!(!directory_acl(acl, runner, false));
+        assert!(!directory_acl(&format!("{acl}\nuser:2:rwx"), runner, true));
+
+        let dir = |uid, mode| Identity {
+            device: 1,
+            inode: 2,
+            mode,
+            uid,
+            gid: 0,
+            file: None,
+        };
+        let path = Path::new("/opt/example/bin/tool");
+        let mut chain = vec![dir(0, 0o755), dir(0, 0o777)];
+        assert!(guard_path(path, &chain, runner.0).is_err());
+        chain.push(dir(0, 0o755));
+        assert!(guard_path(path, &chain, runner.0).is_err());
+        chain[2].uid = runner.0;
+        let anchor = guard_path(path, &chain, runner.0).unwrap();
+        assert_eq!(anchor.as_deref(), Some(Path::new("/opt/example")));
+        let mut pair = HostedPair([fixture(2), fixture(3)]);
+        assert!(pair.guards_match(&[]));
+        pair.0[0].anchor = anchor;
+        assert!(!pair.guards_match(&[]));
+        chain[2].file = Some((0, 0, 0));
+        assert!(guard_path(path, &chain, runner.0).is_err());
+        chain[1].mode = 0o755;
+        assert_eq!(guard_path(path, &chain, runner.0), Ok(None));
     }
 
     #[test]

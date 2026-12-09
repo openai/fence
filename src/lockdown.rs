@@ -771,6 +771,9 @@ impl LockdownControl for SystemLockdownControl {
     }
 
     fn commit_no_restore(&mut self) {
+        if let Some(hosted) = self.executables.hosted_egress.get() {
+            hosted.commit_no_restore();
+        }
         commit_no_restore_state(&mut self.sudo_rollback);
     }
 

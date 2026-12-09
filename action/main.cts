@@ -470,6 +470,9 @@ function reportedStartupFailure(output: string): { code: string; reason: string 
       reason = "the runner did not meet the required host security checks";
       detail = fingerprintFromJournal(output);
       break;
+    case "hosted_egress_guard_unverified":
+      reason = "the hosted service directory guards could not be verified";
+      break;
     case "hosted_egress_unverified":
       reason = "the hosted networking service pair could not be verified";
       break;

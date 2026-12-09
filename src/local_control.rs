@@ -1612,6 +1612,8 @@ type HostedBindings = [Option<ParsedTcpListener>; 2];
 // these services to the trusted executable list or start either executable.
 pub(crate) struct HostedEgress {
     pair: Option<hosted_pair::HostedPair>,
+    guards: std::sync::Mutex<Vec<hosted_pair::Guard>>,
+    committed: std::sync::OnceLock<()>,
     bindings: std::sync::OnceLock<HostedBindings>,
     drift: std::sync::OnceLock<()>,
 }
@@ -1629,10 +1631,39 @@ impl HostedEgress {
             .hosted_egress
             .set(Self {
                 pair,
+                guards: Default::default(),
+                committed: Default::default(),
                 bindings: std::sync::OnceLock::new(),
                 drift: std::sync::OnceLock::new(),
             })
             .map_err(|_| ())
+    }
+
+    pub(crate) fn install_guards(&self, tools: &TrustedExecutableSet) -> Result<(), ()> {
+        if let Some(pair) = &self.pair {
+            let mut guards = self.guards.lock().map_err(|_| ())?;
+            pair.install_guards(tools, &mut guards)?;
+        }
+        self.verify(tools).then_some(()).ok_or(())
+    }
+
+    pub(crate) fn commit_no_restore(&self) {
+        let _ = self.committed.set(());
+    }
+
+    pub(crate) fn rollback_if_provisional(&self, tools: &TrustedExecutableSet) -> Result<(), ()> {
+        if self.committed.get().is_some() {
+            return Ok(());
+        }
+        let _ = self.drift.set(());
+        let mut guards = self.guards.lock().map_err(|_| ())?;
+        let mut result = Ok(());
+        for guard in guards.iter_mut().rev() {
+            if guard.rollback(tools).is_err() {
+                result = Err(());
+            }
+        }
+        result
     }
 
     pub(crate) fn active(&self) -> bool {
@@ -1642,7 +1673,10 @@ impl HostedEgress {
     fn verify(&self, tools: &TrustedExecutableSet) -> bool {
         self.drift.get().is_none()
             && match &self.pair {
-                Some(pair) => pair.verify(tools),
+                Some(pair) => self
+                    .guards
+                    .lock()
+                    .is_ok_and(|guards| pair.guards_match(&guards) && pair.verify(tools)),
                 None => matches!(hosted_pair::HostedPair::capture(tools), Ok(None)),
             }
     }
@@ -5288,6 +5322,8 @@ mod tests {
         let initial = [Some(hosted_proxy()), None];
         let guard = || HostedEgress {
             pair: None,
+            guards: Default::default(),
+            committed: Default::default(),
             bindings: Default::default(),
             drift: Default::default(),
         };

@@ -47,7 +47,9 @@ The local DNS listener can answer the runner's own short name with loopback so a
 
 `allow_hosted_egress` is off by default. On Azure Ubuntu 26.04, it allows an existing hosted proxy and resolver to stay active together. Fence never starts, stops or reconfigures these services. Block still enforces the same firewall, sudo and container policy. Audit still observes traffic.
 
-The job user may be able to change files used by these privileged services. Fence checks for replacement throughout the job, but a change could take effect before the next check. Local services may also relay requests. If either risk is unacceptable, leave the option off. When the pair is active, Fence reports `hosted_egress_active=true` and `protection_available=false`.
+On the reviewed shared directory layout, Fence mounts each service directory onto itself. This prevents other users from replacing the directory through its writable parent. Fence verifies these mounts throughout the job and leaves permissions unchanged.
+
+The job user may still be able to change files used by these privileged services. Fence checks for replacement throughout the job, but a change could take effect before the next check. Local services may also relay requests. If either risk is unacceptable, leave the option off. When the pair is active, Fence reports `hosted_egress_active=true` and `protection_available=false`.
 
 ## GitHub Artifacts
 
