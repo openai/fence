@@ -18,6 +18,8 @@ script/lint
 script/build
 ```
 
+The service checks in `src/local_control/hosted_pair.rs` and directory guards in `src/local_control/hosted_pair/guard.rs` need a live hosted system manager, root process inventory and host mount privileges. Like `src/local_control.rs`, these files are excluded from the percentage gate in `script/test`. Their unit tests still run. Verify the opt-in on fresh Azure Ubuntu 26.04 block and audit runners. Check for `hosted_egress_active=true` and successful resident checks in each job. An inactive pair only exercises the ordinary path.
+
 ## Update Dependencies
 
 Use the online refresh script for the input you are changing. Review the [tool locks](../.cargo/tooling), upstream sources, checksums and retained licenses before accepting new inputs. Never hand-edit vendored files or add network installers to builds or tests.

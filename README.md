@@ -86,6 +86,17 @@ Artifact uploads, GitHub Pages, and caches sometimes need access to storage endp
 
 When Fence needs to verify which process requested a storage endpoint, it asks the host resolver to retry over TCP. DNS clients that only support UDP can't resolve those names in block mode.
 
+## Hosted Networking
+
+Some Azure Ubuntu 26.04 jobs start with an extra proxy and DNS resolver. In block or audit, `allow_hosted_egress: true` lets Fence keep that pair running after verifying its identity. When the parent directory is writable by everyone, Fence protects the service directories from being renamed without changing permissions. The default is off.
+
+If the proxy listener times out, setup fails. A [follow-up check](docs/troubleshooting.md#incomplete-socket-inventory) can show whether the listener appeared later on that runner.
+
+> [!WARNING]
+> When the pair is active, Fence still checks network rules but cannot guarantee containment. Use this option only if you trust the [hosted services and their startup files](docs/security.md#hosted-networking).
+
+If the proxy starts listening late, Fence can use the remaining startup checks to verify it. If setup stops during a socket ownership check, look for the [hosted reason](docs/troubleshooting.md#incomplete-socket-inventory) in `ownership_detail`.
+
 ## Docker 🐳
 
 Fence disables Docker by default. If your job needs containers, you can keep it available:
@@ -103,7 +114,7 @@ Fence disables Docker by default. If your job needs containers, you can keep it 
 
 Run Fence once per job, before checkout. In block mode it verifies that the firewall and requested restrictions are active before reporting ready. Fence continues checking them throughout the [job lifecycle](docs/how-it-works.md#job-lifecycle) and never undoes lockdown after readiness. Leave the runner's `noexec` mount restrictions in place.
 
-If [setup fails](docs/troubleshooting.md#fence-fails-to-start), start with that error even if the post hook also fails. For local service errors, check [socket verification](docs/troubleshooting.md#socket-verification) and [incomplete socket inventory](docs/troubleshooting.md#incomplete-socket-inventory). If setup succeeded, the [post hook](docs/troubleshooting.md#post-job-evidence-validation-fails) can still fail the job when it can't verify readiness or continued protection.
+If [setup fails](docs/troubleshooting.md#fence-fails-to-start), start with that error even if the post hook also fails. For local service errors, check [socket verification](docs/troubleshooting.md#socket-verification) and [incomplete socket inventory](docs/troubleshooting.md#incomplete-socket-inventory). If setup succeeded, the [post hook](docs/troubleshooting.md#post-job-evidence-validation-fails) can still fail the job when it can't verify readiness or continued protection. For a rejected TCP owner, `tcp_mismatch` can narrow down which executable check failed without exposing runner details.
 
 ## Network Reports 📋
 

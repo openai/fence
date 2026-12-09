@@ -24,6 +24,7 @@ const {
   validateBundle,
   validatedActionRuntimeSnapshot,
   validateActionPathGuardMount,
+  validateHostedEgressRequest,
   validateInlineConfig,
   validateLauncherIntegrity,
   validateLauncherParent,
@@ -212,10 +213,32 @@ const OWNERSHIP_IDENTITY_DETAILS = new Set([
   "snapd_pin_conflict", "snap_socket_check_failed", "unix_socket_check_failed", "tcp_socket_check_failed",
   "executable_unverified", "cgroup_unverified",
 ]);
+const HOSTED_OWNERSHIP_DETAILS = new Set([
+  "hosted_absence_unverified", "hosted_pair_appeared", "hosted_pair_unverified", "hosted_pair_missing",
+  "hosted_service_changed", "hosted_directory_guard_unverified", "hosted_listener_missing",
+  "hosted_listener_duplicate", "hosted_listener_changed", "hosted_listener_timeout", "hosted_listener_late",
+  "hosted_listener_unverified",
+]);
 const OWNERSHIP_DETAILS = new Set([
   "no_owner_observed", "observed_ownership_incomplete", "identity_not_reviewed", "retry_inventory_mismatch",
-  ...OWNERSHIP_IDENTITY_DETAILS,
+  ...OWNERSHIP_IDENTITY_DETAILS, ...HOSTED_OWNERSHIP_DETAILS,
 ]);
+const HOSTED_AFTER_TIMEOUT = new Set(["late_verified", "late_unconfirmed", "still_absent", "changed", "unverified"]);
+
+function tcpMismatchSuffix(value: unknown, details: string[]): string {
+  if (!Array.isArray(value) || value.length !== 3 ||
+    !["observed_ownership_incomplete", "identity_not_reviewed", "tcp_socket_check_failed", "executable_unverified"]
+      .every((detail) => details.includes(detail))) return "";
+  const [listener, owner, reason] = value;
+  if (value.every((label) => label === "unknown")) return "; tcp_mismatch=unknown/unknown/unknown";
+  if (listener !== "ssh" && listener !== "loopback" && listener !== "other") return "";
+  const valid = (reason === "manager_identity" && owner === "manager") ||
+    (reason === "unreviewed_executable" &&
+      ["ssh", "ssh_session", "cloud_agent", "container", "runner_provisioner", "service_addon", "system_service", "other"].includes(owner)) ||
+    (["not_direct", "package_unavailable", "package_unsafe", "file_mismatch"].includes(reason) &&
+      ["manager", "ssh", "system_service"].includes(owner));
+  return valid ? `; tcp_mismatch=${listener}/${owner}/${reason}` : "";
+}
 
 function localControlDiagnosticFromJournal(output: string, expectedStatus?: string): string | undefined {
   for (const line of output.split(/\r?\n/).reverse()) {
@@ -245,7 +268,17 @@ function localControlDiagnosticFromJournal(output: string, expectedStatus?: stri
         ownership_detail.includes("retry_inventory_mismatch") ===
           (ownership_detail.includes("no_owner_observed") && diagnostic.attempts < LOCAL_CONTROL_SCAN_ATTEMPTS)
       ) {
-        return `${summary}; startup_check=${startup_check}; ownership_detail=${ownership_detail.join(",")}`;
+        const hosted = ownership_detail.filter((reason) => HOSTED_OWNERSHIP_DETAILS.has(reason));
+        const canonical = JSON.stringify(document) === line;
+        if (hosted.length > 1 || (hosted.length === 1 && !canonical)) return summary;
+        if (["hosted_listener_timeout", "hosted_listener_late"].includes(hosted[0]) &&
+          (diagnostic.attempts !== LOCAL_CONTROL_SCAN_ATTEMPTS ||
+          !["initial_inventory", "initial_host"].includes(startup_check) || ownership_detail.length !== 1)) return summary;
+        const after = record.hosted_listener_after_timeout;
+        const suffix = hosted[0] === "hosted_listener_timeout" && HOSTED_AFTER_TIMEOUT.has(after)
+          ? `; hosted_listener_after_timeout=${after}`
+          : canonical ? tcpMismatchSuffix(record.tcp_mismatch, ownership_detail) : "";
+        return `${summary}; startup_check=${startup_check}; ownership_detail=${ownership_detail.join(",")}${suffix}`;
       }
       return summary;
     } catch {
@@ -452,6 +485,12 @@ function reportedStartupFailure(output: string): { code: string; reason: string 
     case "unsupported_host_fingerprint":
       reason = "the runner did not meet the required host security checks";
       detail = fingerprintFromJournal(output);
+      break;
+    case "hosted_egress_guard_unverified":
+      reason = "the hosted service directory guards could not be verified";
+      break;
+    case "hosted_egress_unverified":
+      reason = "the hosted networking service pair could not be verified";
       break;
     case "cloud_identity_unverified":
       reason = "the runner cloud could not be verified";
@@ -891,7 +930,10 @@ function appendState(name: string, value: string): void {
   fs.appendFileSync(state, `${name}=${value}\n`, { encoding: "utf8" });
 }
 
-function waitForReady(paths: { ready: string; report: string; dnsReport: string; unit: string }): any {
+function waitForReady(
+  paths: { ready: string; report: string; dnsReport: string; unit: string },
+  requestedHostedEgress: string,
+): any {
   const deadline = Date.now() + READY_TIMEOUT_MS;
   log.debugGroup("Fence debug: readiness", [
     `timeout_ms=${READY_TIMEOUT_MS}`,
@@ -906,8 +948,9 @@ function waitForReady(paths: { ready: string; report: string; dnsReport: string;
         true,
       );
       const ready = readReady(paths.ready);
+      validateHostedEgressRequest(report, requestedHostedEgress);
       validateReady(ready, report);
-      // DNS health can advance independently. Only the immutable cloud is needed here.
+      // DNS health can advance independently. Check the immutable host identity here.
       validateDnsCloud(readJsonBounded(paths.dnsReport, MAX_REPORT_BYTES, "Fence DNS report"), report);
       const service = capture("/usr/bin/systemctl", [
         "show",
@@ -943,6 +986,11 @@ function waitForReady(paths: { ready: string; report: string; dnsReport: string;
   throw new ResidentReadinessError("Fence timed out waiting for readiness");
 }
 
+function hostedListenerRecovered(report: Record<string, unknown>): boolean {
+  return report.cloud === "azure" && report.allow_hosted_egress === true &&
+    report.hosted_egress_active === true && report.hosted_listener_retried === true;
+}
+
 function main(): void {
   if (process.platform !== "linux" || process.arch !== "x64") {
     throw new Error("Fence Action supports only Linux x64");
@@ -956,6 +1004,9 @@ function main(): void {
 
   for (const line of log.setupLines(manifest, details)) {
     log.info(line);
+  }
+  if (config.allowHostedEgress) {
+    log.warning(log.HOSTED_EGRESS_WARNING);
   }
   if (details.allowGithubArtifacts) {
     log.warning("Fence GitHub artifact compatibility is enabled; artifact uploads are an intentional data-egress channel");
@@ -992,14 +1043,19 @@ function main(): void {
   run("/usr/bin/sudo", ["/usr/bin/tee", paths.config], config.raw, true);
 
   appendState("invocation_id", config.invocationId);
+  appendState("allow_hosted_egress", String(config.allowHostedEgress));
   appendState("report_path", paths.report);
   appendState("dns_report_path", paths.dnsReport);
   appendState("ready_path", paths.ready);
   appendState("launcher_integrity_path", paths.launcherIntegrity);
   launchResidentService(paths);
-  const report = waitForReady(paths);
+  const report = waitForReady(paths, String(config.allowHostedEgress));
   readinessObserved = true;
   log.info(`Fence platform: cloud=${report.cloud}; dns_probe=pass`);
+  if (config.allowHostedEgress) {
+    log.info(`Fence hosted_egress_active=${report.hosted_egress_active}`);
+    if (hostedListenerRecovered(report)) log.info("Fence hosted_listener_startup=verified_after_retry");
+  }
   log.ready(report);
 }
 
@@ -1016,4 +1072,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { dnsStartupDiagnosticFromJournal, emitCapturedServiceDiagnostics, emitError, fenceErrorCodeFromJournal, launchResidentService, localControlDiagnosticFromJournal, lockdownCommandDiagnosticFromJournal, main, provisionalCleanupPreservationReason, residentServiceArgs, resolverLayoutDiagnosticFromJournal, run, terminalServiceStatus };
+module.exports = { dnsStartupDiagnosticFromJournal, emitCapturedServiceDiagnostics, emitError, fenceErrorCodeFromJournal, hostedListenerRecovered, launchResidentService, localControlDiagnosticFromJournal, lockdownCommandDiagnosticFromJournal, main, provisionalCleanupPreservationReason, residentServiceArgs, resolverLayoutDiagnosticFromJournal, run, terminalServiceStatus };

@@ -33,6 +33,7 @@ const {
   validateProtectedActionRuntime,
   validateReadOnlyActionMount,
   validateDnsEvidence,
+  validateHostedEgressRequest,
   validateReady,
   validateReport,
   validateResidentUnitStatus,
@@ -241,6 +242,8 @@ function settleResidentReport(
     "status",
     "mode",
     "allow_github_artifacts",
+    "allow_hosted_egress",
+    "hosted_egress_active",
     "readiness_status",
     "platform_profile_id",
     "profile_realization_id",
@@ -334,6 +337,7 @@ function main(): void {
   validateBundle(MANIFEST, BINARY);
   const initialReport = readJsonBounded(reportPath, MAX_REPORT_BYTES, "Fence report");
   const report = settleResidentReport(reportPath, paths.unit, initialReport);
+  validateHostedEgressRequest(report, process.env.STATE_allow_hosted_egress);
   verifyFinalEvidence(report, paths);
 }
 
@@ -348,6 +352,8 @@ function verifyFinalEvidence(report: any, paths: PostEvidencePaths): void {
       );
     } else if (report.mode === "block") {
       throw new Error("Fence block-mode DNS evidence is missing");
+    } else if (report.allow_hosted_egress) {
+      throw new Error("Fence hosted egress DNS evidence is missing");
     }
     publishPostEvidence(report, dnsEvidence, paths);
   } catch (error) {
@@ -441,6 +447,9 @@ function publishPostEvidence(report: any, dnsEvidence: any, paths: PostEvidenceP
   log.structuredRecord(networkReport.record);
   if (process.env.GITHUB_STEP_SUMMARY) {
     writeJobSummary(process.env.GITHUB_STEP_SUMMARY, report, dnsEvidence);
+  }
+  if (report.allow_hosted_egress) {
+    log.warning(log.HOSTED_EGRESS_WARNING);
   }
   if (report.allow_github_artifacts) {
     log.warning(

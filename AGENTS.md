@@ -28,6 +28,10 @@ Read the linked contract for the area you touch. Keep the following decisions ex
 - Require two complete, matching local-control snapshots. Preserve bounded acquisition and the startup-only exception for a missing owner. Never excuse an unexpected owner, malformed inventory or exceeded bound. Account for every TCP listener and prove Unix socket access under the runner's permissions. Batch only within one snapshot and preserve the shared deadline. Mode bits alone cannot establish access.
 - Before changing listener handling, read the [activation rules](docs/v0.md#reviewed-socket-activation), [manager proof](docs/v0.md#rebound-system-manager-listener) and [ACPI contract](docs/v0.md#optional-acpi-event-listener). Pin every required owner and backing file. A hidden name does not prove inaccessibility. Verify restrictions before excluding endpoints from the block baseline and preserve the original inventory in audit.
 
+Keep hosted egress compatibility opt-in and limited to the verified Azure Ubuntu 26.04 service pair. Pin the pair and its loopback TCP listeners privately through residency. Only a never-observed proxy may use remaining initial scan attempts. Pin the optional resolver immediately, recheck both services and guards, and require two complete matches. Never retry a changed binding or a rejected owner. For the reviewed shared parent, guard only the direct service directories with verified bind mounts in both modes. Preserve existing permissions and contents. Never execute either binary or change the services. Report only the first failed hosted recheck in `ownership_detail` alongside `startup_check`. Keep these labels out of trust and retry decisions. An active pair must report reduced assurance and no containment claim.
+
+After a hosted listener timeout, keep the failure latched. Use the remaining observation time only for diagnostics. Recheck the original pins without replacing them and report only a fixed `hosted_listener_after_timeout` value.
+
 ### DNS and firewall
 
 - Only the trusted service may [select a cloud](src/cloud.rs) from reviewed system identity. Bind it to the policy and recheck it throughout the job. Never infer it from a label, workflow input, nameserver or successful lookup. Adding a provider requires reviewed identity, resolver, service and metadata rules, negative tests and hosted evidence.
@@ -39,6 +43,7 @@ Read the linked contract for the area you touch. Keep the following decisions ex
 
 - Follow the [reporting contract](docs/v0.md#reporting). Publish resident and DNS evidence through the same exclusive, no-follow atomic replacement path. Clean up only pending files created by the failed attempt and preserve the original error.
 - Preserve the first failure. Keep fixed native codes, wrapper allowlists, regression tests and [troubleshooting guidance](docs/troubleshooting.md) in sync. Only display validated combinations for the relevant failure. Never use diagnostics to decide whether to retry, trust a result, roll back or report readiness.
+- Derive `tcp_mismatch` from the rejected owner on a retained TCP listener. Keep candidate roles separate from verified identities. Conflicting evidence must never name a candidate or influence snapshot matching.
 - Keep debug output bounded, sanitized and gated by Actions debug mode. Never print raw inventories, process details, helper replies, packet contents, configuration, environment dumps or signed URLs. Keep audit observations distinct from policy recommendations. A DNS match alone cannot establish the destination of a connection.
 
 ## Development and review

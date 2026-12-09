@@ -49,6 +49,8 @@ Either label can be `unverified` when the evidence is insufficient. These labels
 
 ### Incomplete socket inventory
 
+`hosted_egress_unverified` means Fence couldn't confirm the optional hosted service pair. `hosted_egress_guard_unverified` means Fence couldn't verify the directory mounts or their cleanup. A TCP rejection alone doesn't identify the pair. Check the [security tradeoff](security.md#hosted-networking) before opting in. A successful setup logs `hosted_egress_active=true` only when Fence actually recognized the pair. `hosted_listener_startup=verified_after_retry` means the proxy was missing from an early scan and later passed two consecutive checks.
+
 `local_control_inventory_unavailable` means Fence could not fully inspect local services and their socket owners. Fence retries read failures within a fixed limit. At startup, it can also retry if the only missing detail is who owns a known socket. It won't accept an unexpected owner or start with incomplete checks, even in audit mode. The setup error can include the scan status, attempt count, and fixed reason codes, without process names or paths. An allowlist change will not fix this error.
 
 If both `unix_reachability` and `socket_ownership` are unavailable, Fence couldn't verify runner access. That alone doesn't prove a timeout or an unexpected owner. Look for `socket_probe_failure` in the setup error or under `first_failed_local_control_scan` in the post hook.
@@ -69,7 +71,44 @@ When the samples match, socket ownership is the only unavailable input, and the 
 - `executable_unverified` and `cgroup_unverified` mean Fence could not verify an owner's executable or control group.
 - `retry_inventory_mismatch` means that even after allowing for the missing owner, the inventory did not match what that startup check permits.
 
+With `allow_hosted_egress: true`, the same list can include the first hosted check that failed. A failed read alone doesn't prove a service appeared, disappeared or changed.
+
+| Hosted reason | What Fence observed |
+| --- | --- |
+| `hosted_absence_unverified` | Both services were absent at startup. Fence couldn't confirm they were still absent. |
+| `hosted_pair_appeared` | Both services appeared after the initial check. |
+| `hosted_pair_unverified` | Fence couldn't reverify a previously active pair. |
+| `hosted_pair_missing` | Both previously active services were absent. |
+| `hosted_service_changed` | A service identity differed from the one Fence recorded at startup. |
+| `hosted_directory_guard_unverified` | Fence couldn't verify the directory mounts still protected the original directories. |
+| `hosted_listener_missing` | A previously verified proxy listener disappeared. |
+| `hosted_listener_timeout` | Fence never observed the required proxy listener within the startup scan budget. |
+| `hosted_listener_late` | The proxy first matched on the final sample. Fence needed another complete pair to verify it. |
+| `hosted_listener_unverified` | Fence couldn't establish that a missing proxy was the only gap eligible for a startup retry. |
+| `hosted_listener_duplicate` | Multiple listeners matched one role, or both roles shared a listener identity. |
+| `hosted_listener_changed` | The listeners differed from those recorded at startup. |
+
+After `hosted_listener_timeout`, Fence waits two seconds if the original observation budget allows, then checks the same runner twice before cleanup. Setup still fails. The optional `hosted_listener_after_timeout` field describes those later samples.
+
+| Result | What Fence observed |
+| --- | --- |
+| `late_verified` | The same verified proxy listener appeared in both samples. |
+| `late_unconfirmed` | The listener appeared only in the second sample. |
+| `still_absent` | Neither sample showed a qualifying proxy listener. It could still appear later. |
+| `changed` | A service or binding changed or disappeared. |
+| `unverified` | Time ran out or Fence couldn't verify the evidence. |
+
 These fields omit socket and process identifiers. Reasons can come from different listeners in the same scan. They don't identify a particular process or grant a retry. When comparing jobs, check the cloud in the setup log as well as the runner image and build.
+
+For an unverified TCP executable, `tcp_mismatch` groups three labels from the same rejection. For example, `ssh/manager/manager_identity` means the listener matched the SSH endpoint and a candidate manager failed the manager identity check. The middle label suggests a role based on the executable or service. It does not establish who owned the listener. `other` means there was no specific match. Conflicting evidence yields `unknown/unknown/unknown`.
+
+For a `loopback` listener, local clients may still reach the service. A `runner_provisioner` hint matches the exact provisioning unit. The broader `service_addon` hint means the executable was in the optional software tree and associated with a system service. Neither grants access or permits a retry.
+
+- `unreviewed_executable` means the executable was outside the reviewed set.
+- `not_direct` or `manager_identity` means a packaged candidate failed the direct executable or system manager check.
+- `package_unavailable`, `package_unsafe` or `file_mismatch` means Fence could not read the package identity, found unsafe file or directory metadata, or saw a different running file.
+
+Keep the first failure and compare jobs on the same image build. A successful retry on a fresh runner cannot establish the original owner's identity.
 
 `dns_proxy_bind_failed` means Fence could not start a required DNS listener. For example, `docker UDP bind: address unavailable` means the required Docker address was not available. If only the error code is shown, the specific listener and reason aren't known. Changing the allowlist will not fix this error.
 

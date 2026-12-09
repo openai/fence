@@ -31,6 +31,7 @@ type InlineConfig = {
   invocationId: string;
   raw: string;
   usingDefault: boolean;
+  allowHostedEgress: boolean;
 };
 type NativeConfigInputs = {
   mode?: unknown;
@@ -39,6 +40,7 @@ type NativeConfigInputs = {
   platformProfile?: unknown;
   disableBroadGithubDomains?: unknown;
   allowGithubArtifacts?: unknown;
+  allowHostedEgress?: unknown;
   allowlist?: unknown;
 };
 type DefaultMode = "block" | "audit";
@@ -649,6 +651,7 @@ function nativeInputsFromEnvironment(environment: Environment): NativeConfigInpu
     platformProfile: environment.INPUT_PLATFORM_PROFILE,
     disableBroadGithubDomains: environment.INPUT_DISABLE_BROAD_GITHUB_DOMAINS,
     allowGithubArtifacts: environment.INPUT_ALLOW_GITHUB_ARTIFACTS,
+    allowHostedEgress: environment.INPUT_ALLOW_HOSTED_EGRESS,
     allowlist: environment.INPUT_ALLOWLIST,
   };
 }
@@ -679,6 +682,9 @@ function defaultInlineConfig(environment: Environment, nativeInput: unknown = un
       fail("allow_github_artifacts input can only be used with block mode");
     }
     document.allow_github_artifacts = true;
+  }
+  if (normalizeBooleanInput(inputs.allowHostedEgress, "allow_hosted_egress")) {
+    document.allow_hosted_egress = true;
   }
 
   return JSON.stringify(document);
@@ -807,6 +813,7 @@ function validateParsedInlineConfig(parsed: Record<string, unknown>): string {
     "container_policy",
     "disable_broad_github_domains",
     "allow_github_artifacts",
+    "allow_hosted_egress",
     "allowlist",
   ]);
   if (Object.keys(parsed).some((field) => !fields.has(field))) {
@@ -850,7 +857,7 @@ function validateParsedInlineConfig(parsed: Record<string, unknown>): string {
     }
   }
 
-  for (const field of ["disable_broad_github_domains", "allow_github_artifacts"]) {
+  for (const field of ["disable_broad_github_domains", "allow_github_artifacts", "allow_hosted_egress"]) {
     if (
       Object.prototype.hasOwnProperty.call(parsed, field) &&
       typeof parsed[field] !== "boolean"
@@ -928,6 +935,7 @@ function validateInlineConfig(raw: unknown, environment: Environment = process.e
       ["platform_profile", inputs.platformProfile],
       ["disable_broad_github_domains", inputs.disableBroadGithubDomains],
       ["allow_github_artifacts", inputs.allowGithubArtifacts],
+      ["allow_hosted_egress", inputs.allowHostedEgress],
       ["allowlist", inputs.allowlist],
     ] as [string, unknown][]) {
       if (normalizeOptionalInput(value, name) !== undefined) {
@@ -945,7 +953,7 @@ function validateInlineConfig(raw: unknown, environment: Environment = process.e
   }
   validateStrictJsonTokens(normalizedRaw);
   const invocationId = validateParsedInlineConfig(parsed as Record<string, unknown>);
-  return { invocationId, raw: normalizedRaw, usingDefault };
+  return { invocationId, raw: normalizedRaw, usingDefault, allowHostedEgress: parsed.allow_hosted_egress === true };
 }
 
 function runtimePaths(invocationId: unknown): RuntimePaths {
@@ -1519,6 +1527,26 @@ function validatedActionRuntimeSnapshot(
   return { manifest, files: after };
 }
 
+function validateHostedEgressRequest(report: any, requested: string | undefined): void {
+  if (typeof report.allow_hosted_egress !== "boolean" || requested !== String(report.allow_hosted_egress)) {
+    fail("Fence hosted egress policy does not match the requested configuration");
+  }
+}
+
+function validateHostedEgressEvidence(evidence: any): void {
+  const warnings = Array.isArray(evidence.limitations)
+    ? evidence.limitations.filter((value: unknown) => value === "hosted_egress_compatibility_reduces_assurance").length
+    : 0;
+  if (
+    typeof evidence.allow_hosted_egress !== "boolean" ||
+    typeof evidence.hosted_egress_active !== "boolean" ||
+    (evidence.hosted_egress_active && (!evidence.allow_hosted_egress || evidence.cloud !== "azure")) ||
+    warnings !== (evidence.allow_hosted_egress ? 1 : 0)
+  ) {
+    fail("Fence hosted egress evidence is inconsistent");
+  }
+}
+
 function validateGithubArtifactCompatibilityEvidence(evidence: any, description: string): void {
   if (typeof evidence.allow_github_artifacts !== "boolean") {
     fail(`Fence ${description} does not declare the GitHub artifact compatibility policy`);
@@ -1609,6 +1637,10 @@ function validateDnsCloud(dnsEvidence: any, report: any): void {
   if (!reviewedCloud(dnsEvidence?.cloud) || dnsEvidence.cloud !== report.cloud) {
     fail("Fence DNS cloud does not match the resident report");
   }
+  if (typeof dnsEvidence.hosted_egress_active !== "boolean" ||
+      dnsEvidence.hosted_egress_active !== report.hosted_egress_active) {
+    fail("Fence DNS hosted egress evidence does not match the resident report");
+  }
 }
 
 function validateReport(report: any, failOnCritical = true): any {
@@ -1622,6 +1654,7 @@ function validateReport(report: any, failOnCritical = true): any {
     fail("Fence report does not contain a recognized readiness status");
   }
   validateGithubArtifactCompatibilityEvidence(report, "report");
+  validateHostedEgressEvidence(report);
   if (report.mode === "audit" && report.allow_github_artifacts) {
     fail("Fence report cannot enable GitHub artifact compatibility in audit mode");
   }
@@ -1704,7 +1737,7 @@ function validateReport(report: any, failOnCritical = true): any {
     report.mode !== expected.mode ||
     report.readiness_status !== expected.readiness ||
     report.setup_status !== expected.setup ||
-    report.protection_available !== expected.protection ||
+    report.protection_available !== (expected.protection && !report.hosted_egress_active) ||
     (
       report.sudo_status !== expected.sudo &&
       !(reportOnlyCritical && report.sudo_status === "critical_drift")
@@ -1727,6 +1760,7 @@ function validateReady(ready: any, report: any, phase: "setup" | "post" = "setup
     fail("Fence readiness does not match the resident report");
   }
   validateGithubArtifactCompatibilityEvidence(ready, "readiness");
+  validateHostedEgressEvidence(ready);
   const validIdentity =
     ready.runtime_evidence_schema_version === RUNTIME_EVIDENCE_SCHEMA_VERSION &&
     reviewedCloud(ready.cloud) &&
@@ -1737,6 +1771,8 @@ function validateReady(ready: any, report: any, phase: "setup" | "post" = "setup
     ready.mode === report.mode &&
     typeof ready.allow_github_artifacts === "boolean" &&
     ready.allow_github_artifacts === report.allow_github_artifacts &&
+    ready.allow_hosted_egress === report.allow_hosted_egress &&
+    ready.hosted_egress_active === report.hosted_egress_active &&
     ready.policy_hash_schema_version === report.policy_hash_schema_version &&
     ready.policy_hash === report.policy_hash &&
     ready.base_ruleset_hash === report.base_ruleset_hash &&
@@ -2319,6 +2355,7 @@ function summaryHeading(summaryState: { healthy: boolean; critical: boolean }): 
 function summaryHasWarnings(report: any, auditSummary: AuditSummary, dnsEvidence: any): boolean {
   return (
     report.status === "protected_host_block_degraded" ||
+    report.hosted_egress_active === true ||
     report.allow_github_artifacts === true ||
     report.network_verification_status !== "verified" ||
     (Array.isArray(report.critical_findings) && report.critical_findings.length > 0) ||
@@ -2526,6 +2563,9 @@ function controlsSummary(report: any): string[] {
     `| Outbound network | ${network} |`,
     `| Passwordless sudo | ${sudo} |`,
     `| Docker/container access | ${containers} |`,
+    ...(report.allow_hosted_egress === true
+      ? [`| Hosted egress compatibility | ⚠️ Reduced assurance (${report.hosted_egress_active ? "active" : "enabled but inactive"}) |`]
+      : []),
     ...(report.allow_github_artifacts === true
       ? ["| GitHub artifact uploads | ⚠️ Enabled; artifacts can send data outside the job |"]
       : []),
@@ -3230,6 +3270,7 @@ module.exports = {
   summaryLines,
   validateBundle,
   validatedActionRuntimeSnapshot,
+  validateHostedEgressRequest,
   validateInlineConfig,
   validateLauncherIntegrity,
   validateLauncherParent,

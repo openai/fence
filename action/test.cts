@@ -37,6 +37,7 @@ const {
   validateBundle,
   validatedActionRuntimeSnapshot,
   validateActionPathGuardMount,
+  validateHostedEgressRequest,
   validateInlineConfig,
   validateLauncherIntegrity,
   validateProtectedActionRuntime,
@@ -55,6 +56,7 @@ const {
   emitCapturedServiceDiagnostics,
   emitError,
   fenceErrorCodeFromJournal,
+  hostedListenerRecovered,
   launchResidentService,
   localControlDiagnosticFromJournal,
   lockdownCommandDiagnosticFromJournal,
@@ -100,6 +102,8 @@ const report = {
   status: "protected_host_block",
   mode: "block",
   allow_github_artifacts: false,
+  allow_hosted_egress: false,
+  hosted_egress_active: false,
   readiness_status: "ready",
   platform_profile_id: "github_hosted_workflow_bootstrap_v5",
   profile_realization_id: "github_hosted_workflow_bootstrap_dns_provenance_v5",
@@ -156,6 +160,7 @@ function dnsEvidenceFor(
     status: currentReport.status,
     mode: currentReport.mode,
     allow_github_artifacts: currentReport.allow_github_artifacts,
+    hosted_egress_active: currentReport.hosted_egress_active,
     platform_profile_id: currentReport.platform_profile_id,
     profile_realization_id: currentReport.profile_realization_id,
     protection_available: currentReport.protection_available,
@@ -214,6 +219,8 @@ function readinessFor(currentReport: any): Record<string, unknown> {
     status: currentReport.readiness_status,
     mode: currentReport.mode,
     allow_github_artifacts: currentReport.allow_github_artifacts,
+    allow_hosted_egress: currentReport.allow_hosted_egress,
+    hosted_egress_active: currentReport.hosted_egress_active,
     platform_profile_id: currentReport.platform_profile_id,
     profile_realization_id: currentReport.profile_realization_id,
     policy_hash_schema_version: currentReport.policy_hash_schema_version,
@@ -222,9 +229,7 @@ function readinessFor(currentReport: any): Record<string, unknown> {
     ruleset_hash: currentReport.ruleset_hash,
     protection_available: currentReport.protection_available,
     resident_health: currentReport.resident_health,
-    limitations: currentReport.allow_github_artifacts
-      ? [...githubArtifactCompatibilityLimitations]
-      : [],
+    limitations: currentReport.limitations ?? [],
   };
 }
 
@@ -320,11 +325,13 @@ test("validates explicit and zero-input inline configurations", () => {
     invocationId: "fence-12345-2",
     raw: defaultConfig,
     usingDefault: true,
+    allowHostedEgress: false,
   });
   assert.deepEqual(validateInlineConfig("", { GITHUB_RUN_ID: "12345", GITHUB_RUN_ATTEMPT: "2" }, "audit"), {
     invocationId: "fence-12345-2",
     raw: '{"schema_version":1,"mode":"audit","invocation_id":"fence-12345-2","allowlist":[]}',
     usingDefault: true,
+    allowHostedEgress: false,
   });
   assert.equal(
     defaultInlineConfig({ GITHUB_RUN_ID: "12345", GITHUB_RUN_ATTEMPT: "2" }, "block"),
@@ -505,6 +512,32 @@ test("validates explicit and zero-input inline configurations", () => {
     () => validateInlineConfig(JSON.stringify({ invocation_id: "x", padding: "x".repeat(256 * 1024) })),
     /256 KiB/,
   );
+});
+
+test("hosted egress requires an explicit boolean in block and audit", () => {
+  const environment = { GITHUB_RUN_ID: "123", GITHUB_RUN_ATTEMPT: "1" };
+  for (const mode of ["block", "audit"]) {
+    const native = nativeInputsFromEnvironment({ INPUT_MODE: mode, INPUT_ALLOW_HOSTED_EGRESS: "true" });
+    const optedIn = validateInlineConfig("", environment, native);
+    assert.equal(optedIn.allowHostedEgress, true);
+    assert.equal(JSON.parse(optedIn.raw).allow_hosted_egress, true);
+    assert.equal(validateInlineConfig(optedIn.raw).allowHostedEgress, true);
+    assert.equal(defaultInlineConfig(environment, { mode, allowHostedEgress: "false" }),
+      defaultInlineConfig(environment, { mode }));
+    for (const value of ["true", "false"]) {
+      assert.throws(() => validateInlineConfig(optedIn.raw, environment, { allowHostedEgress: value }),
+        /allow_hosted_egress input cannot be combined/);
+    }
+    for (const value of ["yes", "1", true]) {
+      assert.throws(() => defaultInlineConfig(environment, { mode, allowHostedEgress: value }),
+        /allow_hosted_egress input must be/);
+    }
+    for (const value of ["true", 1, null]) {
+      assert.throws(() => validateInlineConfig(JSON.stringify({
+        ...JSON.parse(optedIn.raw), allow_hosted_egress: value,
+      })), /allow_hosted_egress must be a boolean/);
+    }
+  }
 });
 
 test("requires an explicit block-mode opt-in for bounded GitHub artifact uploads", () => {
@@ -1277,6 +1310,8 @@ test("setup explains recognized failures without guessing at missing or unrelate
     schema_version: 1, command: "run", status: "error", error: { code, message: "private_fixture_value\n::error::injected" },
   });
   const cases = [
+    [failure("hosted_egress_guard_unverified"), /the hosted service directory guards could not be verified \(hosted_egress_guard_unverified\)/],
+    [failure("hosted_egress_unverified"), /the hosted networking service pair could not be verified \(hosted_egress_unverified\)/],
     [failure("trusted_executable_unavailable"), /required host commands could not be verified \(trusted_executable_unavailable\)/],
     [failure("dns_proxy_bind_failed"), /a required DNS listener could not start \(dns_proxy_bind_failed\)/],
     [JSON.stringify({ fence_resolver_layout: { reason: "private_fixture_value\n::error::injected" } }) + "\n" +
@@ -1648,6 +1683,108 @@ test("startup socket ownership details require a recognized check and compatible
     { status: "unstable" }, { unavailable_inputs: ["proc", "socket_ownership"] }, { bounds_exceeded: ["total_fds"] },
   ]) {
     assert.equal(localControlDiagnosticFromJournal(line({ ...otherScan, ...context })), localControlDiagnosticFromJournal(line(otherScan)));
+  }
+});
+
+test("startup ownership reports only the first fixed hosted reason with a valid phase", () => {
+  const scan = { status: "unavailable", attempts: 1, unavailable_inputs: ["socket_ownership"], bounds_exceeded: [] };
+  const line = (ownership_detail: string[], fields = {}) => JSON.stringify({
+    fence_local_control: { ...scan, startup_check: "initial_inventory", ownership_detail, ...fields },
+  });
+  const summary = "status=unavailable; attempts=1; unavailable=socket_ownership; bounds=none";
+  const reasons = [
+    "hosted_absence_unverified", "hosted_pair_appeared", "hosted_pair_unverified", "hosted_pair_missing",
+    "hosted_service_changed", "hosted_directory_guard_unverified", "hosted_listener_missing",
+    "hosted_listener_duplicate", "hosted_listener_changed", "hosted_listener_unverified",
+  ];
+  for (const reason of reasons) {
+    for (const details of [[reason], ["observed_ownership_incomplete", reason]]) {
+      assert.equal(localControlDiagnosticFromJournal(line(details, { path: "private_fixture_value" })),
+        summary + "; startup_check=initial_inventory; ownership_detail=" + details.join(","));
+    }
+  }
+  const exhausted = { attempts: LOCAL_CONTROL_SCAN_ATTEMPTS };
+  const last = summary.replace("attempts=1", `attempts=${LOCAL_CONTROL_SCAN_ATTEMPTS}`);
+  const timeout = ["hosted_listener_timeout"];
+  const original = last + "; startup_check=initial_inventory; ownership_detail=hosted_listener_timeout";
+  const after = (value: unknown) => ({ ...exhausted, hosted_listener_after_timeout: value });
+  for (const result of ["late_verified", "late_unconfirmed", "still_absent", "changed", "unverified"]) {
+    assert.equal(localControlDiagnosticFromJournal(line(timeout, after(result))),
+      original + "; hosted_listener_after_timeout=" + result);
+  }
+  for (const invalid of [null, false, ["late_verified"], {}, "late_verified\n::error::private_fixture_value", "unknown"]) {
+    assert.equal(localControlDiagnosticFromJournal(line(timeout, after(invalid))), original);
+  }
+  const extra = after("late_verified");
+  for (const reason of [...reasons, "hosted_listener_late"]) {
+    assert.equal(localControlDiagnosticFromJournal(line([reason], extra)),
+      localControlDiagnosticFromJournal(line([reason], exhausted)));
+  }
+  assert.equal(localControlDiagnosticFromJournal(line(timeout, { ...extra, attempts: 1 })), summary);
+  assert.equal(localControlDiagnosticFromJournal(line(timeout, { ...extra, startup_check: "final_readiness" })), last);
+  assert.equal(localControlDiagnosticFromJournal(line(timeout, extra)
+    .replace('"hosted_listener_after_timeout"', '"hosted_listener_after_timeout":"changed","hosted_listener_after_timeout"')), last);
+  for (const reason of ["hosted_listener_timeout", "hosted_listener_late"]) {
+    assert.equal(localControlDiagnosticFromJournal(line([reason], exhausted)),
+      last + "; startup_check=initial_inventory; ownership_detail=" + reason);
+    assert.equal(localControlDiagnosticFromJournal(line([reason])), summary);
+    assert.equal(localControlDiagnosticFromJournal(line([reason], { ...exhausted, startup_check: "final_readiness" })), last);
+    assert.equal(localControlDiagnosticFromJournal(line([reason, "observed_ownership_incomplete"], exhausted)), last);
+  }
+  for (const bad of [
+    line([reasons[0], reasons[1]]), line([reasons[0], reasons[0]]),
+    line(["hosted_unknown"]), line(["hosted_listener_missing\n::error::injected"]),
+    line([reasons[0]], { startup_check: undefined }), line([reasons[0]], { startup_check: "unknown" }),
+    line([reasons[0]]).replace('"ownership_detail"', '"ownership_detail":[],"ownership_detail"'),
+  ]) {
+    assert.equal(localControlDiagnosticFromJournal(bad), summary);
+  }
+});
+
+test("listener recovery is diagnostic only and requires the active Azure pair", () => {
+  const report = { cloud: "azure", allow_hosted_egress: true, hosted_egress_active: true, hosted_listener_retried: true };
+  assert.equal(hostedListenerRecovered(report), true);
+  for (const change of [
+    { cloud: "aws" }, { allow_hosted_egress: false }, { hosted_egress_active: false },
+    { hosted_listener_retried: false }, { hosted_listener_retried: undefined }, { hosted_listener_retried: "private_fixture_value" },
+  ]) assert.equal(hostedListenerRecovered({ ...report, ...change }), false);
+});
+
+test("startup TCP mismatch requires a complete, compatible tuple from the rejected scan", () => {
+  const ownership_detail = ["observed_ownership_incomplete", "identity_not_reviewed", "tcp_socket_check_failed", "executable_unverified"];
+  const scan = {
+    status: "unavailable", attempts: 1, unavailable_inputs: ["socket_ownership"], bounds_exceeded: [],
+    startup_check: "initial_inventory", ownership_detail,
+  };
+  const line = (tcp_mismatch?: unknown, fields = {}) =>
+    JSON.stringify({ fence_local_control: { ...scan, ...fields, tcp_mismatch } });
+  const summary = localControlDiagnosticFromJournal(line());
+  const valid = ["ssh", "manager", "manager_identity"];
+  for (const tuple of [
+    valid, ["unknown", "unknown", "unknown"], ["loopback", "other", "unreviewed_executable"],
+    ...["ssh", "ssh_session", "cloud_agent", "container", "runner_provisioner", "service_addon", "system_service", "other"]
+      .map((owner) => ["other", owner, "unreviewed_executable"]),
+    ...["manager", "ssh", "system_service"].flatMap((owner) =>
+      ["not_direct", "package_unavailable", "package_unsafe", "file_mismatch"].map((reason) => ["ssh", owner, reason])),
+  ]) {
+    assert.equal(localControlDiagnosticFromJournal(line(tuple)), `${summary}; tcp_mismatch=${tuple.join("/")}`);
+  }
+  for (const invalid of [
+    null, {}, valid.join("/"), [valid], valid.slice(1), [...valid, "extra"], [["ssh"], "manager", "manager_identity"],
+    ["unknown", "ssh", "not_direct"], ["ssh", "unknown", "unknown"], ["other", "ssh", "manager_identity"],
+    ["ssh", "manager", "unreviewed_executable"], ["ssh", "cloud_agent", "package_unsafe"],
+    ["loopback", "runner_provisioner", "file_mismatch"], ["loopback", "service_addon", "manager_identity"],
+    ...valid.map((_, i) => valid.with(i, "private_fixture_value\n::error::injected")),
+  ]) {
+    assert.equal(localControlDiagnosticFromJournal(line(invalid)), summary);
+  }
+  const duplicate = line(valid).replace('"tcp_mismatch"', '"tcp_mismatch":null,"tcp_mismatch"');
+  assert.equal(localControlDiagnosticFromJournal(duplicate), summary);
+  for (const fields of [
+    { startup_check: "invalid" }, { unavailable_inputs: ["proc"] }, { bounds_exceeded: ["total_fds"] },
+    ...ownership_detail.map((_, i) => ({ ownership_detail: ownership_detail.filter((_, j) => i !== j) })),
+  ]) {
+    assert.equal(localControlDiagnosticFromJournal(line(valid, fields)), localControlDiagnosticFromJournal(line(undefined, fields)));
   }
 });
 
@@ -2710,6 +2847,8 @@ test("validates stable runtime evidence", () => {
     status: "ready",
     mode: report.mode,
     allow_github_artifacts: false,
+    allow_hosted_egress: false,
+    hosted_egress_active: false,
     platform_profile_id: "github_hosted_workflow_bootstrap_v5",
     profile_realization_id: "github_hosted_workflow_bootstrap_dns_provenance_v5",
     policy_hash_schema_version: report.policy_hash_schema_version,
@@ -2725,6 +2864,8 @@ test("validates stable runtime evidence", () => {
     status: "ready",
     mode: report.mode,
     allow_github_artifacts: false,
+    allow_hosted_egress: false,
+    hosted_egress_active: false,
     platform_profile_id: "github_hosted_workflow_bootstrap_v5",
     profile_realization_id: "github_hosted_workflow_bootstrap_dns_provenance_v5",
     policy_hash_schema_version: report.policy_hash_schema_version,
@@ -2964,6 +3105,94 @@ test("validates bounded GitHub artifact authorizations against the opted-in poli
     }), artifactReport),
     /bounded runner provenance/,
   );
+});
+
+test("hosted egress requires consistent intent, cloud, activity and disclosure", () => {
+  const limitation = "hosted_egress_compatibility_reduces_assurance";
+  for (const baseline of [report, auditReport]) {
+    validateHostedEgressRequest(baseline, "false");
+    assert.throws(() => validateHostedEgressRequest(baseline, "true"), /requested configuration/);
+    const enabled = { ...baseline, allow_hosted_egress: true, limitations: [limitation] };
+    const active = { ...enabled, hosted_egress_active: true, protection_available: false };
+    validateDnsEvidence(dnsEvidenceFor(active), active);
+    assert.equal(parsedStructuredNetworkReport(active, dnsEvidenceFor(active)).result, "warning");
+    assert.match(summaryLines(active, dnsEvidenceFor(active))[0], /🟡/);
+    assert.throws(() => validateDnsCloud(dnsEvidenceFor(enabled), active), /DNS hosted egress evidence/);
+    assert.throws(() => validateReport({ ...active, protection_available: true }), /mode and control status/);
+    for (const candidate of [enabled, active, { ...enabled, cloud: "aws" }]) {
+      validateReport(candidate);
+      validateHostedEgressRequest(candidate, "true");
+      validateReady(readinessFor(candidate), candidate);
+      assert.match(summaryLines(candidate).join("\n"), /Hosted egress compatibility.*Reduced assurance/);
+      for (const state of [undefined, "false", "TRUE"]) {
+        assert.throws(() => validateHostedEgressRequest(candidate, state), /requested configuration/);
+      }
+    }
+    for (const invalid of [
+      { ...baseline, hosted_egress_active: true },
+      { ...baseline, limitations: [limitation] },
+      { ...active, cloud: "aws" },
+      { ...active, limitations: [] },
+      { ...active, limitations: [limitation, limitation] },
+      ...[undefined, "true", null].flatMap((value) => [
+        { ...active, allow_hosted_egress: value },
+        { ...active, hosted_egress_active: value },
+      ]),
+    ]) {
+      assert.throws(() => validateReport(invalid), /hosted egress evidence/);
+      assert.throws(() => validateReady(readinessFor(invalid), active), /hosted egress evidence/);
+    }
+    for (const phase of ["setup", "post"]) {
+      assert.throws(() => validateReady(readinessFor(enabled), active, phase), /readiness identity/);
+      assert.throws(() => validateReady(readinessFor(baseline), enabled, phase), /readiness identity/);
+    }
+  }
+});
+
+test("opted-in audit requires DNS evidence even when the pair was absent", (t: any) => {
+  t.mock.method(fs, "existsSync", () => false);
+  const paths = runtimePaths("action-test");
+  for (const active of [false, true]) {
+    const audit = {
+      ...auditReport,
+      allow_hosted_egress: true,
+      hosted_egress_active: active,
+      limitations: ["hosted_egress_compatibility_reduces_assurance"],
+    };
+    const output = captureStdout(() => assert.throws(
+      () => verifyFinalEvidence(audit, paths), /hosted egress DNS evidence is missing/,
+    ));
+    assert.doesNotMatch(output, /Fence evidence verified|FENCE_REPORT_JSON/);
+  }
+});
+
+test("post warns about hosted egress and rejects a change during settlement", (t: any) => {
+  const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "fence-hosted-egress-"));
+  const paths = { ...runtimePaths("action-test"), ready: path.join(temporary, "ready.json") };
+  const previousSummary = process.env.GITHUB_STEP_SUMMARY;
+  delete process.env.GITHUB_STEP_SUMMARY;
+  try {
+    const optedIn = {
+      ...report,
+      allow_hosted_egress: true,
+      limitations: ["hosted_egress_compatibility_reduces_assurance"],
+      counters: { total_violations: 0, sampled_violations: 0 },
+    };
+    writeRootOwnedTestReadiness(t, paths.ready, optedIn);
+    const output = captureStdout(() => publishPostEvidence(optedIn, dnsEvidenceFor(optedIn), paths));
+    assert.match(output, /::warning::Fence hosted egress compatibility is enabled with reduced assurance/);
+    for (const next of [report, { ...optedIn, hosted_egress_active: true, protection_available: false }]) {
+      assert.throws(() => settleResidentReport(paths.report, paths.unit, optedIn, {
+        now: () => 0n,
+        pause: () => {},
+        read: () => next,
+        verifyService: () => {},
+      }), /identity changed/);
+    }
+  } finally {
+    if (previousSummary !== undefined) process.env.GITHUB_STEP_SUMMARY = previousSummary;
+    fs.rmSync(temporary, { recursive: true, force: true });
+  }
 });
 
 test("fails closed when GitHub artifact policy and resident evidence disagree", () => {

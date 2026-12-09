@@ -155,6 +155,7 @@ mod tests {
             ubuntu26: None,
             manager_helper: OnceLock::new(),
             manager_files: OnceLock::new(),
+            hosted_egress: OnceLock::new(),
             socket_failure: OnceLock::new(),
         };
         assert!(set.manager_pin_command().is_err());
@@ -209,6 +210,7 @@ mod tests {
             ubuntu26: Some(Layout(Vec::new())),
             manager_helper: OnceLock::new(),
             manager_files: OnceLock::new(),
+            hosted_egress: OnceLock::new(),
             socket_failure: OnceLock::new(),
         };
         let probe = || {

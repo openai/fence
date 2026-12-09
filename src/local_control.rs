@@ -20,7 +20,10 @@ use std::sync::LazyLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod hosted_pair;
 mod manager_binding;
+mod tcp_mismatch;
+use tcp_mismatch::{Mismatch as TcpMismatch, Reason as ExecutableFailure};
 
 pub const MAX_PROCESSES: usize = 2_048;
 pub const MAX_FILE_DESCRIPTORS_PER_PROCESS: usize = 2_048;
@@ -330,6 +333,8 @@ pub struct LocalControlObservation {
     pub snapshot: LocalControlSnapshot,
     #[serde(skip)]
     socket_probe_failure: Option<SocketProbeFailure>,
+    #[serde(skip)]
+    tcp_mismatch: Option<TcpMismatch>,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
@@ -380,6 +385,18 @@ enum OwnershipDetail {
     ExecutableUnverified,
     CgroupUnverified,
     RetryInventoryMismatch,
+    HostedAbsenceUnverified,
+    HostedPairAppeared,
+    HostedPairUnverified,
+    HostedPairMissing,
+    HostedServiceChanged,
+    HostedDirectoryGuardUnverified,
+    HostedListenerMissing,
+    HostedListenerTimeout,
+    HostedListenerLate,
+    HostedListenerUnverified,
+    HostedListenerDuplicate,
+    HostedListenerChanged,
 }
 
 impl LocalControlObservation {
@@ -487,14 +504,14 @@ impl PinnedCurrentFenceOwner {
     pub fn capture(proc_root: &Path) -> Result<Self, LocalControlVerificationError> {
         let pid = std::process::id();
         let process_root = proc_root.join(pid.to_string());
-        let before = observe_process(&process_root, false, 0).map_err(|_| {
+        let (before, _) = observe_process(&process_root, false, 0).map_err(|_| {
             verification_error(
                 LocalControlVerificationErrorKind::Unavailable,
                 "local_control_current_process_unavailable",
                 "current Fence process identity could not be pinned",
             )
         })?;
-        let after = observe_process(&process_root, false, 0).map_err(|_| {
+        let (after, _) = observe_process(&process_root, false, 0).map_err(|_| {
             verification_error(
                 LocalControlVerificationErrorKind::Unavailable,
                 "local_control_current_process_unavailable",
@@ -1505,6 +1522,10 @@ struct ExcludedUnixListener {
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 struct PrivateSnapshot {
+    // Checked separately against the first binding for each hosted role.
+    hosted_sockets: HostedBindings,
+    // Evidence only. Excluded from the stability key and the public inventory.
+    tcp_mismatch: Option<TcpMismatch>,
     ubuntu26: bool,
     acpi_unreachable: bool,
     manager_unreachable: bool,
@@ -1549,6 +1570,8 @@ impl PrivateSnapshot {
 
     fn unavailable(reason: UnavailableReason) -> Self {
         Self {
+            hosted_sockets: [None, None],
+            tcp_mismatch: None,
             ubuntu26: false,
             acpi_unreachable: false,
             manager_unreachable: false,
@@ -1567,6 +1590,7 @@ impl PrivateSnapshot {
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 struct ParsedTcpListener {
+    cookie: u64,
     inode: u64,
     socket_uid: u32,
     family: InternetAddressFamily,
@@ -1597,6 +1621,306 @@ enum AcquisitionError {
     TooLarge,
 }
 
+type HostedBindings = [Option<ParsedTcpListener>; 2];
+
+// This is a separate, explicitly reduced-assurance observation. Never add
+// these services to the trusted executable list or start either executable.
+pub(crate) struct HostedEgress {
+    pair: Option<hosted_pair::HostedPair>,
+    guards: std::sync::Mutex<Vec<hosted_pair::Guard>>,
+    committed: std::sync::OnceLock<()>,
+    proxy: std::sync::OnceLock<ParsedTcpListener>,
+    resolver: std::sync::OnceLock<Option<ParsedTcpListener>>,
+    // Evidence only. Never consulted when matching or deciding to retry.
+    listener_retried: std::sync::OnceLock<()>,
+    drift: std::sync::OnceLock<()>,
+    // Diagnostic only. The drift latch and live checks decide verification.
+    first_failure: std::sync::OnceLock<OwnershipDetail>,
+}
+
+impl std::fmt::Debug for HostedEgress {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HostedEgress")
+    }
+}
+
+impl HostedEgress {
+    pub(crate) fn capture(tools: &TrustedExecutableSet) -> Result<(), ()> {
+        let pair = hosted_pair::HostedPair::capture(tools, None)?;
+        tools
+            .hosted_egress
+            .set(Self {
+                pair,
+                guards: Default::default(),
+                committed: Default::default(),
+                proxy: Default::default(),
+                resolver: Default::default(),
+                listener_retried: Default::default(),
+                drift: std::sync::OnceLock::new(),
+                first_failure: Default::default(),
+            })
+            .map_err(|_| ())
+    }
+
+    pub(crate) fn install_guards(&self, tools: &TrustedExecutableSet) -> Result<(), ()> {
+        if let Some(pair) = &self.pair {
+            let mut guards = self.guards.lock().map_err(|_| ())?;
+            pair.install_guards(tools, &mut guards)?;
+        }
+        self.verify(tools).then_some(()).ok_or(())
+    }
+
+    pub(crate) fn commit_no_restore(&self) {
+        let _ = self.committed.set(());
+    }
+
+    pub(crate) fn rollback_if_provisional(&self, tools: &TrustedExecutableSet) -> Result<(), ()> {
+        if self.committed.get().is_some() {
+            return Ok(());
+        }
+        let _ = self.drift.set(());
+        let mut guards = self.guards.lock().map_err(|_| ())?;
+        let mut result = Ok(());
+        for guard in guards.iter_mut().rev() {
+            if guard.rollback(tools).is_err() {
+                result = Err(());
+            }
+        }
+        result
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        self.pair.is_some()
+    }
+
+    fn verify(&self, tools: &TrustedExecutableSet) -> bool {
+        if self.drift.get().is_some() {
+            return false;
+        }
+        let result = self.recheck_pins(tools, None);
+        if let Err(reason) = result {
+            self.reject_binding(reason);
+        }
+        result.is_ok()
+    }
+
+    fn recheck_pins(
+        &self,
+        tools: &TrustedExecutableSet,
+        deadline: Option<Instant>,
+    ) -> Result<(), OwnershipDetail> {
+        let capture = || hosted_pair::HostedPair::capture(tools, deadline);
+        match &self.pair {
+            Some(pair) => self
+                .guards
+                .lock()
+                .map_err(|_| OwnershipDetail::HostedDirectoryGuardUnverified)
+                .and_then(|guards| pair.recheck(&guards, capture)),
+            None => hosted_pair::HostedPair::recheck_absence(capture()),
+        }
+    }
+
+    fn reject_binding(&self, reason: OwnershipDetail) {
+        let _ = self.drift.set(());
+        let _ = self.first_failure.set(reason);
+    }
+
+    pub(crate) fn listener_retried(&self) -> bool {
+        self.listener_retried.get().is_some()
+    }
+
+    fn observe_bindings(&self, [proxy, resolver]: &HostedBindings) -> HostedBinding {
+        // Pin the optional resolver (including absence) even while the proxy starts.
+        if self.drift.get().is_some() {
+            return HostedBinding::Rejected;
+        }
+        if matches!((proxy, resolver), (Some(a), Some(b)) if a.cookie == b.cookie) {
+            self.reject_binding(OwnershipDetail::HostedListenerDuplicate);
+        } else if self.resolver.get_or_init(|| resolver.clone()) != resolver {
+            self.reject_binding(OwnershipDetail::HostedListenerChanged);
+        } else if let Some(proxy) = proxy {
+            if self.proxy.get_or_init(|| proxy.clone()) == proxy {
+                return HostedBinding::Verified;
+            }
+            self.reject_binding(OwnershipDetail::HostedListenerChanged);
+        } else if self.proxy.get().is_some() {
+            self.reject_binding(OwnershipDetail::HostedListenerMissing);
+        } else {
+            return HostedBinding::Pending;
+        }
+        HostedBinding::Rejected
+    }
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum HostedBinding {
+    Pending,
+    Verified,
+    Rejected,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum HostedAfterTimeout {
+    LateVerified,
+    LateUnconfirmed,
+    StillAbsent,
+    Changed,
+    Unverified,
+}
+
+// Evidence only, after the original timeout is irrevocable. Never pass these
+// samples through observe_bindings or install a new pin on the failed guard.
+fn hosted_after_timeout(
+    guard: &HostedEgress,
+    expected: &LocalControlSnapshot,
+    deadline: Instant,
+    mut capture: impl FnMut() -> PrivateSnapshot,
+    recheck: impl FnOnce() -> Result<(), OwnershipDetail>,
+    sleep: impl Fn(Duration),
+) -> HostedAfterTimeout {
+    use HostedAfterTimeout::*;
+    let Some(resolver) = guard.resolver.get() else {
+        return Unverified;
+    };
+    if guard.first_failure.get() != Some(&OwnershipDetail::HostedListenerTimeout)
+        || guard.drift.get().is_none()
+        || guard.committed.get().is_some()
+        || guard.proxy.get().is_some()
+    {
+        return Unverified;
+    }
+    let delay = Duration::from_secs(2);
+    let interval = Duration::from_millis(STABILITY_INTERVAL_MILLISECONDS);
+    let mut sample = |wait| {
+        if Instant::now() + wait >= deadline {
+            return None;
+        }
+        sleep(wait);
+        (Instant::now() < deadline).then(&mut capture)
+    };
+    let Some(first) = sample(delay) else {
+        return Unverified;
+    };
+    let Some(second) = sample(interval) else {
+        return Unverified;
+    };
+    if Instant::now() >= deadline
+        || first.security_relevant_stability_key() != second.security_relevant_stability_key()
+    {
+        return Unverified;
+    }
+    let [a, dns_a] = &first.hosted_sockets;
+    let [b, dns_b] = &second.hosted_sockets;
+    let ordinary = public_snapshot(second.clone());
+    if ordinary.scan_status != ScanStatus::WithinBounds
+        || !reviewed_inventory_subset(expected, &ordinary, Owners::Required)
+        || [a, b]
+            .iter()
+            .any(|proxy| matches!((proxy, resolver), (Some(p), Some(r)) if p.cookie == r.cookie))
+    {
+        return Unverified;
+    }
+    let pins = recheck();
+    if Instant::now() >= deadline {
+        return Unverified;
+    }
+    match pins {
+        Err(OwnershipDetail::HostedServiceChanged | OwnershipDetail::HostedPairMissing) => Changed,
+        Err(_) => Unverified,
+        Ok(()) if dns_a != resolver || dns_b != resolver => Changed,
+        Ok(()) => match (a, b) {
+            (None, None) => StillAbsent,
+            (None, Some(_)) => LateUnconfirmed,
+            (Some(x), Some(y)) if x == y => LateVerified,
+            _ => Changed,
+        },
+    }
+}
+
+struct HostedScan<'a> {
+    guard: &'a HostedEgress,
+    recheck: &'a dyn Fn() -> bool,
+}
+
+impl HostedScan<'_> {
+    fn check_pair(
+        &self,
+        first: &PrivateSnapshot,
+        second: &PrivateSnapshot,
+        retry: MissingOwnerRetry<'_>,
+        attempt: u32,
+    ) -> HostedBinding {
+        use HostedBinding::*;
+        let a = self.guard.observe_bindings(&first.hosted_sockets);
+        let b = self.guard.observe_bindings(&second.hosted_sockets);
+        match (a, b) {
+            (Verified, Verified) => return Verified,
+            (Rejected, _) | (_, Rejected) => return Rejected,
+            _ => {}
+        }
+
+        // Only a never-seen proxy may be pending. Both ordinary inventories
+        // must already match and pass the caller's full owner checks.
+        let reviewed = match retry {
+            MissingOwnerRetry::Reviewed(expected)
+                if self.guard.committed.get().is_none()
+                    && first.security_relevant_stability_key()
+                        == second.security_relevant_stability_key() =>
+            {
+                let snapshot = public_snapshot(second.clone());
+                snapshot.scan_status == ScanStatus::WithinBounds
+                    && reviewed_inventory_subset(expected, &snapshot, Owners::Required)
+            }
+            _ => false,
+        };
+        if !reviewed {
+            self.guard
+                .reject_binding(OwnershipDetail::HostedListenerUnverified);
+        } else if !(self.recheck)() {
+            // Preserve the first failure from the live service and guard recheck.
+            self.guard
+                .reject_binding(OwnershipDetail::HostedPairUnverified);
+        } else if attempt == STABILITY_ATTEMPTS {
+            self.guard.reject_binding(if b == Pending {
+                OwnershipDetail::HostedListenerTimeout
+            } else {
+                OwnershipDetail::HostedListenerLate
+            });
+        } else {
+            // Never count a mixed pair as stable, even if the second sample matched.
+            let _ = self.guard.listener_retried.set(());
+            return Pending;
+        }
+        Rejected
+    }
+}
+
+fn hosted_socket(
+    row: &ParsedTcpListener,
+    owners: &[PrivateOwner],
+    enumeration_complete: bool,
+    role: impl FnOnce(&ProcessPin, &PrivateOwnerKey) -> Option<usize>,
+) -> Option<usize> {
+    let [owner] = owners else { return None };
+    if !enumeration_complete
+        || owner.process_pins.len() != 1
+        || owner.key.uid != 0
+        || owner.key.canonical_executable != UNREVIEWED_EXECUTABLE_PATH
+        || row.socket_uid != 0
+        || row.bind_class != BindClass::Loopback
+        || matches!(row.cookie, 0 | u64::MAX)
+        || row.port == 0
+    {
+        return None;
+    }
+    match role(owner.process_pins.first()?, &owner.key)? {
+        0 if row.port != 53 => Some(0),
+        1 if row.port == 53 => Some(1),
+        _ => None,
+    }
+}
+
 pub(crate) fn observe_local_control_inventory(
     proc_root: &Path,
     socket_access: &dyn UnixSocketAccess,
@@ -1606,20 +1930,50 @@ pub(crate) fn observe_local_control_inventory(
     startup_check: Option<StartupCheck>,
 ) -> LocalControlObservation {
     let ubuntu26 = tools.uses_ubuntu26_layout();
+    let hosted = tools.hosted_egress.get().filter(|guard| guard.active());
+    let recheck = || hosted.is_some_and(|guard| guard.verify(tools));
+    let deadline = Instant::now() + OBSERVATION_TIMEOUT;
+    let capture = |limit: Option<Instant>| {
+        collect_private_snapshot(
+            proc_root,
+            socket_access,
+            current_fence,
+            ubuntu26,
+            hosted,
+            |family, end| read_tcp_listeners(family, limit.map_or(end, |limit| limit.min(end))),
+        )
+    };
     let mut observed = observe_local_control_with(
-        || {
-            collect_private_snapshot(
-                proc_root,
-                socket_access,
-                current_fence,
-                ubuntu26,
-                read_tcp_listeners,
-            )
-        },
+        || capture(None),
         || thread::sleep(Duration::from_millis(STABILITY_INTERVAL_MILLISECONDS)),
         retry,
         socket_access,
+        hosted.map(|guard| HostedScan {
+            guard,
+            recheck: &recheck,
+        }),
     );
+    let mut hosted_failure = None;
+    if let Some(guard) = tools.hosted_egress.get()
+        && !guard.verify(tools)
+    {
+        hosted_failure = guard.first_failure.get().copied();
+        if observed.stable {
+            observed.status = ObservationStatus::Unavailable;
+        }
+        observed.snapshot.scan_status = ScanStatus::Unavailable;
+        observed.snapshot.ownership_complete = false;
+        if !observed
+            .snapshot
+            .unavailable_inputs
+            .contains(&UnavailableReason::SocketOwnership)
+        {
+            observed
+                .snapshot
+                .unavailable_inputs
+                .push(UnavailableReason::SocketOwnership);
+        }
+    }
     if ubuntu26
         && verify_complete_local_control_observation(&observed).is_ok()
         && let Err(failure) = verify_manager_group(&mut observed.snapshot, tools, startup_check)
@@ -1643,7 +1997,29 @@ pub(crate) fn observe_local_control_inventory(
                 .push(UnavailableReason::SocketOwnership);
         }
     }
-    if let Some(diagnostic) = local_control_failure_diagnostic(&observed, retry, startup_check) {
+    if let Some(mut diagnostic) =
+        local_control_failure_diagnostic(&observed, retry, startup_check, hosted_failure)
+    {
+        if hosted_failure == Some(OwnershipDetail::HostedListenerTimeout)
+            && observed.attempts == STABILITY_ATTEMPTS
+            && matches!(
+                startup_check,
+                Some(StartupCheck::InitialInventory | StartupCheck::InitialHost)
+            )
+            && let MissingOwnerRetry::Reviewed(expected) = retry
+            && let Some(guard) = hosted
+        {
+            let outcome = hosted_after_timeout(
+                guard,
+                expected,
+                deadline,
+                || capture(Some(deadline)),
+                || guard.recheck_pins(tools, Some(deadline)),
+                thread::sleep,
+            );
+            diagnostic["fence_local_control"]["hosted_listener_after_timeout"] =
+                serde_json::json!(outcome);
+        }
         let _ = writeln!(std::io::stderr().lock(), "{diagnostic}");
     }
     observed
@@ -1878,6 +2254,7 @@ fn local_control_failure_diagnostic(
     observed: &LocalControlObservation,
     retry: MissingOwnerRetry<'_>,
     startup_check: Option<StartupCheck>,
+    hosted_failure: Option<OwnershipDetail>,
 ) -> Option<serde_json::Value> {
     if observed.status == ObservationStatus::Stable {
         return None;
@@ -1896,8 +2273,16 @@ fn local_control_failure_diagnostic(
             MissingOwnerRetry::Never
         };
         diagnostic["startup_check"] = serde_json::json!(check);
-        diagnostic["ownership_detail"] =
-            serde_json::json!(ownership_detail(snapshot, evaluated_retry));
+        let mut details = ownership_detail(snapshot, evaluated_retry);
+        details.extend(hosted_failure);
+        diagnostic["ownership_detail"] = serde_json::json!(details);
+        if let Some(mismatch) = observed.tcp_mismatch
+            && details.contains(&OwnershipDetail::TcpSocketCheckFailed)
+            && details.contains(&OwnershipDetail::ExecutableUnverified)
+            && details.contains(&OwnershipDetail::ObservedOwnershipIncomplete)
+        {
+            diagnostic["tcp_mismatch"] = serde_json::json!(mismatch);
+        }
     }
     Some(serde_json::json!({ "fence_local_control": diagnostic }))
 }
@@ -2030,6 +2415,7 @@ fn observe_local_control_with<C, S>(
     mut sleep: S,
     retry: MissingOwnerRetry<'_>,
     socket_access: &dyn UnixSocketAccess,
+    hosted: Option<HostedScan<'_>>,
 ) -> LocalControlObservation
 where
     C: FnMut() -> PrivateSnapshot,
@@ -2041,9 +2427,24 @@ where
         socket_access.reset_probe_failure();
         let first = capture();
         sleep();
-        let second = capture();
+        let mut second = capture();
+        let stable =
+            first.security_relevant_stability_key() == second.security_relevant_stability_key();
+        let binding = hosted
+            .as_ref()
+            .map(|scan| scan.check_pair(&first, &second, retry, attempt));
+        if binding == Some(HostedBinding::Pending) {
+            continue;
+        }
+        let rejected = binding == Some(HostedBinding::Rejected);
+        if rejected {
+            second
+                .unavailable_inputs
+                .insert(UnavailableReason::SocketOwnership);
+        }
         last = second.clone();
-        if first.security_relevant_stability_key() == second.security_relevant_stability_key() {
+        if stable || rejected {
+            let tcp_mismatch = TcpMismatch::reconcile(first.tcp_mismatch, second.tcp_mismatch);
             let snapshot = public_snapshot(second);
             let status = match snapshot.scan_status {
                 ScanStatus::WithinBounds => ObservationStatus::Stable,
@@ -2051,7 +2452,8 @@ where
                 ScanStatus::Unavailable => ObservationStatus::Unavailable,
             };
             // Resample, never accept, an incomplete pair. Keep the original scan budget.
-            if status == ObservationStatus::Unavailable
+            if !rejected
+                && status == ObservationStatus::Unavailable
                 && attempt < STABILITY_ATTEMPTS
                 && snapshot.bounds_exceeded.is_empty()
                 && snapshot.malformed_row_count == 0
@@ -2064,12 +2466,17 @@ where
                 continue;
             }
             return LocalControlObservation {
-                status,
-                stable: true,
+                status: if stable {
+                    status
+                } else {
+                    ObservationStatus::Unstable
+                },
+                stable,
                 attempts: attempt,
                 interval_milliseconds: STABILITY_INTERVAL_MILLISECONDS,
                 limits: LocalControlLimits::reviewed(),
                 snapshot,
+                tcp_mismatch,
                 socket_probe_failure: socket_access.first_probe_failure(),
             };
         }
@@ -2081,6 +2488,7 @@ where
         interval_milliseconds: STABILITY_INTERVAL_MILLISECONDS,
         limits: LocalControlLimits::reviewed(),
         snapshot: public_snapshot(last),
+        tcp_mismatch: None,
         socket_probe_failure: socket_access.first_probe_failure(),
     }
 }
@@ -2090,6 +2498,7 @@ fn collect_private_snapshot(
     socket_access: &dyn UnixSocketAccess,
     current_fence: &dyn CurrentFenceOwner,
     ubuntu26: bool,
+    hosted: Option<&HostedEgress>,
     tcp_listeners: impl Fn(
         InternetAddressFamily,
         Instant,
@@ -2331,6 +2740,8 @@ fn collect_private_snapshot(
     }
 
     let mut tcp_listeners = Vec::new();
+    let mut tcp_mismatch = None;
+    let mut hosted_sockets = [None, None];
     for row in all_tcp {
         let (owners, owners_truncated) = bounded_owners(&scan.owners, row.inode, &mut bounds);
         let has_root_owner = owners.iter().any(|owner| owner.key.uid == 0);
@@ -2353,6 +2764,23 @@ fn collect_private_snapshot(
         ) {
             continue;
         }
+        if let Some(pair) = hosted.and_then(|guard| guard.pair.as_ref())
+            && let Some(slot) =
+                hosted_socket(&row, &owners, owner_enumeration_complete, |pin, key| {
+                    pair.role(pin, &key.unified_cgroup, &key.executable_path_fingerprint)
+                })
+        {
+            if hosted_sockets[slot].replace(row).is_some() {
+                if let Some(guard) = hosted {
+                    guard.reject_binding(OwnershipDetail::HostedListenerDuplicate);
+                }
+                unavailable.insert(UnavailableReason::SocketOwnership);
+            }
+            continue;
+        }
+        if let Some(&rejection) = scan.rejected_executables.get(&row.inode) {
+            TcpMismatch::record(&mut tcp_mismatch, &row, rejection);
+        }
         tcp_listeners.push(PrivateTcpListener {
             socket_inode: row.inode,
             socket_uid: row.socket_uid,
@@ -2371,12 +2799,14 @@ fn collect_private_snapshot(
         bounds.insert(BoundReason::UnixListeners);
         unix_listeners.truncate(MAX_UNIX_LISTENERS);
     }
-    if tcp_listeners.len() > MAX_TCP_LISTENERS {
+    if tcp_listeners.len() + hosted_sockets.iter().flatten().count() > MAX_TCP_LISTENERS {
         bounds.insert(BoundReason::TcpListeners);
         tcp_listeners.truncate(MAX_TCP_LISTENERS);
     }
 
     PrivateSnapshot {
+        hosted_sockets,
+        tcp_mismatch,
         ubuntu26,
         acpi_unreachable,
         manager_unreachable: manager_unreachable.unwrap_or(false),
@@ -2494,6 +2924,7 @@ fn bounded_owners(
 
 #[derive(Default)]
 struct ProcessScan {
+    rejected_executables: BTreeMap<u64, tcp_mismatch::Rejection>,
     owners: BTreeMap<u64, BTreeMap<PrivateOwnerKey, PrivateOwner>>,
     unresolved_owner_inodes: BTreeSet<u64>,
     unresolved_root_inodes: BTreeSet<u64>,
@@ -2523,7 +2954,7 @@ fn scan_processes(
     process_entries.sort_by_key(|(pid, _)| *pid);
     let mut total_descriptors = 0_usize;
     'processes: for (pid, process_root) in process_entries {
-        let before = match observe_process(&process_root, ubuntu26, pid) {
+        let (before, before_rejection) = match observe_process(&process_root, ubuntu26, pid) {
             Ok(observation) => observation,
             Err(AcquisitionError::Missing) => continue,
             Err(_) => {
@@ -2588,7 +3019,7 @@ fn scan_processes(
             continue;
         }
 
-        let after = match observe_process(&process_root, ubuntu26, pid) {
+        let (after, after_rejection) = match observe_process(&process_root, ubuntu26, pid) {
             Ok(observation) => observation,
             Err(AcquisitionError::Missing) => {
                 mark_process_drift(
@@ -2640,17 +3071,33 @@ fn scan_processes(
         for inode in socket_inodes {
             let mut socket_key = key.clone();
             if let Some(&service) = shared_inodes.get(&inode) {
-                socket_key.canonical_executable = shared_owner_executable(
-                    service,
-                    &process_root,
-                    &pin,
-                    &key,
-                    packaged_service_identity,
-                )
-                .to_string();
+                socket_key.canonical_executable =
+                    shared_owner_executable(service, &process_root, &pin, &key, |path| {
+                        packaged_service_identity(path).ok()
+                    })
+                    .to_string();
             }
             let identity_complete =
                 cgroup_reviewed && socket_key.canonical_executable != UNREVIEWED_EXECUTABLE_PATH;
+            if socket_key.canonical_executable == UNREVIEWED_EXECUTABLE_PATH {
+                if !cgroup_reviewed {
+                    scan.unresolved_owner_inodes.insert(inode);
+                }
+                let rejection = match (before_rejection, after_rejection) {
+                    (Some(a), Some(b)) if a == b && cgroup_matches => {
+                        tcp_mismatch::with_unit(a, &socket_key.unified_cgroup)
+                    }
+                    _ => tcp_mismatch::UNKNOWN,
+                };
+                scan.rejected_executables
+                    .entry(inode)
+                    .and_modify(|prior| {
+                        if *prior != rejection {
+                            *prior = tcp_mismatch::UNKNOWN;
+                        }
+                    })
+                    .or_insert(rejection);
+            }
             let owner = scan
                 .owners
                 .entry(inode)
@@ -2781,7 +3228,7 @@ fn observe_process(
     process_root: &Path,
     ubuntu26: bool,
     pid: u32,
-) -> Result<ProcessObservation, AcquisitionError> {
+) -> Result<(ProcessObservation, Option<tcp_mismatch::Rejection>), AcquisitionError> {
     let process_metadata = fs::metadata(process_root).map_err(acquisition_io)?;
     let stat_contents = read_bounded(&process_root.join("stat"), MAX_PROCESS_FILE_BYTES)?;
     let start_time_ticks = parse_process_start_time(&stat_contents)?;
@@ -2793,6 +3240,7 @@ fn observe_process(
     let executable_target = fs::read_link(executable_link).map_err(acquisition_io)?;
     let executable_bytes = strip_deleted_suffix(executable_target.as_os_str().as_bytes());
     let mut canonical_executable = reviewed_executable(executable_bytes);
+    let mut reason = ExecutableFailure::UnreviewedExecutable;
     if ubuntu26 {
         let candidate = matches!(
             executable_bytes,
@@ -2806,28 +3254,56 @@ fn observe_process(
                 | b"/usr/sbin/sshd"
         );
         if candidate {
-            let direct = executable_target.as_os_str().as_bytes() == executable_bytes;
-            let is_manager = executable_bytes == b"/usr/lib/systemd/systemd";
-            canonical_executable = if direct
-                && (!is_manager || pid == 1)
-                && packaged_service_identity(&executable_target)
-                    == Some((executable_metadata.dev(), executable_metadata.ino()))
-            {
-                executable_target.to_string_lossy().into_owned()
-            } else {
-                UNREVIEWED_EXECUTABLE_PATH.to_owned()
+            let proof = verify_service_executable(
+                executable_target.as_os_str().as_bytes() == executable_bytes,
+                executable_bytes == b"/usr/lib/systemd/systemd" && pid != 1,
+                (executable_metadata.dev(), executable_metadata.ino()),
+                || packaged_service_identity(&executable_target),
+            );
+            canonical_executable = match proof {
+                Ok(()) => executable_target.to_string_lossy().into_owned(),
+                Err(failure) => {
+                    reason = failure;
+                    UNREVIEWED_EXECUTABLE_PATH.to_owned()
+                }
             };
         }
     }
-    Ok(ProcessObservation {
-        uid: process_metadata.uid(),
-        start_time_ticks,
-        executable_device: executable_metadata.dev(),
-        executable_inode: executable_metadata.ino(),
-        executable_basename: safe_basename(executable_bytes),
-        canonical_executable,
-        executable_path_fingerprint: domain_hash(b"fence-executable-path-v1\0", executable_bytes),
-    })
+    let rejection = (canonical_executable == UNREVIEWED_EXECUTABLE_PATH)
+        .then(|| tcp_mismatch::candidate(executable_bytes, reason));
+    Ok((
+        ProcessObservation {
+            uid: process_metadata.uid(),
+            start_time_ticks,
+            executable_device: executable_metadata.dev(),
+            executable_inode: executable_metadata.ino(),
+            executable_basename: safe_basename(executable_bytes),
+            canonical_executable,
+            executable_path_fingerprint: domain_hash(
+                b"fence-executable-path-v1\0",
+                executable_bytes,
+            ),
+        },
+        rejection,
+    ))
+}
+
+fn verify_service_executable(
+    direct: bool,
+    wrong_manager: bool,
+    running: (u64, u64),
+    package: impl FnOnce() -> Result<(u64, u64), ExecutableFailure>,
+) -> Result<(), ExecutableFailure> {
+    if !direct {
+        return Err(ExecutableFailure::NotDirect);
+    }
+    if wrong_manager {
+        return Err(ExecutableFailure::ManagerIdentity);
+    }
+    if package()? != running {
+        return Err(ExecutableFailure::FileMismatch);
+    }
+    Ok(())
 }
 
 // Classify holders of each reviewed socket independently. A daemon that also
@@ -2870,17 +3346,20 @@ fn shared_owner_executable(
 }
 
 // Read the identity only from a reviewed package file in Fence's host namespace.
-fn packaged_service_identity(path: &Path) -> Option<(u64, u64)> {
-    if !path.ancestors().skip(1).all(|ancestor| {
-        fs::symlink_metadata(ancestor).is_ok_and(|meta| {
-            meta.is_dir() && meta.uid() == 0 && meta.gid() == 0 && meta.mode() & 0o022 == 0
-        })
-    }) {
-        return None;
+fn packaged_service_identity(path: &Path) -> Result<(u64, u64), ExecutableFailure> {
+    let metadata =
+        |path: &Path| fs::symlink_metadata(path).map_err(|_| ExecutableFailure::PackageUnavailable);
+    for ancestor in path.ancestors().skip(1) {
+        let meta = metadata(ancestor)?;
+        if !meta.is_dir() || meta.uid() != 0 || meta.gid() != 0 || meta.mode() & 0o022 != 0 {
+            return Err(ExecutableFailure::PackageUnsafe);
+        }
     }
-    let meta = fs::symlink_metadata(path).ok()?;
-    (meta.is_file() && meta.uid() == 0 && meta.gid() == 0 && meta.mode() & 0o7777 == 0o755)
-        .then_some((meta.dev(), meta.ino()))
+    let meta = metadata(path)?;
+    if !meta.is_file() || meta.uid() != 0 || meta.gid() != 0 || meta.mode() & 0o7777 != 0o755 {
+        return Err(ExecutableFailure::PackageUnsafe);
+    }
+    Ok((meta.dev(), meta.ino()))
 }
 
 fn observe_cgroup(process_root: &Path) -> CgroupObservation {
@@ -3820,6 +4299,7 @@ fn parse_diag_listener(
         }
     };
     Ok(ParsedTcpListener {
+        cookie: u64::from_ne_bytes(msg[44..52].try_into().unwrap()),
         family,
         bind_class: if address.is_unspecified() {
             BindClass::Wildcard
@@ -4900,6 +5380,7 @@ mod tests {
             interval_milliseconds: 50,
             limits: LocalControlLimits::reviewed(),
             socket_probe_failure: None,
+            tcp_mismatch: None,
             snapshot: LocalControlSnapshot {
                 ubuntu26: false,
                 endpoint_pins: BTreeMap::new(),
@@ -4967,6 +5448,8 @@ mod tests {
 
     fn empty_private() -> PrivateSnapshot {
         PrivateSnapshot {
+            hosted_sockets: [None, None],
+            tcp_mismatch: None,
             ubuntu26: false,
             acpi_unreachable: false,
             manager_unreachable: false,
@@ -5008,6 +5491,486 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    fn hosted_proxy() -> ParsedTcpListener {
+        ParsedTcpListener {
+            cookie: 31,
+            inode: 42,
+            socket_uid: 0,
+            family: InternetAddressFamily::Ipv4,
+            bind_class: BindClass::Loopback,
+            port: 8080,
+        }
+    }
+
+    #[test]
+    fn hosted_socket_requires_complete_exclusive_ownership_and_matching_role() {
+        let proxy = hosted_proxy();
+        let owner = private_owner(0, false, &[47]);
+        let check =
+            |row: &ParsedTcpListener, owners: &[PrivateOwner], complete, role: Option<usize>| {
+                hosted_socket(row, owners, complete, |pin, _| {
+                    role.filter(|_| pin.pid == 47)
+                })
+            };
+        let owners = std::slice::from_ref(&owner);
+        assert_eq!(check(&proxy, owners, true, Some(0)), Some(0));
+        assert_eq!(check(&proxy, owners, true, None), None);
+        assert_eq!(check(&proxy, owners, true, Some(1)), None);
+        let resolver = ParsedTcpListener {
+            port: 53,
+            ..hosted_proxy()
+        };
+        assert_eq!(check(&resolver, owners, true, Some(1)), Some(1));
+        assert_eq!(check(&resolver, owners, true, Some(0)), None);
+        assert_eq!(check(&proxy, owners, false, Some(0)), None);
+        for invalid in [
+            vec![],
+            vec![owner.clone(), private_owner(0, true, &[1])],
+            vec![private_owner(0, false, &[47, 48])],
+            vec![private_owner(0, false, &[48])],
+            vec![private_owner(1, false, &[47])],
+            vec![private_owner(0, true, &[47])],
+        ] {
+            assert_eq!(check(&proxy, &invalid, true, Some(0)), None);
+        }
+        for changed in [
+            ParsedTcpListener {
+                socket_uid: 1,
+                ..hosted_proxy()
+            },
+            ParsedTcpListener {
+                bind_class: BindClass::Wildcard,
+                ..hosted_proxy()
+            },
+            ParsedTcpListener {
+                bind_class: BindClass::OtherLocal,
+                ..hosted_proxy()
+            },
+            ParsedTcpListener {
+                cookie: u64::MAX,
+                ..hosted_proxy()
+            },
+            ParsedTcpListener {
+                cookie: 0,
+                ..hosted_proxy()
+            },
+            ParsedTcpListener {
+                port: 0,
+                ..hosted_proxy()
+            },
+        ] {
+            assert_eq!(check(&changed, owners, true, Some(0)), None);
+        }
+    }
+
+    fn hosted_guard() -> HostedEgress {
+        HostedEgress {
+            pair: None,
+            guards: Default::default(),
+            committed: Default::default(),
+            proxy: Default::default(),
+            resolver: Default::default(),
+            listener_retried: Default::default(),
+            drift: Default::default(),
+            first_failure: Default::default(),
+        }
+    }
+
+    fn hosted_sample(proxy: bool, resolver: bool) -> PrivateSnapshot {
+        PrivateSnapshot {
+            ubuntu26: true,
+            hosted_sockets: [
+                proxy.then(hosted_proxy),
+                resolver.then(|| ParsedTcpListener {
+                    cookie: 13,
+                    inode: 46,
+                    port: 53,
+                    ..hosted_proxy()
+                }),
+            ],
+            ..empty_private()
+        }
+    }
+
+    fn observe_hosted(
+        guard: &HostedEgress,
+        samples: impl IntoIterator<Item = PrivateSnapshot>,
+        retry: MissingOwnerRetry<'_>,
+        recheck: &dyn Fn() -> bool,
+    ) -> LocalControlObservation {
+        let mut samples = samples.into_iter();
+        let observed = observe_local_control_with(
+            || samples.next().expect("unexpected resample"),
+            || {},
+            retry,
+            &TestSocketAccess::default(),
+            Some(HostedScan { guard, recheck }),
+        );
+        assert!(samples.next().is_none(), "unused hosted samples");
+        observed
+    }
+
+    #[test]
+    fn late_proxy_requires_an_entire_verified_pair_within_the_original_budget() {
+        let expected = public_snapshot(hosted_sample(true, true));
+        let retry = MissingOwnerRetry::Reviewed(&expected);
+        for resolver in [true, false] {
+            for missing in 0..=2 * STABILITY_ATTEMPTS {
+                let guard = hosted_guard();
+                let waited = missing.div_ceil(2);
+                let attempts = (waited + 1).min(STABILITY_ATTEMPTS);
+                let checks = std::cell::Cell::new(0);
+                let result = observe_hosted(
+                    &guard,
+                    (0..attempts * 2).map(|i| hosted_sample(i >= missing, resolver)),
+                    retry,
+                    &|| {
+                        checks.set(checks.get() + 1);
+                        true
+                    },
+                );
+                assert_eq!(result.attempts, attempts);
+                assert_eq!(checks.get(), waited);
+                assert_eq!(guard.listener_retried(), missing > 0);
+                if waited < STABILITY_ATTEMPTS {
+                    assert!(
+                        verify_reviewed_local_control_snapshot(&expected, &result, None).is_ok()
+                    );
+                    assert!(guard.first_failure.get().is_none());
+                    assert_eq!(guard.proxy.get(), Some(&hosted_proxy()));
+                } else {
+                    assert!(verify_complete_local_control_observation(&result).is_err());
+                    let reason = if missing == 2 * STABILITY_ATTEMPTS {
+                        OwnershipDetail::HostedListenerTimeout
+                    } else {
+                        OwnershipDetail::HostedListenerLate
+                    };
+                    assert_eq!(guard.first_failure.get(), Some(&reason));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn post_timeout_samples_can_explain_but_never_recover_a_failed_startup() {
+        use HostedAfterTimeout::*;
+        let expected = public_snapshot(hosted_sample(true, true));
+        for dns in [true, false] {
+            let guard = hosted_guard();
+            let observed = observe_hosted(
+                &guard,
+                (0..2 * STABILITY_ATTEMPTS).map(|_| hosted_sample(false, dns)),
+                MissingOwnerRetry::Reviewed(&expected),
+                &|| true,
+            );
+            let check = |a, b, pins| {
+                let mut samples = [a, b].into_iter();
+                let outcome = hosted_after_timeout(
+                    &guard,
+                    &expected,
+                    Instant::now() + OBSERVATION_TIMEOUT,
+                    || samples.next().expect("unexpected third sample"),
+                    || pins,
+                    |_| {},
+                );
+                assert!(samples.next().is_none());
+                assert!(guard.proxy.get().is_none());
+                assert_eq!(
+                    guard.resolver.get(),
+                    Some(&hosted_sample(false, dns).hosted_sockets[1])
+                );
+                assert_eq!(
+                    guard.first_failure.get(),
+                    Some(&OwnershipDetail::HostedListenerTimeout)
+                );
+                assert_eq!(
+                    guard.observe_bindings(&hosted_sample(true, dns).hosted_sockets),
+                    HostedBinding::Rejected
+                );
+                assert!(
+                    verify_reviewed_local_control_snapshot(&expected, &observed, None).is_err()
+                );
+                outcome
+            };
+            let absent = hosted_sample(false, dns);
+            let late = hosted_sample(true, dns);
+            for (a, b, outcome, label) in [
+                (false, false, StillAbsent, "still_absent"),
+                (false, true, LateUnconfirmed, "late_unconfirmed"),
+                (true, true, LateVerified, "late_verified"),
+                (true, false, Changed, "changed"),
+            ] {
+                let result = check(hosted_sample(a, dns), hosted_sample(b, dns), Ok(()));
+                assert_eq!(result, outcome);
+                assert_eq!(serde_json::json!(result), label);
+            }
+            let mut replacement = late.clone();
+            replacement.hosted_sockets[0].as_mut().unwrap().cookie += 1;
+            assert_eq!(check(late.clone(), replacement, Ok(())), Changed);
+            assert_eq!(check(absent, hosted_sample(false, !dns), Ok(())), Changed);
+            for (reason, outcome) in [
+                (OwnershipDetail::HostedServiceChanged, Changed),
+                (OwnershipDetail::HostedPairMissing, Changed),
+                (OwnershipDetail::HostedDirectoryGuardUnverified, Unverified),
+                (OwnershipDetail::HostedPairUnverified, Unverified),
+            ] {
+                assert_eq!(check(late.clone(), late.clone(), Err(reason)), outcome);
+            }
+            let mut malformed = late.clone();
+            malformed.malformed_row_count = 1;
+            let mut bounded = late.clone();
+            bounded.bounds_exceeded.insert(BoundReason::Processes);
+            for bad in [
+                malformed,
+                bounded,
+                owned_listeners(),
+                PrivateSnapshot::unavailable(UnavailableReason::SocketOwnership),
+            ] {
+                let result = check(bad.clone(), bad, Ok(()));
+                assert_eq!(result, Unverified);
+                assert_eq!(serde_json::json!(result), "unverified");
+            }
+            assert_eq!(check(late, owned_listeners(), Ok(())), Unverified);
+        }
+    }
+
+    #[test]
+    fn post_timeout_diagnostics_require_a_latched_timeout_and_remaining_time() {
+        let guard = hosted_guard();
+        let expected = public_snapshot(hosted_sample(true, false));
+        let no_work = |deadline| {
+            assert_eq!(
+                hosted_after_timeout(
+                    &guard,
+                    &expected,
+                    deadline,
+                    || panic!("unexpected sample"),
+                    || panic!("unexpected recheck"),
+                    |_| panic!("unexpected delay")
+                ),
+                HostedAfterTimeout::Unverified
+            );
+        };
+        guard.observe_bindings(&[None, None]);
+        no_work(Instant::now() + OBSERVATION_TIMEOUT);
+        guard.reject_binding(OwnershipDetail::HostedListenerTimeout);
+        no_work(Instant::now());
+        guard.commit_no_restore();
+        no_work(Instant::now() + OBSERVATION_TIMEOUT);
+    }
+
+    #[test]
+    fn pending_proxy_cannot_hide_an_incomplete_or_unreviewed_inventory() {
+        let expected = public_snapshot(hosted_sample(true, false));
+        let retry = MissingOwnerRetry::Reviewed(&expected);
+        let missing = hosted_sample(false, false);
+        let mut bounded = missing.clone();
+        bounded.bounds_exceeded.insert(BoundReason::Processes);
+        let mut malformed = missing.clone();
+        malformed.malformed_row_count = 1;
+        let mut partial = owned_listeners();
+        partial.tcp_listeners[0].ownership_complete = false;
+        let mut unknown = owned_listeners();
+        unknown.tcp_listeners[0].owners = vec![private_owner(0, false, &[2])];
+        for bad in [
+            bounded,
+            malformed,
+            partial,
+            unknown,
+            owned_listeners(),
+            without_tcp_owner(owned_listeners()),
+            PrivateSnapshot::unavailable(UnavailableReason::Ipv4Table),
+        ] {
+            for second in [bad.clone(), hosted_sample(true, false)] {
+                let guard = hosted_guard();
+                let result = observe_hosted(&guard, [bad.clone(), second], retry, &|| {
+                    panic!("unexpected recheck")
+                });
+                assert!(verify_complete_local_control_observation(&result).is_err());
+                assert!(!guard.listener_retried());
+                assert_eq!(
+                    guard.first_failure.get(),
+                    Some(&OwnershipDetail::HostedListenerUnverified)
+                );
+            }
+        }
+        for retry in [
+            MissingOwnerRetry::Never,
+            MissingOwnerRetry::Baseline(&expected),
+        ] {
+            let guard = hosted_guard();
+            let result =
+                observe_hosted(&guard, [missing.clone(), missing.clone()], retry, &|| false);
+            assert!(verify_complete_local_control_observation(&result).is_err());
+            assert!(!guard.listener_retried());
+        }
+    }
+
+    #[test]
+    fn waiting_for_proxy_never_rebases_the_resolver_or_ignores_failed_guards() {
+        let expected = public_snapshot(hosted_sample(true, true));
+        let retry = MissingOwnerRetry::Reviewed(&expected);
+        let mut replaced = hosted_sample(true, true);
+        replaced.hosted_sockets[1].as_mut().unwrap().cookie += 1;
+        for (a, b) in [
+            (hosted_sample(false, true), hosted_sample(true, false)),
+            (hosted_sample(false, false), hosted_sample(false, true)),
+            (hosted_sample(false, true), replaced),
+        ] {
+            let guard = hosted_guard();
+            let result = observe_hosted(&guard, [a, b], retry, &|| panic!("unexpected recheck"));
+            assert!(verify_complete_local_control_observation(&result).is_err());
+            assert_eq!(
+                guard.first_failure.get(),
+                Some(&OwnershipDetail::HostedListenerChanged)
+            );
+        }
+        let guard = hosted_guard();
+        let result = observe_hosted(
+            &guard,
+            [hosted_sample(false, true), hosted_sample(true, true)],
+            retry,
+            &|| {
+                guard.reject_binding(OwnershipDetail::HostedServiceChanged);
+                false
+            },
+        );
+        assert!(verify_complete_local_control_observation(&result).is_err());
+        assert_eq!(
+            guard.first_failure.get(),
+            Some(&OwnershipDetail::HostedServiceChanged)
+        );
+        assert!(!guard.listener_retried());
+    }
+
+    #[test]
+    fn proxy_loss_after_a_single_late_sighting_stops_the_scan() {
+        let guard = hosted_guard();
+        let expected = public_snapshot(hosted_sample(true, false));
+        let observed = observe_hosted(
+            &guard,
+            [false, true, false, true].map(|present| hosted_sample(present, false)),
+            MissingOwnerRetry::Reviewed(&expected),
+            &|| true,
+        );
+        assert!(verify_complete_local_control_observation(&observed).is_err());
+        assert_eq!(
+            guard.first_failure.get(),
+            Some(&OwnershipDetail::HostedListenerMissing)
+        );
+    }
+
+    #[test]
+    fn hosted_socket_pins_cannot_be_rebased_during_or_after_startup() {
+        use HostedBinding::*;
+        let initial = hosted_sample(true, false).hosted_sockets;
+        let duplicate = hosted_guard();
+        assert_eq!(
+            duplicate.observe_bindings(&[Some(hosted_proxy()), Some(hosted_proxy())]),
+            Rejected
+        );
+        assert_eq!(
+            duplicate.first_failure.get(),
+            Some(&OwnershipDetail::HostedListenerDuplicate)
+        );
+        for changed in [
+            [None, None],
+            hosted_sample(true, true).hosted_sockets,
+            [
+                Some(ParsedTcpListener {
+                    cookie: 14,
+                    ..hosted_proxy()
+                }),
+                None,
+            ],
+            [
+                Some(ParsedTcpListener {
+                    port: 8081,
+                    ..hosted_proxy()
+                }),
+                None,
+            ],
+            [
+                Some(ParsedTcpListener {
+                    inode: 67,
+                    ..hosted_proxy()
+                }),
+                None,
+            ],
+        ] {
+            let guard = hosted_guard();
+            assert_eq!(guard.observe_bindings(&initial), Verified);
+            assert_eq!(guard.observe_bindings(&initial), Verified);
+            let expected = if changed[0].is_none() {
+                OwnershipDetail::HostedListenerMissing
+            } else {
+                OwnershipDetail::HostedListenerChanged
+            };
+            assert_eq!(guard.observe_bindings(&changed), Rejected);
+            assert_eq!(guard.observe_bindings(&initial), Rejected);
+            assert_eq!(guard.first_failure.get(), Some(&expected));
+        }
+    }
+
+    #[test]
+    fn hosted_failure_explains_only_a_failed_startup_ownership_check() {
+        use OwnershipDetail::*;
+        let mut observed = accepted_observation();
+        let report = |obs: &LocalControlObservation, phase, detail| {
+            local_control_failure_diagnostic(obs, MissingOwnerRetry::Never, phase, Some(detail))
+        };
+        let phase = Some(StartupCheck::InitialInventory);
+        assert!(report(&observed, phase, HostedListenerMissing).is_none());
+        observed.status = ObservationStatus::Unavailable;
+        observed.snapshot.scan_status = ScanStatus::Unavailable;
+        observed.snapshot.ownership_complete = false;
+        observed.snapshot.unavailable_inputs = vec![UnavailableReason::SocketOwnership];
+        for (detail, label) in [
+            (HostedAbsenceUnverified, "hosted_absence_unverified"),
+            (HostedPairAppeared, "hosted_pair_appeared"),
+            (HostedPairUnverified, "hosted_pair_unverified"),
+            (HostedPairMissing, "hosted_pair_missing"),
+            (HostedServiceChanged, "hosted_service_changed"),
+            (
+                HostedDirectoryGuardUnverified,
+                "hosted_directory_guard_unverified",
+            ),
+            (HostedListenerMissing, "hosted_listener_missing"),
+            (HostedListenerTimeout, "hosted_listener_timeout"),
+            (HostedListenerLate, "hosted_listener_late"),
+            (HostedListenerUnverified, "hosted_listener_unverified"),
+            (HostedListenerDuplicate, "hosted_listener_duplicate"),
+            (HostedListenerChanged, "hosted_listener_changed"),
+        ] {
+            assert_eq!(
+                report(&observed, phase, detail).unwrap(),
+                serde_json::json!({
+                    "fence_local_control": {
+                        "status":"unavailable", "attempts":1, "unavailable_inputs":["socket_ownership"],
+                        "bounds_exceeded":[], "startup_check":"initial_inventory", "ownership_detail":[label],
+                    }
+                })
+            );
+            assert!(verify_complete_local_control_observation(&observed).is_err());
+        }
+        let resident = report(&observed, None, HostedListenerMissing).unwrap();
+        assert!(
+            resident["fence_local_control"]
+                .get("ownership_detail")
+                .is_none()
+        );
+        observed
+            .snapshot
+            .unavailable_inputs
+            .push(UnavailableReason::UnixReachability);
+        let other = report(&observed, phase, HostedListenerMissing).unwrap();
+        assert!(
+            other["fence_local_control"]
+                .get("ownership_detail")
+                .is_none()
+        );
     }
 
     fn snapd_sockets(ubuntu26: bool, daemon: Option<u32>) -> PrivateSnapshot {
@@ -5180,6 +6143,7 @@ mod tests {
                     &observed,
                     retry,
                     Some(StartupCheck::InitialInventory),
+                    None,
                 )
                 .unwrap()
                 .to_string();
@@ -5217,10 +6181,14 @@ mod tests {
                 states: BTreeMap::from([(acpi::PATH.as_bytes().to_vec(), access)]),
                 ..TestSocketAccess::default()
             };
-            let sample =
-                collect_private_snapshot(&root.0, &sockets, &NoCurrentFenceOwner, false, |_, _| {
-                    Ok(Vec::new())
-                });
+            let sample = collect_private_snapshot(
+                &root.0,
+                &sockets,
+                &NoCurrentFenceOwner,
+                false,
+                None,
+                |_, _| Ok(Vec::new()),
+            );
             let root_file = access == (FilesystemSocketAccess::Unreachable { owner_uid: 0 });
             assert_eq!(sample.acpi_unreachable, root_file);
             let snapshot = public_snapshot(sample);
@@ -6198,7 +7166,10 @@ mod tests {
             let socket = |fd| fs::metadata(format!("/proc/self/fd/{fd}")).unwrap();
             let expected = socket(listener.as_raw_fd());
             let rows = read_tcp_listeners(family, Instant::now() + Duration::from_secs(1)).unwrap();
+            let matched = rows.iter().find(|row| row.inode == expected.ino()).unwrap();
+            assert!(!matches!(matched.cookie, 0 | u64::MAX));
             assert!(rows.contains(&ParsedTcpListener {
+                cookie: matched.cookie,
                 inode: expected.ino(),
                 socket_uid: expected.uid(),
                 family,
@@ -6392,6 +7363,7 @@ mod tests {
             || {},
             retry,
             &TestSocketAccess::default(),
+            None,
         );
         assert!(samples.next().is_none(), "unused inventory retry samples");
         observed
@@ -6529,6 +7501,7 @@ mod tests {
                 &observed,
                 retry,
                 Some(StartupCheck::FinalReadiness),
+                None,
             )
             .unwrap();
             let diagnostic = &journal["fence_local_control"];
@@ -6558,9 +7531,13 @@ mod tests {
             .chain([mismatch.clone(), mismatch]);
         let observed = observe_samples_with(samples, retry);
         assert_eq!(observed.attempts, STABILITY_ATTEMPTS);
-        let journal =
-            local_control_failure_diagnostic(&observed, retry, Some(StartupCheck::FinalReadiness))
-                .unwrap();
+        let journal = local_control_failure_diagnostic(
+            &observed,
+            retry,
+            Some(StartupCheck::FinalReadiness),
+            None,
+        )
+        .unwrap();
         assert_eq!(
             journal["fence_local_control"]["ownership_detail"],
             serde_json::json!(["no_owner_observed"])
@@ -6586,6 +7563,7 @@ mod tests {
                     &observed,
                     retry,
                     Some(StartupCheck::SetupHost),
+                    None,
                 )
                 .unwrap();
                 assert!(
@@ -6711,7 +7689,7 @@ mod tests {
             assert_eq!(observed.attempts, failed_attempts + 1);
             verify_local_control_observation(&public_snapshot(empty_private()), &observed).unwrap();
             assert!(
-                local_control_failure_diagnostic(&observed, MissingOwnerRetry::Never, None)
+                local_control_failure_diagnostic(&observed, MissingOwnerRetry::Never, None, None)
                     .is_none()
             );
         }
@@ -6795,11 +7773,13 @@ mod tests {
             || {},
             MissingOwnerRetry::Never,
             &access,
+            None,
         );
         let journal = local_control_failure_diagnostic(
             &observed,
             MissingOwnerRetry::Never,
             Some(StartupCheck::FinalReadiness),
+            None,
         )
         .unwrap();
         let mut first = None;
@@ -6834,8 +7814,13 @@ mod tests {
                 "socket_probe_failure": "probe_timeout",
             }})
         );
-        let recovered =
-            observe_local_control_with(empty_private, || {}, MissingOwnerRetry::Never, &access);
+        let recovered = observe_local_control_with(
+            empty_private,
+            || {},
+            MissingOwnerRetry::Never,
+            &access,
+            None,
+        );
         assert!(recovered.socket_probe_failure.is_none());
         assert!(verify_complete_local_control_observation(&recovered).is_ok());
     }
@@ -6863,6 +7848,7 @@ mod tests {
             &observed,
             MissingOwnerRetry::Never,
             Some(StartupCheck::InitialInventory),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -6967,7 +7953,7 @@ mod tests {
         let observed = observe_samples_with([private.clone(), private], retry);
         assert_eq!(observed.attempts, 1);
         assert_eq!(
-            local_control_failure_diagnostic(&observed, retry, None).unwrap(),
+            local_control_failure_diagnostic(&observed, retry, None, None).unwrap(),
             serde_json::json!({
                 "fence_local_control": {
                     "status": "unavailable", "attempts": 1,
@@ -6979,7 +7965,8 @@ mod tests {
             local_control_failure_diagnostic(
                 &observed,
                 retry,
-                Some(StartupCheck::InitialInventory)
+                Some(StartupCheck::InitialInventory),
+                None
             )
             .unwrap(),
             serde_json::json!({"fence_local_control": {
@@ -7032,6 +8019,7 @@ mod tests {
             || sleeps.set(sleeps.get() + 1),
             MissingOwnerRetry::Never,
             &TestSocketAccess::default(),
+            None,
         );
         assert_eq!(observation.status, ObservationStatus::Stable);
         assert_eq!(observation.attempts, 1);
@@ -7134,6 +8122,7 @@ mod tests {
                 || {},
                 MissingOwnerRetry::Never,
                 &TestSocketAccess::default(),
+                None,
             );
             assert_eq!(observation.status, ObservationStatus::Unstable);
             assert!(!observation.stable);
@@ -7176,6 +8165,7 @@ mod tests {
             || {},
             MissingOwnerRetry::Never,
             &TestSocketAccess::default(),
+            None,
         );
         assert_eq!(observation.status, ObservationStatus::Stable);
         assert_eq!(
@@ -7248,10 +8238,14 @@ mod tests {
             )]),
             ..TestSocketAccess::default()
         };
-        let private =
-            collect_private_snapshot(&root.0, &access, &NoCurrentFenceOwner, false, |_, _| {
-                Ok(Vec::new())
-            });
+        let private = collect_private_snapshot(
+            &root.0,
+            &access,
+            &NoCurrentFenceOwner,
+            false,
+            None,
+            |_, _| Ok(Vec::new()),
+        );
         assert_eq!(private.unix_listeners.len(), 1);
         assert!(!private.unix_listeners[0].ownership_complete);
         let public = public_snapshot(private);
@@ -7308,6 +8302,108 @@ mod tests {
             &[],
             &EveryFenceProcess,
         ));
+    }
+
+    #[test]
+    fn service_proof_preserves_the_first_failure_and_requires_the_same_file() {
+        use ExecutableFailure::*;
+        let running = (7, 9);
+        for (direct, wrong_manager, package, result) in [
+            (false, true, Err(PackageUnsafe), Err(NotDirect)),
+            (true, true, Ok(running), Err(ManagerIdentity)),
+            (
+                true,
+                false,
+                Err(PackageUnavailable),
+                Err(PackageUnavailable),
+            ),
+            (true, false, Err(PackageUnsafe), Err(PackageUnsafe)),
+            (true, false, Ok((7, 10)), Err(FileMismatch)),
+            (true, false, Ok((8, 9)), Err(FileMismatch)),
+            (true, false, Ok(running), Ok(())),
+        ] {
+            assert_eq!(
+                verify_service_executable(direct, wrong_manager, running, || package),
+                result
+            );
+        }
+    }
+
+    #[test]
+    fn tcp_mismatch_stays_private_until_a_matching_startup_rejection() {
+        use std::os::unix::fs::symlink;
+        let root = TestRoot::new();
+        fs::write(
+            root.0.join("net/unix"),
+            "Num RefCount Protocol Flags Type St Inode Path\n",
+        )
+        .unwrap();
+        let process = root.0.join("42");
+        fs::create_dir_all(process.join("fd")).unwrap();
+        let executable = root.0.join("private-fixture");
+        fs::write(&executable, "").unwrap();
+        symlink(&executable, process.join("exe")).unwrap();
+        symlink("socket:[12345]", process.join("fd/3")).unwrap();
+        fs::write(
+            process.join("stat"),
+            format!("42 (fixture) S {}7", "0 ".repeat(18)),
+        )
+        .unwrap();
+        fs::write(process.join("cgroup"), "0::/system.slice/fixture.service\n").unwrap();
+        let sample = collect_private_snapshot(
+            &root.0,
+            &TestSocketAccess::default(),
+            &NoCurrentFenceOwner,
+            true,
+            None,
+            |family, _| {
+                Ok(if family == InternetAddressFamily::Ipv4 {
+                    vec![ParsedTcpListener {
+                        cookie: 33,
+                        inode: 12345,
+                        socket_uid: 0,
+                        family,
+                        bind_class: BindClass::Loopback,
+                        port: 22,
+                    }]
+                } else {
+                    Vec::new()
+                })
+            },
+        );
+        let baseline = public_snapshot(empty_private());
+        let retry = MissingOwnerRetry::Baseline(&baseline);
+        let observed = observe_samples_with([sample.clone(), sample.clone()], retry);
+        assert_eq!(observed.attempts, 1);
+        assert!(verify_local_control_observation(&baseline, &observed).is_err());
+        let report = |obs: &LocalControlObservation, check| {
+            local_control_failure_diagnostic(obs, retry, check, None).unwrap()["fence_local_control"]
+                .clone()
+        };
+        let startup = Some(StartupCheck::InitialInventory);
+        let diagnostic = report(&observed, startup);
+        assert_eq!(
+            diagnostic["tcp_mismatch"],
+            serde_json::json!(["loopback", "other", "unreviewed_executable"])
+        );
+        assert!(!diagnostic.to_string().contains("fixture"));
+        assert!(report(&observed, None).get("tcp_mismatch").is_none());
+        assert!(
+            serde_json::to_value(&observed)
+                .unwrap()
+                .get("tcp_mismatch")
+                .is_none()
+        );
+
+        let mut ambiguous = sample.clone();
+        ambiguous.tcp_mismatch = None;
+        let observed = observe_samples_with([sample, ambiguous], retry);
+        assert_eq!(observed.attempts, 1);
+        assert!(verify_complete_local_control_observation(&observed).is_err());
+        assert_eq!(
+            report(&observed, startup)["tcp_mismatch"],
+            serde_json::json!(["unknown", "unknown", "unknown"])
+        );
     }
 
     #[test]
@@ -7391,12 +8487,14 @@ mod tests {
                     &access,
                     &NoCurrentFenceOwner,
                     false,
+                    None,
                     |_, _| Ok(Vec::new()),
                 )
             },
             || {},
             MissingOwnerRetry::Never,
             &access,
+            None,
         );
         assert_eq!(observation.status, ObservationStatus::Unavailable);
         assert!(observation.stable);

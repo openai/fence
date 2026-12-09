@@ -202,6 +202,7 @@ function postEvidenceLine(report: any): string | undefined {
 }
 
 module.exports = {
+  HOSTED_EGRESS_WARNING: "Fence hosted egress compatibility is enabled with reduced assurance. When active, Fence trusts existing hosted networking services and cannot guarantee containment.",
   colorize,
   configLogDetails,
   debug,

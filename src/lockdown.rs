@@ -771,6 +771,9 @@ impl LockdownControl for SystemLockdownControl {
     }
 
     fn commit_no_restore(&mut self) {
+        if let Some(hosted) = self.executables.hosted_egress.get() {
+            hosted.commit_no_restore();
+        }
         commit_no_restore_state(&mut self.sudo_rollback);
     }
 
@@ -2274,7 +2277,7 @@ pub(crate) fn fixed_command(
     fixed_command_with_timeout(executables, executable, arguments, COMMAND_TIMEOUT)
 }
 
-fn fixed_command_with_timeout(
+pub(crate) fn fixed_command_with_timeout(
     executables: &TrustedExecutableSet,
     executable: TrustedExecutable,
     arguments: &[&str],
