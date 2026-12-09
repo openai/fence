@@ -18,6 +18,8 @@ script/lint
 script/build
 ```
 
+The privileged service checks in `src/local_control/hosted_pair.rs` require a live hosted system manager and root process inventory. Like `src/local_control.rs`, this file is excluded from the percentage gate in `script/test`. Its unit tests still run. Verify the opt-in on fresh Azure Ubuntu 26.04 block and audit runners and check the active flag in each job. An inactive pair only exercises the ordinary path.
+
 ## Update Dependencies
 
 Use the online refresh script for the input you are changing. Review the [tool locks](../.cargo/tooling), upstream sources, checksums and retained licenses before accepting new inputs. Never hand-edit vendored files or add network installers to builds or tests.

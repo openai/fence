@@ -28,6 +28,8 @@ Read the linked contract for the area you touch. Keep the following decisions ex
 - Require two complete, matching local-control snapshots. Preserve bounded acquisition and the startup-only exception for a missing owner. Never excuse an unexpected owner, malformed inventory or exceeded bound. Account for every TCP listener and prove Unix socket access under the runner's permissions. Batch only within one snapshot and preserve the shared deadline. Mode bits alone cannot establish access.
 - Before changing listener handling, read the [activation rules](docs/v0.md#reviewed-socket-activation), [manager proof](docs/v0.md#rebound-system-manager-listener) and [ACPI contract](docs/v0.md#optional-acpi-event-listener). Pin every required owner and backing file. A hidden name does not prove inaccessibility. Verify restrictions before excluding endpoints from the block baseline and preserve the original inventory in audit.
 
+Keep hosted egress compatibility opt-in and limited to the verified Azure Ubuntu 26.04 service pair. Pin the pair and its loopback TCP listeners privately through residency. Never execute either binary, change the services or use diagnostic labels to accept an owner. An active pair must report reduced assurance and no containment claim.
+
 ### DNS and firewall
 
 - Only the trusted service may [select a cloud](src/cloud.rs) from reviewed system identity. Bind it to the policy and recheck it throughout the job. Never infer it from a label, workflow input, nameserver or successful lookup. Adding a provider requires reviewed identity, resolver, service and metadata rules, negative tests and hosted evidence.

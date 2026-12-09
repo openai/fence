@@ -14,6 +14,8 @@ The main risks are how Fence starts its root-owned agent, translates DNS respons
 
 On Azure, block mode allows only root-owned host sockets to reach WireServer at `168.63.129.16` on TCP ports `80` and `32526`. Azure Instance Metadata Service at `169.254.169.254:80` remains available to host and forwarded traffic, including later workflow steps. On AWS, that IPv4 address serves EC2 instance metadata. Block mode reserves the IPv4 and IPv6 metadata addresses for denial, including established flows and overlapping allowances. There is no WireServer grant on AWS. Audit records violations and permits the traffic. Standard block depends on removing sudo and container access so workflows cannot gain root privileges. Audit and `unsafe_preserve` do not make that containment claim.
 
+With `allow_hosted_egress: true`, an Azure Ubuntu 26.04 job can trust the existing hosted proxy and DNS resolver as part of the initial runner. A match establishes continuity with startup. It cannot authenticate the binaries' publisher, exclude privileged changes between checks or prove the services cannot relay local traffic. Workflow-writable startup files are a residual risk even with passwordless sudo removed. An active pair invalidates the ordinary containment claim. Fence never launches either binary or grants the services an extra firewall allowance.
+
 ## Scope and assumptions
 
 Fence covers:

@@ -43,6 +43,12 @@ Fence verifies the hosting platform inside the trusted service. Block and audit 
 
 The local DNS listener can answer the runner's own short name with loopback so a local sudo check can run without search domains or an external lookup. This answer never creates a network grant.
 
+## Hosted Networking
+
+`allow_hosted_egress` is off by default. On Azure Ubuntu 26.04, it allows an existing hosted proxy and resolver to stay active together. Fence never starts, stops or reconfigures these services. Block still enforces the same firewall, sudo and container policy. Audit still observes traffic.
+
+The job user may be able to change files used by these privileged services. Fence checks for replacement throughout the job, but a change could take effect before the next check. Local services may also relay requests. If either risk is unacceptable, leave the option off. When the pair is active, Fence reports `hosted_egress_active=true` and `protection_available=false`.
+
 ## GitHub Artifacts
 
 `allow_github_artifacts: true` lets approved runner-owned processes reach a limited number of storage endpoints used by GitHub Actions over HTTPS. It is off by default.

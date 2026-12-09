@@ -86,6 +86,13 @@ Artifact uploads, GitHub Pages, and caches sometimes need access to storage endp
 
 When Fence needs to verify which process requested a storage endpoint, it asks the host resolver to retry over TCP. DNS clients that only support UDP can't resolve those names in block mode.
 
+## Hosted Networking
+
+Some Azure Ubuntu 26.04 jobs start with an extra proxy and DNS resolver. In block or audit, `allow_hosted_egress: true` lets Fence keep that pair running after verifying its identity. The default is off.
+
+> [!WARNING]
+> When the pair is active, Fence still checks network rules but cannot guarantee containment. Use this option only if you trust the [hosted services and their startup files](docs/security.md#hosted-networking).
+
 ## Docker 🐳
 
 Fence disables Docker by default. If your job needs containers, you can keep it available:

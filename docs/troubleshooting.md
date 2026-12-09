@@ -49,6 +49,8 @@ Either label can be `unverified` when the evidence is insufficient. These labels
 
 ### Incomplete socket inventory
 
+`hosted_egress_unverified` means Fence couldn't confirm the optional hosted service pair. A TCP rejection alone doesn't identify the pair. Check the [security tradeoff](security.md#hosted-networking) before opting in. A successful setup logs `hosted_egress_active=true` only when Fence actually recognized the pair.
+
 `local_control_inventory_unavailable` means Fence could not fully inspect local services and their socket owners. Fence retries read failures within a fixed limit. At startup, it can also retry if the only missing detail is who owns a known socket. It won't accept an unexpected owner or start with incomplete checks, even in audit mode. The setup error can include the scan status, attempt count, and fixed reason codes, without process names or paths. An allowlist change will not fix this error.
 
 If both `unix_reachability` and `socket_ownership` are unavailable, Fence couldn't verify runner access. That alone doesn't prove a timeout or an unexpected owner. Look for `socket_probe_failure` in the setup error or under `first_failed_local_control_scan` in the post hook.

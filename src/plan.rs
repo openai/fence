@@ -103,6 +103,7 @@ pub struct PlanData {
     pub platform_profile: PlatformProfilePlan,
     pub container_policy: Option<ContainerPolicy>,
     pub allow_github_artifacts: bool,
+    pub allow_hosted_egress: bool,
     pub requested_policy: Vec<NormalizedAllowance>,
     pub runtime_hostname_policy: RuntimeHostnamePolicy,
     pub runtime_static_policy: Vec<EffectiveAllowance>,
@@ -125,8 +126,10 @@ struct PolicyHashInput<'a> {
     policy_hash_schema_version: u32,
     mode: Mode,
     container_policy: Option<ContainerPolicy>,
-    #[serde(skip_serializing_if = "artifact_compatibility_disabled")]
+    #[serde(skip_serializing_if = "compatibility_disabled")]
     allow_github_artifacts: bool,
+    #[serde(skip_serializing_if = "compatibility_disabled")]
+    allow_hosted_egress: bool,
     platform_profile: &'a str,
     platform_profile_dns_mediated_compatibility: Option<DnsMediatedCompatibilityPlan>,
     allowlist: &'a [NormalizedAllowance],
@@ -279,11 +282,12 @@ fn build_plan_inner(
         build_dns_mediated_preview_for_cloud(config.mode, &effective_policy, cloud);
     let ruleset_hash = sha256_hex(network_enforcement_preview.ruleset.as_bytes());
     let assurance_status = assurance_status(config.mode, config.container_policy);
-    let limitations = limitations(
+    let mut limitations = limitations(
         assurance_status,
         runtime_hostname_policy.has_user_wildcards(),
         config.allow_github_artifacts,
     );
+    limitations.extend(hosted_egress_limitation(config.allow_hosted_egress));
     let invocation_id = config.invocation_id.clone();
     let duplicate_effective_rules_collapsed =
         expanded_rules_before_deduplication - effective_policy.len();
@@ -298,6 +302,7 @@ fn build_plan_inner(
         platform_profile,
         container_policy: config.container_policy,
         allow_github_artifacts: config.allow_github_artifacts,
+        allow_hosted_egress: config.allow_hosted_egress,
         requested_policy: config.requested_allowances,
         runtime_hostname_policy,
         runtime_static_policy,
@@ -464,6 +469,10 @@ fn assurance_status(mode: Mode, container_policy: Option<ContainerPolicy>) -> As
     }
 }
 
+pub(crate) fn hosted_egress_limitation(enabled: bool) -> Option<&'static str> {
+    enabled.then_some("hosted_egress_compatibility_reduces_assurance")
+}
+
 fn limitations(
     status: AssuranceStatus,
     has_user_wildcards: bool,
@@ -516,6 +525,7 @@ fn policy_hash(config: &NormalizedConfig, cloud: Cloud) -> String {
         mode: config.mode,
         container_policy: config.container_policy,
         allow_github_artifacts: config.allow_github_artifacts,
+        allow_hosted_egress: config.allow_hosted_egress,
         platform_profile: config.platform_profile.id(),
         platform_profile_dns_mediated_compatibility: Some(
             github_hosted_workflow_bootstrap_dns_mediation_plan_for_cloud(
@@ -531,7 +541,7 @@ fn policy_hash(config: &NormalizedConfig, cloud: Cloud) -> String {
     sha256_hex(&bytes)
 }
 
-fn artifact_compatibility_disabled(enabled: &bool) -> bool {
+fn compatibility_disabled(enabled: &bool) -> bool {
     !enabled
 }
 
@@ -673,6 +683,38 @@ mod tests {
                 "audit_observes_only_and_never_contains"
             ]
         );
+    }
+
+    #[test]
+    fn hosted_egress_binds_opt_in_without_changing_network_or_container_policy() {
+        for mode in [
+            r#""mode":"block""#,
+            r#""mode":"block","container_policy":"unsafe_preserve""#,
+            r#""mode":"audit""#,
+        ] {
+            let plan = |option: &str| {
+                build_activation_plan(parse(&format!(
+                    r#"{{"schema_version":1,{mode},"invocation_id":"hosted-egress","allowlist":[]{option}}}"#
+                )))
+                .unwrap()
+            };
+            let strict = plan("");
+            assert!(!strict.allow_hosted_egress);
+            assert_eq!(strict, plan(r#","allow_hosted_egress":false"#));
+            let enabled = plan(r#","allow_hosted_egress":true"#);
+            assert!(enabled.allow_hosted_egress);
+            assert_ne!(strict.policy_hash, enabled.policy_hash);
+            assert_eq!(strict.ruleset_hash, enabled.ruleset_hash);
+            assert_eq!(strict.container_policy, enabled.container_policy);
+            assert_eq!(strict.assurance_status, enabled.assurance_status);
+            assert_eq!(
+                strict.runtime_hostname_policy,
+                enabled.runtime_hostname_policy
+            );
+            let warning = "hosted_egress_compatibility_reduces_assurance";
+            assert!(!strict.limitations.contains(&warning));
+            assert!(enabled.limitations.contains(&warning));
+        }
     }
 
     #[test]

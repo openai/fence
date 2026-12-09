@@ -367,6 +367,7 @@ pub(crate) struct TrustedExecutableSet {
     ubuntu26: Option<ubuntu26::Layout>,
     manager_helper: OnceLock<PinnedExecutable>,
     pub(crate) manager_files: OnceLock<crate::local_control::ManagerFiles>,
+    pub(crate) hosted_egress: OnceLock<crate::local_control::HostedEgress>,
     // Diagnostic only. The first failure survives rollback and later resident scans.
     pub(crate) socket_failure: OnceLock<crate::local_control::SocketFailure>,
 }
@@ -430,6 +431,7 @@ impl TrustedExecutableSet {
             ubuntu26,
             manager_helper: OnceLock::new(),
             manager_files: OnceLock::new(),
+            hosted_egress: OnceLock::new(),
             socket_failure: OnceLock::new(),
         };
         set.verify_all()
@@ -495,6 +497,16 @@ impl TrustedExecutableSet {
             return Err(TrustedExecutableError::drift());
         }
         Ok(())
+    }
+
+    pub(crate) fn hosted_egress_active(&self) -> bool {
+        self.hosted_egress
+            .get()
+            .is_some_and(crate::local_control::HostedEgress::active)
+    }
+
+    pub(crate) fn reviewed_runner(&self) -> Result<(u32, u32), TrustedExecutableError> {
+        reviewed_runner_identity(&self.reviewed_passwd()?)
     }
 
     pub(crate) fn uses_ubuntu26_layout(&self) -> bool {
@@ -1298,6 +1310,7 @@ mod tests {
             ubuntu26: None,
             manager_helper: OnceLock::new(),
             manager_files: OnceLock::new(),
+            hosted_egress: OnceLock::new(),
             socket_failure: OnceLock::new(),
         };
 

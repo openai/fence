@@ -24,6 +24,7 @@ const {
   validateBundle,
   validatedActionRuntimeSnapshot,
   validateActionPathGuardMount,
+  validateHostedEgressRequest,
   validateInlineConfig,
   validateLauncherIntegrity,
   validateLauncherParent,
@@ -469,6 +470,9 @@ function reportedStartupFailure(output: string): { code: string; reason: string 
       reason = "the runner did not meet the required host security checks";
       detail = fingerprintFromJournal(output);
       break;
+    case "hosted_egress_unverified":
+      reason = "the hosted networking service pair could not be verified";
+      break;
     case "cloud_identity_unverified":
       reason = "the runner cloud could not be verified";
       break;
@@ -907,7 +911,10 @@ function appendState(name: string, value: string): void {
   fs.appendFileSync(state, `${name}=${value}\n`, { encoding: "utf8" });
 }
 
-function waitForReady(paths: { ready: string; report: string; dnsReport: string; unit: string }): any {
+function waitForReady(
+  paths: { ready: string; report: string; dnsReport: string; unit: string },
+  requestedHostedEgress: string,
+): any {
   const deadline = Date.now() + READY_TIMEOUT_MS;
   log.debugGroup("Fence debug: readiness", [
     `timeout_ms=${READY_TIMEOUT_MS}`,
@@ -922,8 +929,9 @@ function waitForReady(paths: { ready: string; report: string; dnsReport: string;
         true,
       );
       const ready = readReady(paths.ready);
+      validateHostedEgressRequest(report, requestedHostedEgress);
       validateReady(ready, report);
-      // DNS health can advance independently. Only the immutable cloud is needed here.
+      // DNS health can advance independently. Check the immutable host identity here.
       validateDnsCloud(readJsonBounded(paths.dnsReport, MAX_REPORT_BYTES, "Fence DNS report"), report);
       const service = capture("/usr/bin/systemctl", [
         "show",
@@ -973,6 +981,9 @@ function main(): void {
   for (const line of log.setupLines(manifest, details)) {
     log.info(line);
   }
+  if (config.allowHostedEgress) {
+    log.warning(log.HOSTED_EGRESS_WARNING);
+  }
   if (details.allowGithubArtifacts) {
     log.warning("Fence GitHub artifact compatibility is enabled; artifact uploads are an intentional data-egress channel");
   }
@@ -1008,14 +1019,18 @@ function main(): void {
   run("/usr/bin/sudo", ["/usr/bin/tee", paths.config], config.raw, true);
 
   appendState("invocation_id", config.invocationId);
+  appendState("allow_hosted_egress", String(config.allowHostedEgress));
   appendState("report_path", paths.report);
   appendState("dns_report_path", paths.dnsReport);
   appendState("ready_path", paths.ready);
   appendState("launcher_integrity_path", paths.launcherIntegrity);
   launchResidentService(paths);
-  const report = waitForReady(paths);
+  const report = waitForReady(paths, String(config.allowHostedEgress));
   readinessObserved = true;
   log.info(`Fence platform: cloud=${report.cloud}; dns_probe=pass`);
+  if (config.allowHostedEgress) {
+    log.info(`Fence hosted_egress_active=${report.hosted_egress_active}`);
+  }
   log.ready(report);
 }
 
