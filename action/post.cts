@@ -352,6 +352,8 @@ function verifyFinalEvidence(report: any, paths: PostEvidencePaths): void {
       );
     } else if (report.mode === "block") {
       throw new Error("Fence block-mode DNS evidence is missing");
+    } else if (report.allow_hosted_egress) {
+      throw new Error("Fence hosted egress DNS evidence is missing");
     }
     publishPostEvidence(report, dnsEvidence, paths);
   } catch (error) {

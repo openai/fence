@@ -2355,6 +2355,7 @@ function summaryHeading(summaryState: { healthy: boolean; critical: boolean }): 
 function summaryHasWarnings(report: any, auditSummary: AuditSummary, dnsEvidence: any): boolean {
   return (
     report.status === "protected_host_block_degraded" ||
+    report.hosted_egress_active === true ||
     report.allow_github_artifacts === true ||
     report.network_verification_status !== "verified" ||
     (Array.isArray(report.critical_findings) && report.critical_findings.length > 0) ||

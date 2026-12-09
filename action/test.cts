@@ -3049,6 +3049,8 @@ test("hosted egress requires consistent intent, cloud, activity and disclosure",
     const enabled = { ...baseline, allow_hosted_egress: true, limitations: [limitation] };
     const active = { ...enabled, hosted_egress_active: true, protection_available: false };
     validateDnsEvidence(dnsEvidenceFor(active), active);
+    assert.equal(parsedStructuredNetworkReport(active, dnsEvidenceFor(active)).result, "warning");
+    assert.match(summaryLines(active, dnsEvidenceFor(active))[0], /🟡/);
     assert.throws(() => validateDnsCloud(dnsEvidenceFor(enabled), active), /DNS hosted egress evidence/);
     assert.throws(() => validateReport({ ...active, protection_available: true }), /mode and control status/);
     for (const candidate of [enabled, active, { ...enabled, cloud: "aws" }]) {
@@ -3078,6 +3080,23 @@ test("hosted egress requires consistent intent, cloud, activity and disclosure",
       assert.throws(() => validateReady(readinessFor(enabled), active, phase), /readiness identity/);
       assert.throws(() => validateReady(readinessFor(baseline), enabled, phase), /readiness identity/);
     }
+  }
+});
+
+test("opted-in audit requires DNS evidence even when the pair was absent", (t: any) => {
+  t.mock.method(fs, "existsSync", () => false);
+  const paths = runtimePaths("action-test");
+  for (const active of [false, true]) {
+    const audit = {
+      ...auditReport,
+      allow_hosted_egress: true,
+      hosted_egress_active: active,
+      limitations: ["hosted_egress_compatibility_reduces_assurance"],
+    };
+    const output = captureStdout(() => assert.throws(
+      () => verifyFinalEvidence(audit, paths), /hosted egress DNS evidence is missing/,
+    ));
+    assert.doesNotMatch(output, /Fence evidence verified|FENCE_REPORT_JSON/);
   }
 });
 
