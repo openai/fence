@@ -48,7 +48,7 @@ jobs:
     steps:
       # Keep this first, with no inputs, just as a consumer would use the published pin.
       - name: activate released Fence as the first workflow step
-        uses: openai/fence@d1c866e8c3b6f05c26f76ba84d8a2e402d61ba81 # pin@v0.14.3
+        uses: openai/fence@6782d29c6b53c857e5a19ac0cc890169c4513bdf # pin@v0.15.0
 
       - name: check out repository under Fence
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pin@v7.0.1
@@ -99,7 +99,7 @@ jobs:
 
     steps:
       - name: activate released Fence as the first workflow step
-        uses: openai/fence@d1c866e8c3b6f05c26f76ba84d8a2e402d61ba81 # pin@v0.14.3
+        uses: openai/fence@6782d29c6b53c857e5a19ac0cc890169c4513bdf # pin@v0.15.0
         with:
           mode: audit
 
