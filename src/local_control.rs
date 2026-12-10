@@ -8498,36 +8498,29 @@ mod tests {
 
     #[test]
     fn only_possible_root_control_filesystem_sockets_require_a_probe() {
-        assert!(!filesystem_root_control_candidate(
-            false,
-            false,
-            FilesystemSocketIdentity::Present { owner_uid: 1_001 },
-        ));
-        assert!(!filesystem_root_control_candidate(
-            false,
-            false,
-            FilesystemSocketIdentity::Absent,
-        ));
-        assert!(filesystem_root_control_candidate(
-            true,
-            false,
-            FilesystemSocketIdentity::Present { owner_uid: 1_001 },
-        ));
-        assert!(filesystem_root_control_candidate(
-            false,
-            true,
-            FilesystemSocketIdentity::Present { owner_uid: 1_001 },
-        ));
-        assert!(filesystem_root_control_candidate(
-            false,
-            false,
-            FilesystemSocketIdentity::Present { owner_uid: 0 },
-        ));
-        assert!(filesystem_root_control_candidate(
-            false,
-            false,
-            FilesystemSocketIdentity::Unavailable,
-        ));
+        #[derive(Deserialize)]
+        struct Case {
+            file: String,
+            root_owner: bool,
+            unresolved_root: bool,
+            candidate: bool,
+        }
+        let cases: Vec<Case> =
+            serde_json::from_str(include_str!("../tests/fixtures/unix-socket-probes.json"))
+                .unwrap();
+        for case in cases {
+            let identity = match case.file.as_str() {
+                "root" => FilesystemSocketIdentity::Present { owner_uid: 0 },
+                "nonroot" => FilesystemSocketIdentity::Present { owner_uid: 1_001 },
+                "absent" => FilesystemSocketIdentity::Absent,
+                "unavailable" => FilesystemSocketIdentity::Unavailable,
+                _ => panic!("unexpected socket fixture"),
+            };
+            assert_eq!(
+                filesystem_root_control_candidate(case.root_owner, case.unresolved_root, identity),
+                case.candidate
+            );
+        }
     }
 
     #[test]

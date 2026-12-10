@@ -242,6 +242,7 @@ SOCKET_DAEMONS = {
     ACPID_SOCKET_NAME: (ACPID_EXECUTABLE, ACPID_CGROUP),
     UUIDD_SOCKET_NAME: UUIDD,
 }
+UBUNTU26_MANAGER_PATH = b"/run/systemd/io.systemd.Manager"
 UBUNTU26_ROOT_SERVICES = {
     SERVICE_RULES[name]["executable"]: SERVICE_RULES[name]["cgroup"] for name in ("logind", "sshd")
 }
@@ -1172,26 +1173,33 @@ def _read_tcp_listeners(family, deadline):
                 return rows
 
 
-def _filesystem_socket_state(raw_name, runner_access):
+def _filesystem_socket_identity(raw_name):
     if not raw_name.startswith(b"/"):
-        return "unknown", "unavailable"
+        return "unavailable"
     try:
         metadata = os.stat(raw_name, follow_symlinks=False)
     except FileNotFoundError:
-        return "unknown", "absent_unreachable"
+        return "absent"
     except (OSError, ValueError):
-        return "unknown", "unavailable"
+        return "unavailable"
     if not stat.S_ISSOCK(metadata.st_mode):
-        return "unknown", "not_socket"
-    owner_class = "root" if metadata.st_uid == 0 else "nonroot"
-    if runner_access is None:
-        return owner_class, "unavailable"
+        return "not_socket"
+    return "root" if metadata.st_uid == 0 else "nonroot"
+
+
+def _filesystem_socket_access(raw_name, identity, runner_access):
+    if identity == "absent":
+        return "absent_unreachable"
+    if identity == "not_socket":
+        return "not_socket"
+    if identity not in {"root", "nonroot"} or runner_access is None:
+        return "unavailable"
     accessible = runner_access(raw_name)
     if accessible is True:
-        return owner_class, "reachable"
+        return "reachable"
     if accessible is False:
-        return owner_class, "unreachable"
-    return owner_class, "unavailable"
+        return "unreachable"
+    return "unavailable"
 
 
 def _read_listener_tables(proc_root):
@@ -1258,6 +1266,7 @@ def _collect_snapshot(
     unresolved_unix_private = []
     unresolved_unix = 0
     inaccessible_root_filesystem = 0
+    filesystem_candidates = 0
     for row in unix_rows:
         row_owners, owners_truncated = _bounded_owners(
             owners, row["inode"], bounds
@@ -1303,44 +1312,33 @@ def _collect_snapshot(
         if row["name_kind"] == "unnamed":
             continue
 
-        file_owner_class, access_state = _filesystem_socket_state(
-            row["raw_name"], filesystem_socket_access
+        # Match the native agent's selection before probing as the runner.
+        identity = _filesystem_socket_identity(row["raw_name"])
+        retained = row["name_sha256"] == ACPID_SOCKET_NAME or (
+            ubuntu26 and row["raw_name"] == UBUNTU26_MANAGER_PATH
         )
-        root_identity = (
-            has_root_owner
-            or row["inode"] in unresolved_root_inodes
-            or file_owner_class == "root"
-        )
+        possible_root = has_root_owner or row["inode"] in unresolved_root_inodes
+        if not retained and not possible_root and identity in {"nonroot", "absent"}:
+            continue
+        if filesystem_candidates >= MAX_UNIX_LISTENERS:
+            bounds.add("unix_listeners")
+            continue
+        filesystem_candidates += 1
+
+        if retained and identity != "root":
+            access_state = "unavailable"
+        else:
+            access_state = _filesystem_socket_access(row["raw_name"], identity, filesystem_socket_access)
+        if access_state == "reachable":
+            unix_listeners.append(_reported_unix_listener(row, row_owners, ownership_complete))
+            continue
+        excluded = _excluded_unix_listener(row, row_owners, ownership_complete, access_state, True)
         if access_state in {"unreachable", "absent_unreachable"}:
-            unreachable_unix.append(
-                _excluded_unix_listener(
-                    row,
-                    row_owners,
-                    ownership_complete,
-                    access_state,
-                    root_identity,
-                )
-            )
-            if root_identity:
-                inaccessible_root_filesystem += 1
-            continue
-        if access_state != "reachable":
+            unreachable_unix.append(excluded)
+            inaccessible_root_filesystem += 1
+        else:
             unresolved_unix += 1
-            unresolved_unix_private.append(
-                _excluded_unix_listener(
-                    row,
-                    row_owners,
-                    ownership_complete,
-                    access_state,
-                    root_identity,
-                )
-            )
-            continue
-        if not root_identity:
-            continue
-        unix_listeners.append(
-            _reported_unix_listener(row, row_owners, ownership_complete)
-        )
+            unresolved_unix_private.append(excluded)
     unreachable_unix.sort(key=_excluded_unix_sort_key)
     unresolved_unix_private.sort(key=_excluded_unix_sort_key)
     _check_snapd_owner_pins(unix_listeners)
@@ -3436,7 +3434,7 @@ class HostObservationTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory, \
              mock.patch.object(helper, "_read_listener_tables", return_value=([row], [], 0, set(), set())), \
-             mock.patch.object(helper, "_filesystem_socket_state", return_value=("root", "reachable")), \
+             mock.patch.object(helper, "_filesystem_socket_identity", return_value="root"), \
              mock.patch.object(helper, "_process_observation", side_effect=lambda p: manager if p.name == "1" else daemon):
             root = pathlib.Path(directory)
             for pid, unit in (("1", "/init.scope"), ("72", "/system.slice/uuidd.service")):
@@ -3447,7 +3445,7 @@ class HostObservationTests(unittest.TestCase):
                 daemon["_socket_owner_executable"] = verified
                 for ubuntu26 in (False, True):
                     inventory = observe_local_control_inventory(
-                        sample=lambda: _collect_snapshot(root, ubuntu26=ubuntu26), sleeper=lambda _: None,
+                        sample=lambda: _collect_snapshot(root, lambda _: True, ubuntu26), sleeper=lambda _: None,
                     )
                     snapshot = validate_local_control_inventory(inventory, ubuntu26)["snapshot"]
                     self.assertEqual(inventory["status"], "stable" if verified else "unavailable")
@@ -3609,13 +3607,13 @@ class HostObservationTests(unittest.TestCase):
             (root / "72/fd/4").symlink_to("socket:[43]")
 
             with mock.patch.object(helper, "_read_listener_tables", return_value=([row], [], 0, set(), set())), \
-                 mock.patch.object(helper, "_filesystem_socket_state", return_value=("root", "reachable")):
+                 mock.patch.object(helper, "_filesystem_socket_identity", return_value="root"):
                 with mock.patch.object(helper, "_process_observation",
                                        side_effect=[manager, manager, coholder, FileNotFoundError()]):
-                    partial = _collect_snapshot(root)
+                    partial = _collect_snapshot(root, lambda _: True)
                 with mock.patch.object(helper, "_process_observation",
                                        side_effect=[manager, manager, FileNotFoundError()]):
-                    idle = _collect_snapshot(root)
+                    idle = _collect_snapshot(root, lambda _: True)
 
             real_scandir = os.scandir
 
@@ -3985,25 +3983,104 @@ os._exit(0 if started.exists() else 2)
         )
         kill.assert_called_once_with(123, signal.SIGKILL)
 
+    def _filesystem_inventory(self, paths, owners, file, access, *, possible_root=(), ubuntu26=False):
+        def metadata(path, *, follow_symlinks):
+            self.assertFalse(follow_symlinks)
+            if file == "absent":
+                raise FileNotFoundError
+            if file == "unavailable":
+                raise PermissionError
+            if file == "symlink":
+                return mock.Mock(st_mode=stat.S_IFLNK, st_uid=1001)
+            return mock.Mock(st_mode=stat.S_IFSOCK, st_uid={"root": 0, "nonroot": 1001}[file])
+
+        table = b"Num RefCount Protocol Flags Type St Inode Path\n" + b"".join(
+            b"0: 2 0 00010000 0001 01 %d %s\n" % (inode, path)
+            for inode, path in enumerate(paths, 1)
+        )
+        rows, malformed = parse_unix_table(table)
+        scan = (owners, set(possible_root), set(possible_root), [], set(), set(), 1, len(paths))
+        helper = os.sys.modules[__name__]
+        with mock.patch.object(helper, "_read_listener_tables", return_value=(rows, [], malformed, set(), set())), \
+             mock.patch.object(helper, "_scan_process_owners", return_value=scan), \
+             mock.patch.object(os, "stat", side_effect=metadata):
+            inventory = observe_local_control_inventory(
+                filesystem_socket_access=access, sleeper=lambda _: None, ubuntu26=ubuntu26
+            )
+        return validate_local_control_inventory(inventory, ubuntu26)
+
+    def test_unrelated_nonroot_sockets_do_not_consume_runner_probes(self):
+        unrelated = [f"/run/example-{n}.sock".encode() for n in range(MAX_UNIX_LISTENERS + 1)]
+        required = b"/run/required.sock"
+        user = self._private_owner(uid=1001, identity_complete=False)
+        owners = {i: {"user": user} for i in range(1, len(unrelated) + 1)}
+        owners[len(unrelated) + 1] = {"root": self._private_owner()}
+
+        for ubuntu26 in (False, True):
+            with self.subTest(ubuntu26=ubuntu26):
+                access = mock.Mock(side_effect=lambda path: True if path == required else None)
+                inventory = self._filesystem_inventory(
+                    [*unrelated, required], owners, "nonroot", access, ubuntu26=ubuntu26
+                )
+                self.assertEqual(inventory["status"], "stable")
+                self.assertEqual(access.call_args_list, [mock.call(required)] * 2)
+                self.assertEqual(len(inventory["snapshot"]["unix_listeners"]), 1)
+
+    def test_filesystem_socket_candidates_match_agent(self):
+        fixtures = pathlib.Path(__file__).resolve().parents[2] / "tests/fixtures/unix-socket-probes.json"
+        for case in json.loads(fixtures.read_text(encoding="utf-8")):
+            with self.subTest(**case):
+                owner = self._private_owner(uid=0 if case["root_owner"] else 1001)
+                access = mock.Mock(return_value=None)
+                inventory = self._filesystem_inventory(
+                    [b"/run/example.sock"], {1: {"holder": owner}}, case["file"], access,
+                    possible_root=(1,) if case["unresolved_root"] else (),
+                )
+                snapshot = inventory["snapshot"]
+                # A missing path needs no runner call. All other candidates must
+                # fail closed on unknown metadata or an inconclusive access check.
+                absent = case["file"] == "absent"
+                failed = case["candidate"] and not absent
+                self.assertEqual(inventory["status"], "unavailable" if failed else "stable")
+                self.assertEqual(snapshot["reachability_complete"], not failed)
+                self.assertEqual(snapshot["ownership_complete"], not failed)
+                self.assertEqual(
+                    snapshot["inaccessible_root_filesystem_listener_count"], int(case["candidate"] and absent)
+                )
+                self.assertEqual(access.called, case["candidate"] and case["file"] in {"root", "nonroot"})
+
+    def test_nonroot_symlink_is_not_a_socket(self):
+        access = mock.Mock(return_value=True)
+        inventory = self._filesystem_inventory(
+            [b"/run/example.sock"], {1: {"user": self._private_owner(uid=1001)}}, "symlink", access
+        )
+        self.assertEqual(inventory["status"], "unavailable")
+        access.assert_not_called()
+
+    def test_retained_sockets_require_root_owned_files(self):
+        for path in (os.fsencode(ACPID_SOCKET_PATH), b"/run/systemd/io.systemd.Manager"):
+            for file in ("absent", "nonroot"):
+                access = mock.Mock(return_value=False)
+                inventory = self._filesystem_inventory(
+                    [path], {1: {"user": self._private_owner(uid=1001)}}, file, access, ubuntu26=True
+                )
+                self.assertEqual(inventory["status"], "unavailable")
+                access.assert_not_called()
+
+    def test_inaccessible_filesystem_candidates_are_bounded_before_probing(self):
+        for extra in (0, 1):
+            paths = [f"/run/example-{n}.sock".encode() for n in range(MAX_UNIX_LISTENERS + extra)]
+            owners = {i: {"root": self._private_owner()} for i in range(1, len(paths) + 1)}
+            access = mock.Mock(return_value=False)
+            inventory = self._filesystem_inventory(paths, owners, "root", access)
+            self.assertEqual(inventory["status"], "bounds_exceeded" if extra else "stable")
+            self.assertEqual(inventory["snapshot"]["bounds_exceeded"], ["unix_listeners"] if extra else [])
+            self.assertEqual(access.call_count, 2 * MAX_UNIX_LISTENERS)
+
     def test_filesystem_socket_reachability_uses_runner_access(self):
         metadata = mock.Mock(st_mode=stat.S_IFSOCK | 0o660, st_uid=0)
-        with mock.patch.object(os, "stat", return_value=metadata):
-            self.assertEqual(
-                _filesystem_socket_state(
-                    b"/run/example.sock", lambda path: path == b"/run/example.sock"
-                ),
-                ("root", "reachable"),
-            )
-            self.assertEqual(
-                _filesystem_socket_state(b"/run/example.sock", lambda _: False),
-                ("root", "unreachable"),
-            )
-
-        with mock.patch.object(os, "stat", side_effect=FileNotFoundError("gone")):
-            self.assertEqual(
-                _filesystem_socket_state(b"/run/example.sock", lambda _: True),
-                ("unknown", "absent_unreachable"),
-            )
+        self.assertEqual(_filesystem_socket_access(b"/run/example.sock", "root", lambda _: False), "unreachable")
+        self.assertEqual(_filesystem_socket_access(b"/run/example.sock", "root", None), "unavailable")
 
         unix = (
             b"Num RefCount Protocol Flags Type St Inode Path\n"
