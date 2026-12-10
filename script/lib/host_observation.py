@@ -245,6 +245,7 @@ REVIEWED_EXECUTABLE_PATHS = frozenset(service["executable"] for service in COMMO
 # An activation daemon is only recognized on its own filesystem stream.
 SNAPD_EXECUTABLE = SERVICE_RULES["snapd"]["executable"]
 SNAPD_SOCKET_NAMES = frozenset(SERVICE_RULES["sockets"]["snapd"])
+ACPID_SOCKET_PATH = "/run/acpid.socket"
 ACPID_SOCKET_NAME = SERVICE_RULES["sockets"]["acpid"]
 ACPID_EXECUTABLE = SERVICE_RULES["acpid"]["executable"]
 ACPID_CGROUP = SERVICE_RULES["acpid"]["cgroup"]
@@ -3216,6 +3217,9 @@ class HostObservationTests(unittest.TestCase):
         self.assertNotIn("_process_pins", json.dumps(validate_local_control_inventory(inventory)))
 
     def test_acpi_requires_both_reviewed_owners_on_one_listener(self):
+        import socket_evidence
+
+        self.assertEqual(_unix_name(os.fsencode(socket_evidence.ACPID_SOCKET_PATH))[1], ACPID_SOCKET_NAME)
         manager = self._private_owner(pin=(1, 50, 1, 2))
         daemon = self._private_owner(
             pin=(72, 100, 1, 3), basename="acpid", executable=ACPID_EXECUTABLE,
