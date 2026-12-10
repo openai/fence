@@ -1,0 +1,9 @@
+[
+  {"file": "nonroot", "root_owner": false, "unresolved_root": false, "candidate": false},
+  {"file": "absent", "root_owner": false, "unresolved_root": false, "candidate": false},
+  {"file": "nonroot", "root_owner": true, "unresolved_root": false, "candidate": true},
+  {"file": "nonroot", "root_owner": false, "unresolved_root": true, "candidate": true},
+  {"file": "root", "root_owner": false, "unresolved_root": false, "candidate": true},
+  {"file": "absent", "root_owner": true, "unresolved_root": false, "candidate": true},
+  {"file": "unavailable", "root_owner": false, "unresolved_root": false, "candidate": true}
+]
