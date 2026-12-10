@@ -737,15 +737,7 @@ impl LockdownControl for SystemLockdownControl {
             .map_err(|_| unsupported_fingerprint())?;
         let check = self.docker_check(StartupCheck::ContainerVerification);
         let docker_available = if self.containers_masked {
-            if executables.contains(TrustedExecutable::Docker) {
-                let output = runner_docker_ps(executables, check)?;
-                if output.status.code().is_none() {
-                    return Err(unsupported_fingerprint());
-                }
-                output.status.success()
-            } else {
-                false
-            }
+            runner_docker_ps(executables, check)? != DockerPs::NoAccess
         } else {
             runner_docker_available(executables, check)?
         };
@@ -1242,18 +1234,9 @@ fn verify_host_capabilities(
     })?;
     verify_runner_identity(executables, &accepted)
         .map_err(|error| error.at_check(FingerprintFailure::RunnerIdentity))?;
-    let docker_available = runner_docker_available(executables, check)
+    let docker_available = verified_docker_ps(executables, check)
+        .and_then(DockerPs::require_idle)
         .map_err(|error| error.at_check(FingerprintFailure::DockerAvailability))?;
-    if docker_available {
-        let workloads = runner_docker_ps(executables, check)
-            .map_err(|error| error.at_check(FingerprintFailure::DockerQuery))?;
-        if !workloads.status.success() {
-            return Err(unsupported_fingerprint().at_check(FingerprintFailure::DockerQuery));
-        }
-        if !workloads.stdout.is_empty() {
-            return Err(unsupported_fingerprint().at_check(FingerprintFailure::DockerWorkloads));
-        }
-    }
     verify_reviewed_runner_groups(executables, &accepted, docker_available)
         .map_err(|error| error.at_check(FingerprintFailure::GroupProbe))?;
     verify_runner_access_probes(executables)
@@ -2074,11 +2057,41 @@ fn verify_sudo_providers(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DockerPs {
+    NoAccess,
+    Idle,
+    Workloads,
+}
+
+impl DockerPs {
+    // A missing client or a failed query alone cannot establish runtime absence.
+    fn verify_absence(
+        self,
+        verify: impl FnOnce() -> Result<(), LockdownError>,
+    ) -> Result<Self, LockdownError> {
+        if self == Self::NoAccess {
+            verify()?;
+        }
+        Ok(self)
+    }
+
+    fn require_idle(self) -> Result<bool, LockdownError> {
+        match self {
+            Self::NoAccess => Ok(false),
+            Self::Idle => Ok(true),
+            Self::Workloads => {
+                Err(unsupported_fingerprint().at_check(FingerprintFailure::DockerWorkloads))
+            }
+        }
+    }
+}
+
 impl DockerCheck<'_> {
     fn query(
         self,
         mut attempt: impl FnMut() -> Result<Output, DockerProbeError>,
-    ) -> Result<Output, LockdownError> {
+    ) -> Result<DockerPs, LockdownError> {
         let mut result = attempt();
         if let (Self::Startup(_, retry_used), Err(DockerProbeError::RetryableTimeout(_))) =
             (self, &result)
@@ -2086,32 +2099,39 @@ impl DockerCheck<'_> {
         {
             result = attempt();
         }
-        result.map_err(DockerProbeError::into_lockdown_error)
+        let output = result.map_err(DockerProbeError::into_lockdown_error)?;
+        match (output.status.code(), output.stdout.is_empty()) {
+            (Some(0), true) => Ok(DockerPs::Idle),
+            (Some(0), false) => Ok(DockerPs::Workloads),
+            (Some(_), true) => Ok(DockerPs::NoAccess),
+            _ => Err(unsupported_fingerprint().at_check(FingerprintFailure::DockerQuery)),
+        }
     }
 }
 
 fn runner_docker_ps(
     executables: &TrustedExecutableSet,
     check: DockerCheck<'_>,
-) -> Result<Output, LockdownError> {
+) -> Result<DockerPs, LockdownError> {
+    if !executables.contains(TrustedExecutable::Docker) {
+        return Ok(DockerPs::NoAccess);
+    }
     check.query(|| runner_docker_ps_attempt(executables, check))
+}
+
+fn verified_docker_ps(
+    executables: &TrustedExecutableSet,
+    check: DockerCheck<'_>,
+) -> Result<DockerPs, LockdownError> {
+    runner_docker_ps(executables, check)?
+        .verify_absence(|| verify_container_runtime_unavailable(executables, check))
 }
 
 pub(crate) fn runner_docker_available(
     executables: &TrustedExecutableSet,
     check: DockerCheck<'_>,
 ) -> Result<bool, LockdownError> {
-    if executables.contains(TrustedExecutable::Docker) {
-        let output = runner_docker_ps(executables, check)?;
-        if output.status.success() {
-            return Ok(true);
-        }
-        if output.status.code().is_none() {
-            return Err(unsupported_fingerprint());
-        }
-    }
-    verify_container_runtime_unavailable(executables, check)?;
-    Ok(false)
+    Ok(verified_docker_ps(executables, check)? != DockerPs::NoAccess)
 }
 
 fn verify_container_runtime_unavailable(
@@ -3387,6 +3407,61 @@ mod tests {
     }
 
     #[test]
+    fn host_checks_use_the_same_docker_result_for_access_and_workloads() {
+        let used = Cell::new(false);
+        let initial = DockerCheck::Startup(StartupCheck::InitialHost, &used);
+        let setup = DockerCheck::Startup(StartupCheck::SetupHost, &used);
+        let mut outputs = [
+            docker_query_output(0, b"workload\n"),
+            docker_query_output(0, b""),
+        ]
+        .into_iter();
+        let mut probe = || Ok(outputs.next().unwrap());
+
+        let first = initial.query(&mut probe).unwrap();
+        assert_eq!(first, DockerPs::Workloads);
+        assert_eq!(
+            first.require_idle().unwrap_err().fingerprint,
+            Some(FingerprintFailure::DockerWorkloads)
+        );
+        assert!(setup.query(probe).unwrap().require_idle().unwrap());
+        assert!(!used.get());
+    }
+
+    #[test]
+    fn docker_access_requires_independent_proof_of_absence() {
+        let missing = DockerPs::NoAccess;
+        let denied = DockerCheck::Resident
+            .query(|| Ok(docker_query_output(1, b"")))
+            .unwrap();
+        for result in [missing, denied] {
+            let error = LockdownError::new("container_lockdown_failed", "active service");
+            assert_eq!(result.verify_absence(|| Err(error.clone())), Err(error));
+            assert!(
+                !result
+                    .verify_absence(|| Ok(()))
+                    .unwrap()
+                    .require_idle()
+                    .unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn an_interrupted_or_partial_docker_query_never_proves_absence() {
+        let used = Cell::new(false);
+        let check = DockerCheck::Startup(StartupCheck::SetupHost, &used);
+        let mut interrupted = docker_query_output(0, b"");
+        interrupted.status = ExitStatus::from_raw(libc::SIGTERM);
+        for output in [interrupted, docker_query_output(1, b"partial\n")] {
+            let mut outputs = [output].into_iter();
+            let error = check.query(|| Ok(outputs.next().unwrap())).unwrap_err();
+            assert_eq!(error.fingerprint, Some(FingerprintFailure::DockerQuery));
+        }
+        assert!(!used.get());
+    }
+
+    #[test]
     fn startup_docker_queries_share_one_retry_and_preserve_returned_evidence() {
         let state = SudoRollbackState::Unchanged;
         let used = Cell::new(false);
@@ -3397,8 +3472,8 @@ mod tests {
         ]
         .into_iter();
         let result = initial.query(|| attempts.next().unwrap()).unwrap();
-        assert!(result.status.success());
-        assert_eq!(result.stdout, b"workload\n");
+        assert_eq!(result, DockerPs::Workloads);
+        assert!(result.require_idle().is_err());
 
         let later = state.docker_check(StartupCheck::DockerDns, &used);
         let mut attempts = [Err(docker_timeout())].into_iter();
@@ -3414,12 +3489,8 @@ mod tests {
         let startup = DockerCheck::Startup(StartupCheck::SetupHost, &used);
         let mut attempts = [Ok(docker_query_output(1, b""))].into_iter();
         assert_eq!(
-            startup
-                .query(|| attempts.next().unwrap())
-                .unwrap()
-                .status
-                .code(),
-            Some(1)
+            startup.query(|| attempts.next().unwrap()).unwrap(),
+            DockerPs::NoAccess
         );
 
         for code in [

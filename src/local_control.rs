@@ -1,11 +1,13 @@
 use crate::hosted_runner::{
-    AcceptedLocalControlInventoryV2, AcceptedLocalControlOwnerV2, AcceptedSocketV2,
-    UNIX_NAME_HASH_SCHEMA_V1,
+    ACPID_OWNER, AcceptedLocalControlInventoryV2, AcceptedLocalControlOwnerV2, AcceptedSocketV2,
+    SNAPD, SYSTEMD_OWNER, UNIX_NAME_HASH_SCHEMA_V1, UUIDD_NAME_SHA256,
 };
 use crate::hosted_runner::{acpi, ubuntu26};
 use crate::trusted_executable::TrustedExecutableSet;
 use netlink_sys::{Socket, SocketAddr, constants::NETLINK_SOCK_DIAG};
-use serde::{Deserialize, Serialize};
+#[cfg(test)]
+use serde::Deserialize;
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -16,7 +18,6 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -52,23 +53,7 @@ const MAX_TCP_DIAG_ROWS: usize = 4096;
 const TCP_DIAG_SEQUENCE: u32 = 1;
 const UNREVIEWED_EXECUTABLE_PATH: &str = "unreviewed_executable_path";
 const UNREVIEWED_CGROUP: &str = "unreviewed_cgroup";
-// SHA-256 in the existing fence-unix-name-v1 domain for /run/uuidd/request.
-const UUIDD_SOCKET_NAME_SHA256: &str =
-    "e84916b142c7b55bdf364843e9360867ec403fc602cfb662c95d6299ebfb8e77";
 const UUIDD_EXECUTABLE: &str = "/usr/sbin/uuidd";
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SnapdActivation {
-    executable: &'static str,
-    cgroup: &'static str,
-    socket_name_sha256: [&'static str; 2],
-}
-
-static SNAPD: LazyLock<SnapdActivation> = LazyLock::new(|| {
-    serde_json::from_str(include_str!("hosted_runner/snapd_activation.json"))
-        .expect("invalid built-in snapd socket activation rule")
-});
 
 fn snapd_socket(digest: &str) -> bool {
     SNAPD.socket_name_sha256.contains(&digest)
@@ -927,17 +912,17 @@ pub(crate) fn reviewed_acpi_listener(listener: &UnixListener) -> bool {
         && listener
             .owners
             .iter()
-            .any(|o| exact_root_service(o, "systemd", "/usr/lib/systemd/systemd", "/init.scope"))
+            .any(|o| exact_root_service(o, SYSTEMD_OWNER))
         && listener
             .owners
             .iter()
-            .any(|o| exact_root_service(o, "acpid", acpi::EXECUTABLE, acpi::CGROUP))
+            .any(|o| exact_root_service(o, ACPID_OWNER))
 }
 
 // systemd keeps the original stream after activation. The two root identities
 // for snapd sort differently from the non-root uuidd owner.
 fn reviewed_activation_listener(listener: &UnixListener) -> bool {
-    let uuidd = listener.name_sha256 == UUIDD_SOCKET_NAME_SHA256;
+    let uuidd = listener.name_sha256 == UUIDD_NAME_SHA256;
     if !(uuidd || snapd_socket(&listener.name_sha256))
         || listener.socket_type != UnixSocketType::Stream
         || listener.name_kind != UnixNameKind::Filesystem
@@ -947,9 +932,7 @@ fn reviewed_activation_listener(listener: &UnixListener) -> bool {
     {
         return false;
     }
-    let manager = |o: &LocalControlOwner| {
-        exact_root_service(o, "systemd", "/usr/lib/systemd/systemd", "/init.scope")
-    };
+    let manager = |o: &LocalControlOwner| exact_root_service(o, SYSTEMD_OWNER);
     let service = |o: &LocalControlOwner| {
         if uuidd {
             (1..1000).contains(&o.uid)
@@ -958,7 +941,10 @@ fn reviewed_activation_listener(listener: &UnixListener) -> bool {
                 && o.canonical_executable == UUIDD_EXECUTABLE
                 && o.unified_cgroup == "/system.slice/uuidd.service"
         } else {
-            exact_root_service(o, "snapd", SNAPD.executable, SNAPD.cgroup)
+            exact_root_service(
+                o,
+                crate::hosted_runner::service(0, "snapd", SNAPD.executable, SNAPD.cgroup),
+            )
         }
     };
     match &listener.owners[..] {
@@ -2159,7 +2145,7 @@ fn manager_count_detail(
             .any(|p| p.executable_device == 0 || p.executable_inode == 0)
     {
         "unverified"
-    } else if !matches!(&row.owners[..], [o] if exact_root_service(o, "systemd", "/usr/lib/systemd/systemd", "/init.scope"))
+    } else if !matches!(&row.owners[..], [o] if exact_root_service(o, SYSTEMD_OWNER))
         || pins
             .values()
             .any(|owners| owners.len() != 1 || owners.iter().any(|pin| pin.pid != 1))
@@ -2203,7 +2189,7 @@ fn unix_mismatch(
         "instance_count"
     } else if !row.runner_reachable {
         "unreachable"
-    } else if snap || expected.name_sha256 == UUIDD_SOCKET_NAME_SHA256 {
+    } else if snap || expected.name_sha256 == UUIDD_NAME_SHA256 {
         "activation_rule"
     } else if exact
         && row.owners.len() < expected.owners.len()
@@ -3869,7 +3855,7 @@ fn manager_members<'a>(
         || row.socket_type != UnixSocketType::Stream
         || row.name_kind != UnixNameKind::Filesystem
         || !row.ownership_complete
-        || !matches!(&row.owners[..], [o] if exact_root_service(o, "systemd", "/usr/lib/systemd/systemd", "/init.scope"))
+        || !matches!(&row.owners[..], [o] if exact_root_service(o, SYSTEMD_OWNER))
     {
         return None;
     }
@@ -4934,12 +4920,7 @@ fn unix_listener_identities_reviewed(listener: &UnixListener) -> bool {
             || (listener.name_kind == UnixNameKind::Filesystem
                 && listener.socket_type == UnixSocketType::Stream
                 && listener.name_sha256 == ubuntu26::LOGIN_SOCKET_SHA256
-                && exact_root_service(
-                    owner,
-                    "systemd-logind",
-                    ubuntu26::LOGIND_PATH,
-                    ubuntu26::LOGIND_CGROUP,
-                ))
+                && exact_root_service(owner, ubuntu26::LOGIND_OWNER))
     }) || reviewed_activation_listener(listener)
 }
 
@@ -4948,16 +4929,17 @@ fn tcp_listener_identities_reviewed(listener: &TcpListener) -> bool {
         owner_identity_reviewed(owner)
             || (listener.bind_class == BindClass::Wildcard
                 && listener.port == 22
-                && exact_root_service(owner, "sshd", ubuntu26::SSHD_PATH, ubuntu26::SSHD_CGROUP))
+                && exact_root_service(owner, ubuntu26::SSHD_OWNER))
     })
 }
 
-fn exact_root_service(owner: &LocalControlOwner, basename: &str, path: &str, cgroup: &str) -> bool {
-    owner.uid == 0
-        && owner.processes == 1
-        && owner.executable_basename == basename
-        && owner.canonical_executable == path
-        && owner.unified_cgroup == cgroup
+fn exact_root_service(owner: &LocalControlOwner, expected: AcceptedLocalControlOwnerV2) -> bool {
+    expected.uid == 0
+        && owner.uid == expected.uid
+        && owner.processes == expected.processes
+        && owner.executable_basename == expected.executable_basename
+        && owner.canonical_executable == expected.canonical_executable
+        && owner.unified_cgroup == expected.unified_cgroup
 }
 
 fn root_container_identity_reviewed(process: &RootContainerProcess) -> bool {
@@ -7002,7 +6984,7 @@ mod tests {
         login.owners[1].unified_cgroup = "/system.slice/other.service".into();
         assert!(!identities_reviewed(&[], std::slice::from_ref(&login), &[]));
         login.owners[1].unified_cgroup = ubuntu26::LOGIND_CGROUP.into();
-        login.name_sha256 = UUIDD_SOCKET_NAME_SHA256.into();
+        login.name_sha256 = UUIDD_NAME_SHA256.into();
         assert!(!identities_reviewed(&[], &[login], &[]));
         let daemon = ssh
             .owners
