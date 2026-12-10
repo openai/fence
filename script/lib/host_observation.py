@@ -233,53 +233,34 @@ DERIVED_UNAVAILABLE_REASONS = {
 
 UNREVIEWED_EXECUTABLE_PATH = "unreviewed_executable_path"
 UNREVIEWED_CGROUP = "unreviewed_cgroup"
-SNAPD_RULE_PATH = pathlib.Path(__file__).resolve().parents[2] / "src/hosted_runner/snapd_activation.json"
-SNAPD_ACTIVATION = json.loads(SNAPD_RULE_PATH.read_text(encoding="utf-8"))
-SYSTEMD_EXECUTABLE = "/usr/lib/systemd/systemd"
-SNAPD_EXECUTABLE = SNAPD_ACTIVATION["executable"]
-SNAPD_SOCKET_NAMES = frozenset(SNAPD_ACTIVATION["socket_name_sha256"])
-ACPID_SOCKET_PATH = "/run/acpid.socket"
-ACPID_SOCKET_NAME = hashlib.sha256(b"fence-unix-name-v1\0" + ACPID_SOCKET_PATH.encode()).hexdigest()
-ACPID_EXECUTABLE = "/usr/sbin/acpid"
-ACPID_CGROUP = "/system.slice/acpid.service"
+SERVICE_RULES = json.loads(
+    (pathlib.Path(__file__).resolve().parents[2] / "src/hosted_runner/service_fingerprints.json")
+    .read_text(encoding="utf-8")
+)
+COMMON_SERVICES = SERVICE_RULES["common"]
+SYSTEMD_EXECUTABLE = COMMON_SERVICES["systemd"]["executable"]
+SYSTEMD_CGROUP = COMMON_SERVICES["systemd"]["cgroup"]
+REVIEWED_EXECUTABLE_PATHS = frozenset(service["executable"] for service in COMMON_SERVICES.values())
+
+# An activation daemon is only recognized on its own filesystem stream.
+SNAPD_EXECUTABLE = SERVICE_RULES["snapd"]["executable"]
+SNAPD_SOCKET_NAMES = frozenset(SERVICE_RULES["sockets"]["snapd"])
+ACPID_SOCKET_NAME = SERVICE_RULES["sockets"]["acpid"]
+ACPID_EXECUTABLE = SERVICE_RULES["acpid"]["executable"]
+ACPID_CGROUP = SERVICE_RULES["acpid"]["cgroup"]
+UUIDD_SOCKET_NAME = SERVICE_RULES["sockets"]["uuidd"]
+UUIDD = (SERVICE_RULES["uuidd"]["executable"], SERVICE_RULES["uuidd"]["cgroup"])
 SOCKET_DAEMONS = {
-    **dict.fromkeys(SNAPD_SOCKET_NAMES, (SNAPD_EXECUTABLE, SNAPD_ACTIVATION["cgroup"])),
+    **dict.fromkeys(SNAPD_SOCKET_NAMES, (SNAPD_EXECUTABLE, SERVICE_RULES["snapd"]["cgroup"])),
     ACPID_SOCKET_NAME: (ACPID_EXECUTABLE, ACPID_CGROUP),
+    UUIDD_SOCKET_NAME: UUIDD,
 }
 UBUNTU26_ROOT_SERVICES = {
-    "/usr/lib/systemd/systemd-logind": "/system.slice/systemd-logind.service",
-    "/usr/sbin/sshd": "/system.slice/ssh.service",
+    SERVICE_RULES[name]["executable"]: SERVICE_RULES[name]["cgroup"] for name in ("logind", "sshd")
 }
 UBUNTU26_SERVICE_PATHS_BY_DIGEST = {
     hashlib.sha256(b"fence-executable-path-v1\0" + os.fsencode(path)).hexdigest(): path
     for path in UBUNTU26_ROOT_SERVICES
-}
-REVIEWED_EXECUTABLE_PATHS = frozenset(
-    {
-        "/usr/bin/containerd",
-        "/usr/bin/dbus-daemon",
-        "/usr/bin/dockerd",
-        "/usr/lib/systemd/systemd",
-        "/usr/lib/systemd/systemd-journald",
-        "/usr/lib/systemd/systemd-networkd",
-        "/usr/lib/systemd/systemd-resolved",
-        "/usr/lib/systemd/systemd-udevd",
-        "/usr/sbin/multipathd",
-    }
-)
-REVIEWED_CGROUPS = {
-    "/",
-    "/init.scope",
-    "/system.slice/containerd.service",
-    "/system.slice/dbus.service",
-    "/system.slice/docker.service",
-    "/system.slice/multipathd.service",
-    "/system.slice/systemd-journald.service",
-    "/system.slice/systemd-networkd.service",
-    "/system.slice/systemd-resolved.service",
-    "/system.slice/systemd-udevd.service",
-    "/system.slice/walinuxagent.service",
-    "/azure.slice/walinuxagent.service",
 }
 
 
@@ -524,7 +505,7 @@ def _reviewed_executable_path(path):
 def reviewed_cgroup(value):
     if not isinstance(value, str):
         return False
-    if value in REVIEWED_CGROUPS:
+    if value in ("/", SYSTEMD_CGROUP):
         return True
     for prefix in ("/system.slice/", "/azure.slice/"):
         if value.startswith(prefix):
@@ -574,7 +555,7 @@ def _process_start_time(process_root):
 
 
 def _socket_owner_executable(target, pid, live):
-    if target not in (SNAPD_EXECUTABLE, ACPID_EXECUTABLE) and not (
+    if target not in (SNAPD_EXECUTABLE, ACPID_EXECUTABLE, UUIDD[0]) and not (
         pid == "1" and target == SYSTEMD_EXECUTABLE
     ):
         return None
@@ -814,11 +795,15 @@ def _scan_process_owners(proc_root, relevant_listener_inodes, ubuntu26=False, da
             complete = identity_complete
             if inode in daemon_inodes:
                 verified = before["_socket_owner_executable"]
-                is_daemon = (verified, before_cgroup[0]) == daemon_inodes[inode]
-                is_manager = verified == SYSTEMD_EXECUTABLE and before_cgroup[0] == "/init.scope"
-                complete = before["uid"] == 0 and cgroup_reviewed and (is_manager or is_daemon)
+                candidate = {**identity, "canonical_executable": verified}
+                is_daemon = _socket_daemon_owner(candidate, daemon_inodes[inode])
+                is_manager = (
+                    before["uid"] == 0 and verified == SYSTEMD_EXECUTABLE
+                    and before_cgroup[0] == SYSTEMD_CGROUP
+                )
+                complete = cgroup_reviewed and (is_manager or is_daemon)
                 if complete and is_daemon:
-                    socket_identity = {**identity, "canonical_executable": verified}
+                    socket_identity = candidate
             key = _owner_key(socket_identity)
             owner = owners.setdefault(inode, {}).setdefault(
                 key,
@@ -977,7 +962,7 @@ def _socket_daemon_owner(owner, daemon):
         owner["canonical_executable"] == executable
         and owner["executable_basename"] == os.path.basename(executable)
         and owner["unified_cgroup"] == cgroup
-        and owner["uid"] == 0
+        and (1 <= owner["uid"] < 1000 if daemon == UUIDD else owner["uid"] == 0)
     )
 
 
@@ -990,7 +975,7 @@ def _unix_owners_reviewed(listener):
         owner for owner in owners
         if owner["canonical_executable"] == SYSTEMD_EXECUTABLE
         and owner["executable_basename"] == "systemd" and owner["uid"] == 0
-        and owner["unified_cgroup"] == "/init.scope" and owner["processes"] == 1
+        and owner["unified_cgroup"] == SYSTEMD_CGROUP and owner["processes"] == 1
     ]
     daemons = [owner for owner in owners if _socket_daemon_owner(owner, daemon)]
     return (
@@ -1320,9 +1305,10 @@ def _collect_snapshot(
     unreachable_unix.sort(key=_excluded_unix_sort_key)
     unresolved_unix_private.sort(key=_excluded_unix_sort_key)
     _check_snapd_owner_pins(unix_listeners)
-    acpi = [row for row in unix_listeners if row["name_sha256"] == ACPID_SOCKET_NAME]
-    for row in acpi:
-        row["ownership_complete"] &= len(acpi) == 1 and _unix_owners_reviewed(row)
+    for name in (ACPID_SOCKET_NAME, UUIDD_SOCKET_NAME):
+        listeners = [row for row in unix_listeners if row["name_sha256"] == name]
+        for row in listeners:
+            row["ownership_complete"] &= len(listeners) == 1 and _unix_owners_reviewed(row)
     unix_listeners.sort(
         key=lambda item: (
             item["socket_type"],
@@ -3172,6 +3158,8 @@ class HostObservationTests(unittest.TestCase):
         for path, pid, expected in (
             (SNAPD_EXECUTABLE, "72", SNAPD_EXECUTABLE),
             (ACPID_EXECUTABLE, "72", ACPID_EXECUTABLE),
+            ("/usr/sbin/uuidd", "72", "/usr/sbin/uuidd"),
+            ("/usr/sbin/uuidd (deleted)", "72", None),
             (SYSTEMD_EXECUTABLE, "1", SYSTEMD_EXECUTABLE),
             (SYSTEMD_EXECUTABLE, "2", None),
             (SNAPD_EXECUTABLE + " (deleted)", "72", None),
@@ -3208,7 +3196,7 @@ class HostObservationTests(unittest.TestCase):
         manager = self._private_owner(pin=(1, 50, 1, 2))
         daemon = self._private_owner(
             pin=(72, 100, 1, 3), basename="snapd", executable=SNAPD_EXECUTABLE,
-            cgroup=SNAPD_ACTIVATION["cgroup"],
+            cgroup=SERVICE_RULES["snapd"]["cgroup"],
         )
         snap = [
             {"_socket_inode": 50 + offset, "socket_type": "stream", "name_kind": "filesystem",
@@ -3256,6 +3244,62 @@ class HostObservationTests(unittest.TestCase):
         ):
             self.assertFalse(_unix_owners_reviewed({**listener, **changes}))
 
+    def test_live_uuid_activation_requires_verified_owners_on_both_layouts(self):
+        helper = os.sys.modules[__name__]
+        name = b"/run/uuidd/request"
+        row = {"socket_type": "stream", "name_kind": "filesystem", "name_sha256": _unix_name(name)[1],
+               "raw_name": name, "inode": 42}
+        manager = self._process_observation_fixture()
+        manager["_socket_owner_executable"] = SYSTEMD_EXECUTABLE
+        daemon = self._process_observation_fixture(uid=103, basename="uuidd", executable="/usr/sbin/uuidd")
+        daemon["canonical_executable"] = _reviewed_executable_path("/usr/sbin/uuidd")
+
+        with tempfile.TemporaryDirectory() as directory, \
+             mock.patch.object(helper, "_read_listener_tables", return_value=([row], [], 0, set())), \
+             mock.patch.object(helper, "_filesystem_socket_state", return_value=("root", "reachable")), \
+             mock.patch.object(helper, "_process_observation", side_effect=lambda p: manager if p.name == "1" else daemon):
+            root = pathlib.Path(directory)
+            for pid, unit in (("1", "/init.scope"), ("72", "/system.slice/uuidd.service")):
+                (root / pid / "fd").mkdir(parents=True)
+                (root / pid / "fd/3").symlink_to("socket:[42]")
+                (root / pid / "cgroup").write_text(f"0::{unit}\n")
+            for verified in (None, "/usr/sbin/uuidd"):
+                daemon["_socket_owner_executable"] = verified
+                for ubuntu26 in (False, True):
+                    inventory = observe_local_control_inventory(
+                        sample=lambda: _collect_snapshot(root, ubuntu26=ubuntu26), sleeper=lambda _: None,
+                    )
+                    snapshot = validate_local_control_inventory(inventory, ubuntu26)["snapshot"]
+                    self.assertEqual(inventory["status"], "stable" if verified else "unavailable")
+                    self.assertEqual(snapshot["ownership_complete"], bool(verified))
+                    self.assertNotIn("_process_pins", json.dumps(snapshot))
+
+    def test_uuid_activation_stays_local_to_one_observed_listener(self):
+        manager = self._private_owner(pin=(1, 50, 1, 2))
+        daemon = self._private_owner(
+            pin=(72, 100, 1, 3), uid=103, basename="uuidd", executable="/usr/sbin/uuidd",
+            cgroup="/system.slice/uuidd.service",
+        )
+        listener = {
+            "_socket_inode": 42, "socket_type": "stream", "name_kind": "filesystem",
+            "name_sha256": _unix_name(b"/run/uuidd/request")[1], "runner_reachable": True,
+            "ownership_complete": True, "owners": [manager, daemon],
+        }
+        for uid in (1, 999):
+            self.assertTrue(_unix_owners_reviewed({**listener, "owners": [manager, {**daemon, "uid": uid}]}))
+        for changes in (
+            {"owners": [daemon]}, {"owners": [manager, daemon, daemon]},
+            {"owners": [manager, {**daemon, "processes": 2}]},
+            {"owners": [manager, {**daemon, "uid": 0}]},
+            {"owners": [manager, {**daemon, "uid": 1000}]},
+            {"owners": [manager, {**daemon, "unified_cgroup": "/system.slice/other.service"}]},
+            {"owners": [manager, {**daemon, "canonical_executable": "/tmp/uuidd"}]},
+            {"instances": 2}, {"socket_type": "seqpacket"}, {"name_kind": "abstract"},
+            {"name_sha256": next(iter(SNAPD_SOCKET_NAMES))}, {"name_sha256": "0" * 64},
+        ):
+            self.assertFalse(_unix_owners_reviewed({**listener, **changes}))
+        self.assertFalse(_owner_identity_reviewed(daemon))
+
     def test_verified_daemon_identity_is_local_to_the_reviewed_inodes(self):
         with tempfile.TemporaryDirectory() as temp:
             root = pathlib.Path(temp)
@@ -3265,14 +3309,15 @@ class HostObservationTests(unittest.TestCase):
             (service / "fd/4").symlink_to("socket:[43]")
             for path, unit in set(SOCKET_DAEMONS.values()):
                 (service / "cgroup").write_text(f"0::{unit}\n")
-                seen = self._process_observation_fixture(
-                    basename=os.path.basename(path), executable=UNREVIEWED_EXECUTABLE_PATH,
-                )
-                for verified in (None, path):
+                uid = 103 if path == "/usr/sbin/uuidd" else 0
+                for verified, observed_uid in ((None, uid), (path, uid), (path, 0 if uid else 103)):
+                    seen = self._process_observation_fixture(
+                        uid=observed_uid, basename=os.path.basename(path), executable=UNREVIEWED_EXECUTABLE_PATH,
+                    )
                     seen["_socket_owner_executable"] = verified
                     with mock.patch.object(os.sys.modules[__name__], "_process_observation", return_value=seen):
                         by_inode, *_ = _scan_process_owners(root, {42, 43}, daemon_inodes={42: (path, unit)})
-                    expected = verified or UNREVIEWED_EXECUTABLE_PATH
+                    expected = path if verified and uid == observed_uid else UNREVIEWED_EXECUTABLE_PATH
                     for inode, executable in ((42, expected), (43, UNREVIEWED_EXECUTABLE_PATH)):
                         owner, = by_inode[inode].values()
                         self.assertEqual(owner["canonical_executable"], executable)
@@ -3411,7 +3456,7 @@ class HostObservationTests(unittest.TestCase):
                 coholder["uid"] = uid
                 with mock.patch.object(os, "scandir", side_effect=disappear_after_descriptors), \
                      mock.patch.object(helper, "_process_observation", side_effect=[manager, manager, coholder]):
-                    scan = _scan_process_owners(root, {42, 43}, daemon_inodes={42: (SNAPD_EXECUTABLE, SNAPD_ACTIVATION["cgroup"])})
+                    scan = _scan_process_owners(root, {42, 43}, daemon_inodes={42: (SNAPD_EXECUTABLE, SERVICE_RULES["snapd"]["cgroup"])})
                 self.assertEqual(scan[1], {42})
                 self.assertEqual(scan[2], {42} if uid == 0 else set())
                 self.assertEqual(scan[5], {"process_fd_scan"})

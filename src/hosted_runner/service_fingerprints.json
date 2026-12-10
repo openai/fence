@@ -1,0 +1,68 @@
+{
+  "common": {
+    "containerd": {
+      "executable": "/usr/bin/containerd",
+      "cgroup": "/system.slice/containerd.service"
+    },
+    "dbus": {
+      "executable": "/usr/bin/dbus-daemon",
+      "cgroup": "/system.slice/dbus.service"
+    },
+    "dockerd": {
+      "executable": "/usr/bin/dockerd",
+      "cgroup": "/system.slice/docker.service"
+    },
+    "systemd": {
+      "executable": "/usr/lib/systemd/systemd",
+      "cgroup": "/init.scope"
+    },
+    "journald": {
+      "executable": "/usr/lib/systemd/systemd-journald",
+      "cgroup": "/system.slice/systemd-journald.service"
+    },
+    "networkd": {
+      "executable": "/usr/lib/systemd/systemd-networkd",
+      "cgroup": "/system.slice/systemd-networkd.service"
+    },
+    "resolved": {
+      "executable": "/usr/lib/systemd/systemd-resolved",
+      "cgroup": "/system.slice/systemd-resolved.service"
+    },
+    "udevd": {
+      "executable": "/usr/lib/systemd/systemd-udevd",
+      "cgroup": "/system.slice/systemd-udevd.service"
+    },
+    "multipathd": {
+      "executable": "/usr/sbin/multipathd",
+      "cgroup": "/system.slice/multipathd.service"
+    }
+  },
+  "logind": {
+    "executable": "/usr/lib/systemd/systemd-logind",
+    "cgroup": "/system.slice/systemd-logind.service"
+  },
+  "sshd": {
+    "executable": "/usr/sbin/sshd",
+    "cgroup": "/system.slice/ssh.service"
+  },
+  "snapd": {
+    "executable": "/usr/lib/snapd/snapd",
+    "cgroup": "/system.slice/snapd.service"
+  },
+  "uuidd": {
+    "executable": "/usr/sbin/uuidd",
+    "cgroup": "/system.slice/uuidd.service"
+  },
+  "acpid": {
+    "executable": "/usr/sbin/acpid",
+    "cgroup": "/system.slice/acpid.service"
+  },
+  "sockets": {
+    "snapd": [
+      "ac10a069436547a18b02df8078e06421de7fc8953887fcc32f817af06b1b09bb",
+      "f7978cc2493e0ecd56d54a3f49e36c3bde79b3ac281baa0a0aed0efab0898c23"
+    ],
+    "uuidd": "e84916b142c7b55bdf364843e9360867ec403fc602cfb662c95d6299ebfb8e77",
+    "acpid": "bd2ac0ffbc30238ee008d2538c48380a07484b43099cc924d90a4e56a8224cb9"
+  }
+}

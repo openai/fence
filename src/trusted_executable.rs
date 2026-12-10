@@ -415,7 +415,7 @@ impl TrustedExecutableSet {
         // Both layouts need the ACL verifier when the optional ACPI socket exists.
         if is_ubuntu26
             || !matches!(
-                fs::symlink_metadata(crate::hosted_runner::acpi::PATH),
+                fs::symlink_metadata(crate::hosted_runner::ACPI_PATH),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound
             )
         {
