@@ -1,8 +1,8 @@
 //! Checked Ubuntu 26.04 service endpoints. These are the pre-lockdown/audit reference.
 //! Being in this reference does not authorize a reachable endpoint after block lockdown.
 use super::{
-    AcceptedLocalControlInventoryV2, AcceptedLocalControlOwnerV2, AcceptedUnixListenerV2,
-    JOURNALD_OWNER, MULTIPATHD_OWNER, SYSTEMD_OWNER,
+    AcceptedLocalControlInventoryV2, AcceptedLocalControlOwnerV2, JOURNALD_OWNER, MULTIPATHD_OWNER,
+    SYSTEMD_OWNER, service, unix_stream,
 };
 
 pub(crate) const MANAGER_PATH: &str = "/run/systemd/io.systemd.Manager";
@@ -14,6 +14,11 @@ pub(crate) const LOGIND_PATH: &str = "/usr/lib/systemd/systemd-logind";
 pub(crate) const LOGIND_CGROUP: &str = "/system.slice/systemd-logind.service";
 pub(crate) const SSHD_PATH: &str = "/usr/sbin/sshd";
 pub(crate) const SSHD_CGROUP: &str = "/system.slice/ssh.service";
+
+pub(crate) const LOGIND_OWNER: AcceptedLocalControlOwnerV2 =
+    service(0, "systemd-logind", LOGIND_PATH, LOGIND_CGROUP);
+pub(crate) const SSHD_OWNER: AcceptedLocalControlOwnerV2 =
+    service(0, "sshd", SSHD_PATH, SSHD_CGROUP);
 
 #[derive(Clone, Copy)]
 enum Owners {
@@ -146,7 +151,7 @@ pub(crate) fn extend_inventory(
         if socket.name_sha256 == super::SYSTEM_BUS_NAME_SHA256 {
             socket.owners = vec![
                 SYSTEMD_OWNER,
-                super::AcceptedLocalControlOwnerV2 {
+                AcceptedLocalControlOwnerV2 {
                     uid: messagebus_uid,
                     ..super::DBUS_OWNER
                 },
@@ -176,48 +181,24 @@ pub(crate) fn extend_inventory(
                     "/system.slice/systemd-resolved.service",
                 ),
             ],
-            Owners::Login => vec![
-                SYSTEMD_OWNER,
-                service(0, "systemd-logind", LOGIND_PATH, LOGIND_CGROUP),
-            ],
+            Owners::Login => vec![SYSTEMD_OWNER, LOGIND_OWNER],
         };
-        accepted.unix_listeners.push(AcceptedUnixListenerV2 {
-            name_kind: "filesystem",
-            socket_type: "stream",
-            instances: 1,
-            name_sha256: entry.name_sha256,
-            owners,
-        });
+        accepted
+            .unix_listeners
+            .push(unix_stream("filesystem", entry.name_sha256, owners));
     }
     for listener in &mut accepted.tcp_listeners {
         if listener.bind_class == "wildcard" && listener.port == 22 {
-            listener
-                .owners
-                .push(service(0, "sshd", SSHD_PATH, SSHD_CGROUP));
+            listener.owners.push(SSHD_OWNER);
         }
-    }
-}
-
-fn service(
-    uid: u32,
-    basename: &'static str,
-    executable: &'static str,
-    cgroup: &'static str,
-) -> AcceptedLocalControlOwnerV2 {
-    AcceptedLocalControlOwnerV2 {
-        uid,
-        executable_basename: basename,
-        canonical_executable: executable,
-        unified_cgroup: cgroup,
-        processes: 1,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hosted_runner::tests::socket_digest;
     use crate::hosted_runner::{AcceptedTcpListenerV2, hosted_runner_fingerprint_requirement};
-    use sha2::{Digest, Sha256};
 
     #[test]
     fn only_the_two_read_only_path_and_service_pairs_remain_reachable() {
@@ -328,11 +309,7 @@ mod tests {
         assert_eq!(CONTROL_SOCKETS.len(), expected_count);
         for &(paths, owners) in paths_by_owners {
             for &path in paths {
-                let digest = Sha256::new()
-                    .chain_update(b"fence-unix-name-v1\0")
-                    .chain_update(path)
-                    .finalize();
-                let key: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+                let key = socket_digest(path);
                 let control = CONTROL_SOCKETS
                     .iter()
                     .find(|control| control.path == path)
