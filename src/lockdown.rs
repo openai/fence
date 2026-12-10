@@ -6,7 +6,7 @@ pub(crate) use socket_probe::SystemUnixSocketAccess;
 
 use crate::hosted_runner::{
     AcceptedHostedRunnerFactsV3, AcceptedPermissionAncestorV2, AcceptedTrustedExecutableV2,
-    hosted_runner_fingerprint_requirement, reviewed_ubuntu_os_release,
+    hosted_runner_fingerprint_requirement, ubuntu::MAX_OS_RELEASE_BYTES,
 };
 use crate::lifecycle::validate_test_service_context;
 use crate::local_control::{
@@ -1181,13 +1181,21 @@ fn parse_reviewed_mode(value: &str) -> Result<u32, LockdownError> {
     Ok(mode)
 }
 
-fn verify_host_identity(accepted: &AcceptedHostedRunnerFactsV3) -> Result<(), LockdownError> {
+fn verify_host_identity(
+    accepted: &AcceptedHostedRunnerFactsV3,
+    executables: &TrustedExecutableSet,
+) -> Result<(), LockdownError> {
     if std::env::consts::ARCH != accepted.architecture {
         return Err(unsupported_fingerprint());
     }
-    let os_release =
-        fs::read_to_string("/etc/os-release").map_err(|_| unsupported_fingerprint())?;
-    if accepted.os_id != "ubuntu" || !reviewed_ubuntu_os_release(&os_release) {
+    let mut os_release = Vec::new();
+    fs::File::open("/etc/os-release")
+        .and_then(|file| {
+            file.take(MAX_OS_RELEASE_BYTES as u64 + 1)
+                .read_to_end(&mut os_release)
+        })
+        .map_err(|_| unsupported_fingerprint())?;
+    if accepted.os_id != "ubuntu" || !executables.matches_ubuntu_release(&os_release) {
         return Err(unsupported_fingerprint());
     }
     Ok(())
@@ -1227,7 +1235,7 @@ fn verify_host_capabilities(
     check: DockerCheck<'_>,
 ) -> Result<Vec<SudoPolicySourcePin>, LockdownError> {
     let accepted = hosted_runner_fingerprint_requirement().accepted;
-    verify_host_identity(&accepted)
+    verify_host_identity(&accepted, executables)
         .map_err(|error| error.at_check(FingerprintFailure::HostIdentity))?;
     executables.verify_all().map_err(|_| {
         unsupported_fingerprint().at_check(FingerprintFailure::ExecutableVerification)

@@ -4,7 +4,6 @@ import errno
 import hashlib
 import json
 import os
-import platform
 import pwd
 import socket
 import stat
@@ -14,7 +13,9 @@ from host_observation import (
     ACPID_SOCKET_NAME,
     ACPID_SOCKET_PATH,
     MAX_SCHEMA4_OUTPUT_BYTES,
+    UBUNTU_LAYOUTS,
     _bounded_read,
+    read_ubuntu_version,
     validate_schema4_observation,
 )
 
@@ -25,11 +26,14 @@ UBUNTU26_SENTINELS = (
 )
 
 
-def observed_acpi():
+def observed_acpi(version):
     try:
         path = os.path.join(os.environ["RUNNER_TEMP"], "fence-hosted-runner-observation.json")
         observation = json.loads(_bounded_read(path, MAX_SCHEMA4_OUTPUT_BYTES))
-        inventory = validate_schema4_observation(observation)["local_control_inventory"]
+        host = validate_schema4_observation(observation)["host"]
+        if host["os_version_id"] != version:
+            raise SystemExit("Ubuntu release changed since socket observation")
+        inventory = observation["local_control_inventory"]
         snapshot = inventory["snapshot"]
         if inventory["status"] != "stable" or snapshot["ownership_complete"] is not True:
             raise SystemExit("incomplete original socket observation")
@@ -60,14 +64,13 @@ def original_socket_identity(path):
 
 
 def check_sockets(mode):
-    release = platform.freedesktop_os_release()
-    if release.get("ID") != "ubuntu":
-        raise SystemExit("socket evidence requires Ubuntu")
+    version = read_ubuntu_version()
+    layout = UBUNTU_LAYOUTS[version]
     runner_uid = pwd.getpwnam("runner").pw_uid
     if os.geteuid() != runner_uid or runner_uid == 0:
         raise SystemExit("socket checks must run as the workflow user")
-    sentinels = UBUNTU26_SENTINELS if release.get("VERSION_ID") == "26.04" else ()
-    acpi = observed_acpi()
+    sentinels = UBUNTU26_SENTINELS if layout == "ubuntu26" else ()
+    acpi = observed_acpi(version)
     if acpi:
         sentinels += (("ACPI", ACPID_SOCKET_PATH),)
     digest = hashlib.sha256()
@@ -98,7 +101,7 @@ def check_sockets(mode):
             raise SystemExit(f"could not inspect the {service} socket") from None
     print("ACPI socket access verified" if acpi else "ACPI socket absent", file=sys.stderr)
     if mode == "rollback":
-        print(digest.hexdigest())
+        print(f"{layout}:{digest.hexdigest()}")
 
 
 if __name__ == "__main__":

@@ -25,6 +25,7 @@ from host_observation import (
     UNREVIEWED_SOCKET_OWNER,
     UNREVIEWED_SUDO_SOURCE_TARGET,
     UNREVIEWED_UNIT_STATE,
+    matches_ubuntu_runner,
     observation_limits,
     public_resolver_target,
     public_runner_group_name,
@@ -538,7 +539,7 @@ def classify(observation, support, transitions, requested_runner=None):
     validate_transitions(transitions, accepted["sudo_policy_sources"])
     validate_host_observation(observation, accepted)
     require(
-        requested_runner in (None, "ubuntu-latest", f"ubuntu-{observation['host']['os_version_id']}"),
+        matches_ubuntu_runner(observation["host"]["os_version_id"], requested_runner),
         "observed Ubuntu release differs from the requested runner label",
     )
     return {"run_bundle": True, "classification": "bundle_compatible"}

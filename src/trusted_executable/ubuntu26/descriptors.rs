@@ -104,11 +104,10 @@ mod tests {
     use super::*;
     use crate::trusted_executable::{
         MANAGER_HELPER, PinnedExecutable, TrustedExecutable, TrustedExecutableSet,
-        tests::test_directory,
+        tests::{test_directory, test_set},
     };
     use std::collections::BTreeMap;
     use std::os::unix::fs::symlink;
-    use std::sync::OnceLock;
 
     #[test]
     fn link_bytes_and_inode_are_both_pinned() {
@@ -150,16 +149,8 @@ mod tests {
 
     #[test]
     fn manager_helper_requires_ubuntu26_and_keeps_the_original_pin() {
-        let mut set = TrustedExecutableSet {
-            executables: BTreeMap::new(),
-            ubuntu26: None,
-            manager_helper: OnceLock::new(),
-            manager_files: OnceLock::new(),
-            hosted_egress: OnceLock::new(),
-            socket_failure: OnceLock::new(),
-        };
-        assert!(set.manager_pin_command().is_err());
-        set.ubuntu26 = Some(Layout(Vec::new()));
+        assert!(test_set(None).manager_pin_command().is_err());
+        let set = test_set(Some(Layout(Vec::new())));
         let reviewed = || {
             set.reviewed_access_layout()
                 .0
@@ -207,11 +198,7 @@ mod tests {
         }
         let set = TrustedExecutableSet {
             executables,
-            ubuntu26: Some(Layout(Vec::new())),
-            manager_helper: OnceLock::new(),
-            manager_files: OnceLock::new(),
-            hosted_egress: OnceLock::new(),
-            socket_failure: OnceLock::new(),
+            ..test_set(Some(Layout(Vec::new())))
         };
         let probe = || {
             set.runner_command_with_process_stat(
