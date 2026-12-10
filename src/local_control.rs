@@ -4141,16 +4141,7 @@ fn kernel_bindings(path: &str, inodes: &BTreeSet<u64>) -> Option<BTreeMap<u64, B
     (Instant::now() < deadline).then_some(result)
 }
 
-// Request TCP_LISTEN in the kernel: unrelated connections (including TIME_WAIT)
-// must not consume the listener budget, and a partial dump must never be used.
-fn read_tcp_listeners(
-    family: InternetAddressFamily,
-    deadline: Instant,
-) -> Result<Vec<ParsedTcpListener>, AcquisitionError> {
-    let mut socket = Socket::new(NETLINK_SOCK_DIAG).map_err(acquisition_io)?;
-    let port_id = socket.bind_auto().map_err(acquisition_io)?.port_number();
-    let kernel = SocketAddr::new(0, 0);
-
+fn tcp_diag_request(family: InternetAddressFamily, port_id: u32) -> [u8; 72] {
     // nlmsghdr followed by inet_diag_req_v2: all addresses, ports and owners.
     let mut request = [0_u8; 72];
     let length = request.len() as u32;
@@ -4164,6 +4155,20 @@ fn read_tcp_listeners(
     request[17] = libc::IPPROTO_TCP as u8;
     request[20..24].copy_from_slice(&(1_u32 << TCP_LISTEN_STATE).to_ne_bytes());
     request[64..].fill(0xff); // INET_DIAG_NOCOOKIE
+    request
+}
+
+// Request TCP_LISTEN in the kernel: unrelated connections (including TIME_WAIT)
+// must not consume the listener budget, and a partial dump must never be used.
+fn read_tcp_listeners(
+    family: InternetAddressFamily,
+    deadline: Instant,
+) -> Result<Vec<ParsedTcpListener>, AcquisitionError> {
+    let mut socket = Socket::new(NETLINK_SOCK_DIAG).map_err(acquisition_io)?;
+    let port_id = socket.bind_auto().map_err(acquisition_io)?.port_number();
+    let kernel = SocketAddr::new(0, 0);
+
+    let request = tcp_diag_request(family, port_id);
     let sent = socket
         .send_to(&request, &kernel, libc::MSG_DONTWAIT)
         .map_err(acquisition_io)?;
@@ -7144,6 +7149,53 @@ mod tests {
             parsed.rows[0].name_sha256,
             "94e42880b01c85d2d11cccb5c2846e5863baf3d2a7a032443dedbb2e2d97473c"
         );
+    }
+
+    #[test]
+    fn tcp_dump_matches_observer_cases_without_requesting_unrelated_connections() {
+        #[derive(Deserialize)]
+        struct Case {
+            family: String,
+            address: IpAddr,
+            bind_class: String,
+            socket_uid: u32,
+        }
+        let cases: Vec<Case> =
+            serde_json::from_str(include_str!("../tests/fixtures/tcp-listeners.json")).unwrap();
+        for case in cases {
+            let family = parse_family(&case.family).unwrap();
+            let request = tcp_diag_request(family, 42);
+            let mut message = [0_u8; 72];
+            match case.address {
+                IpAddr::V4(ip) => {
+                    message[0] = libc::AF_INET as u8;
+                    message[8..12].copy_from_slice(&ip.octets());
+                }
+                IpAddr::V6(ip) => {
+                    message[0] = libc::AF_INET6 as u8;
+                    message[8..24].copy_from_slice(&ip.octets());
+                }
+            }
+            assert_eq!(request[16], message[0]);
+            assert_eq!(request[17], libc::IPPROTO_TCP as u8);
+            // TCP_LISTEN only, no endpoint or cookie filter.
+            assert_eq!(request[20..24], (1_u32 << 10).to_ne_bytes());
+            assert_eq!(request[24..64], [0; 40]);
+            assert_eq!(request[64..], [0xff; 8]);
+
+            message[1] = 10;
+            message[4..6].copy_from_slice(&8080_u16.to_be_bytes());
+            message[64..68].copy_from_slice(&case.socket_uid.to_ne_bytes());
+            message[68..72].copy_from_slice(&42_u32.to_ne_bytes());
+            let listener = parse_diag_listener(&message, family).unwrap();
+            assert_eq!(
+                listener.bind_class,
+                parse_bind_class(&case.bind_class).unwrap()
+            );
+            assert_eq!(listener.port, 8080);
+            assert_eq!(listener.socket_uid, case.socket_uid);
+            assert_eq!(listener.inode, 42);
+        }
     }
 
     #[test]

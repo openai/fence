@@ -457,6 +457,9 @@ from dns_evidence import validate_materialization_rejections
 report_path, dns_path, production_path = (pathlib.Path(item) for item in sys.argv[1:4])
 scenario = sys.argv[4]
 if scenario == "healthy":
+    import os
+    from host_observation import _read_listener_tables
+
     former_table_limit = 1024 * 1024
 
     def time_wait_bytes(destination):
@@ -484,6 +487,15 @@ if scenario == "healthy":
                 break
         else:
             raise SystemExit("test TIME_WAIT sockets did not exceed the former TCP table bound")
+
+        # The CI observer must still see the live listener above the former limit.
+        _, rows, malformed, unavailable, bounds = _read_listener_tables(pathlib.Path("/proc"))
+        inode = os.fstat(listener.fileno()).st_ino
+        require(not malformed and not unavailable and not bounds, "CI listener inventory incomplete under TCP churn")
+        require(
+            sum(row["inode"] == inode and row["port"] == address[1] for row in rows) == 1,
+            "CI observer missed the live listener under TCP churn",
+        )
 
     resident = json.loads(report_path.read_bytes())["resident_health"]
     target_sequence = resident["verification_sequence"] + 2
