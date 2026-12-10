@@ -421,7 +421,7 @@ function captureServiceStatus(unit: string): ReturnType<typeof capture> {
   ]);
 }
 
-function emitServiceDiagnostics(unit: string, observation: string): void {
+function captureServiceDiagnostics(unit: string) {
   const status = captureServiceStatus(unit);
   const journal = capture("/usr/bin/journalctl", [
     "--no-pager",
@@ -432,6 +432,11 @@ function emitServiceDiagnostics(unit: string, observation: string): void {
     "--output",
     "cat",
   ]);
+  return { status, journal };
+}
+
+function emitServiceDiagnostics(unit: string, observation: string): void {
+  const { status, journal } = captureServiceDiagnostics(unit);
   emitCapturedServiceDiagnostics(unit, status, journal);
   log.info(observation);
 }
@@ -1072,4 +1077,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { dnsStartupDiagnosticFromJournal, emitCapturedServiceDiagnostics, emitError, fenceErrorCodeFromJournal, hostedListenerRecovered, launchResidentService, localControlDiagnosticFromJournal, lockdownCommandDiagnosticFromJournal, main, provisionalCleanupPreservationReason, residentServiceArgs, resolverLayoutDiagnosticFromJournal, run, terminalServiceStatus };
+module.exports = { captureServiceDiagnostics, dnsStartupDiagnosticFromJournal, emitCapturedServiceDiagnostics, emitError, fenceErrorCodeFromJournal, hostedListenerRecovered, launchResidentService, localControlDiagnosticFromJournal, lockdownCommandDiagnosticFromJournal, main, parseServiceProperties, provisionalCleanupPreservationReason, reportedStartupFailure, residentServiceArgs, resolverLayoutDiagnosticFromJournal, run, terminalServiceStatus };

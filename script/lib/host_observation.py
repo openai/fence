@@ -1605,6 +1605,75 @@ def _security_relevant_private_stability_key(snapshot):
     }
 
 
+def _tcp_owner_hint(listener):
+    # A service association is a lead, never proof of the executable's identity.
+    if listener["instances"] != 1 or len(listener["owners"]) != 1:
+        return "unknown"
+    owner = listener["owners"][0]
+    if (owner["processes"] != 1 or owner["canonical_executable"] != UNREVIEWED_EXECUTABLE_PATH
+            or owner["unified_cgroup"] == UNREVIEWED_CGROUP):
+        return "unknown"
+    if owner["uid"] != 0 or listener["bind_class"] != "loopback":
+        return "other"
+    return {
+        "/system.slice/egress-outbound-proxy.service": "hosted_proxy",
+        "/system.slice/egress-dns-resolver.service": "hosted_resolver",
+    }.get(owner["unified_cgroup"], "other")
+
+
+def inventory_diagnostic(inventory, ubuntu26=False):
+    """Summarize the validated observation without changing the evidence or scanning again."""
+    validate_local_control_inventory(inventory, ubuntu26)
+    if inventory["status"] == "stable":
+        return None
+    snapshot = inventory["snapshot"]
+    unavailable = snapshot["unavailable_inputs"]
+    bounds = snapshot["bounds_exceeded"]
+    summary = (
+        f"attempts={inventory['attempts']}; unavailable={','.join(unavailable) or 'none'}; "
+        f"bounds={','.join(bounds) or 'none'}"
+    )
+    # An unstable pair or a partial scan cannot reliably attribute a rejection.
+    if not inventory["stable"] or bounds or unavailable != ["socket_ownership"]:
+        return summary
+
+    details = set()
+    hints = set()
+    if any(not _owner_identity_reviewed(p) for p in snapshot["root_container_processes"]):
+        details.add("container/identity_not_reviewed")
+    for kind in ("tcp", "unix"):
+        for listener in snapshot[kind + "_listeners"]:
+            if listener["ownership_complete"]:
+                continue
+            scope = kind
+            if kind == "tcp":
+                hints.add(_tcp_owner_hint(listener))
+            elif listener["socket_type"] == "stream" and listener["name_kind"] == "filesystem":
+                if listener["name_sha256"] in SNAPD_SOCKET_NAMES:
+                    scope = "snap"
+                elif listener["name_sha256"] == ACPID_SOCKET_NAME:
+                    scope = "acpi"
+            owners = listener["owners"]
+            if not owners:
+                details.add(f"{scope}/no_owner_observed")
+                continue
+            executable = any(o["canonical_executable"] == UNREVIEWED_EXECUTABLE_PATH for o in owners)
+            group = any(o["unified_cgroup"] == UNREVIEWED_CGROUP for o in owners)
+            if executable:
+                details.add(f"{scope}/executable_unverified")
+            if group:
+                details.add(f"{scope}/cgroup_unverified")
+            if not executable and not group:
+                details.add(f"{scope}/ownership_incomplete")
+    summary += "; inventory_detail=" + (",".join(sorted(details)) or "unknown")
+    if hints:
+        # Two distinct rejected listeners can each have an unambiguous service hint.
+        if len(hints) > 1 and hints != {"hosted_proxy", "hosted_resolver"}:
+            hints = {"unknown"}
+        summary += "; tcp_owner_hint=" + ",".join(sorted(hints))
+    return summary
+
+
 def observe_local_control_inventory(
     filesystem_socket_access=None, sample=None, sleeper=time.sleep, ubuntu26=False
 ):
@@ -2514,6 +2583,95 @@ class HostObservationTests(unittest.TestCase):
         }
         snapshot.update(updates)
         return snapshot
+
+    def test_preflight_attributes_only_rejected_owners_without_disclosing_evidence(self):
+        def rejected(inode, group):
+            return {
+                "_socket_inode": inode, "_socket_uid": 0, "family": "ipv4",
+                "bind_class": "loopback", "port": 43210 + inode,
+                "owners": [self._private_owner(
+                    executable=UNREVIEWED_EXECUTABLE_PATH, basename="private-fixture",
+                    cgroup=group, identity_complete=False,
+                )],
+                "ownership_complete": False,
+            }
+
+        proxy = rejected(1, "/system.slice/egress-outbound-proxy.service")
+        resolver = rejected(2, "/system.slice/egress-dns-resolver.service")
+        other = rejected(3, "/system.slice/egress-outbound-proxy-copy.service")
+        ambiguous = copy.deepcopy(proxy)
+        ambiguous["owners"].append(self._private_owner(pin=(11, 101, 1, 3)))
+        unprivileged = copy.deepcopy(proxy)
+        unprivileged["owners"][0]["uid"] = 1000
+        for rows, hint in (
+            ([proxy], "hosted_proxy"), ([resolver], "hosted_resolver"),
+            ([proxy, resolver], "hosted_proxy,hosted_resolver"),
+            ([other], "other"), ([proxy, other], "unknown"), ([ambiguous], "unknown"),
+            ([unprivileged], "other"), ([{**proxy, "bind_class": "wildcard"}], "other"),
+        ):
+            snapshot = self._private_snapshot(tcp_listeners=rows)
+            inventory = observe_local_control_inventory(sample=lambda: snapshot, sleeper=lambda _: None)
+            before = copy.deepcopy(inventory)
+            self.assertEqual(inventory_diagnostic(inventory),
+                "attempts=1; unavailable=socket_ownership; bounds=none; "
+                f"inventory_detail=tcp/executable_unverified; tcp_owner_hint={hint}")
+            self.assertEqual(inventory, before)
+            self.assertEqual(inventory["status"], "unavailable")
+            self.assertFalse(inventory["snapshot"]["ownership_complete"])
+
+        snapshot = self._private_snapshot(tcp_listeners=[rejected(1, UNREVIEWED_CGROUP)])
+        inventory = observe_local_control_inventory(sample=lambda: snapshot, sleeper=lambda _: None)
+        self.assertEqual(inventory_diagnostic(inventory),
+            "attempts=1; unavailable=socket_ownership; bounds=none; "
+            "inventory_detail=tcp/cgroup_unverified,tcp/executable_unverified; tcp_owner_hint=unknown")
+
+    def test_preflight_separates_missing_owners_from_unstable_or_partial_scans(self):
+        snapshot = self._collect_tcp(({}, set(), set(), [], set(), set(), 1, 1))
+
+        def observe():
+            return observe_local_control_inventory(sample=lambda: snapshot, sleeper=lambda _: None)
+
+        self.assertEqual(inventory_diagnostic(observe()),
+            "attempts=1; unavailable=socket_ownership; bounds=none; "
+            "inventory_detail=tcp/no_owner_observed; tcp_owner_hint=unknown")
+        snapshot["_unavailable_inputs"] = ["process_identity_drift"]
+        self.assertEqual(inventory_diagnostic(observe()),
+            "attempts=1; unavailable=process_identity_drift,socket_ownership; bounds=none")
+        snapshot["_unavailable_inputs"] = []
+        snapshot["_bounds_exceeded"] = ["total_fds"]
+        self.assertEqual(inventory_diagnostic(observe()),
+            "attempts=1; unavailable=socket_ownership; bounds=total_fds")
+        snapshot["_bounds_exceeded"] = []
+        empty = self._private_snapshot()
+        samples = iter([empty, snapshot] * STABILITY_ATTEMPTS)
+        unstable = observe_local_control_inventory(sample=lambda: next(samples), sleeper=lambda _: None)
+        self.assertEqual(unstable["status"], "unstable")
+        self.assertEqual(inventory_diagnostic(unstable),
+            f"attempts={STABILITY_ATTEMPTS}; unavailable=socket_ownership; bounds=none")
+        snapshot = empty
+        self.assertIsNone(inventory_diagnostic(observe()))
+        invalid = observe()
+        invalid["snapshot"]["unavailable_inputs"] = ["private\n::error::injected"]
+        with self.assertRaises(ValueError):
+            inventory_diagnostic(invalid)
+
+    def test_preflight_distinguishes_snap_from_unrelated_unix_and_container_failures(self):
+        snapshot = self._private_snapshot(
+            unix_listeners=[
+                {"_socket_inode": i, "socket_type": "stream", "name_kind": "filesystem",
+                 "name_sha256": name, "runner_reachable": True, "owners": [],
+                 "ownership_complete": False}
+                for i, name in enumerate([*SNAPD_SOCKET_NAMES, ACPID_SOCKET_NAME, "a" * 64], 1)
+            ],
+            root_container_processes=[{
+                "_process_pin": (21, 200, 3, 4), "uid": 0, "executable_basename": "dockerd",
+                "canonical_executable": UNREVIEWED_EXECUTABLE_PATH, "unified_cgroup": UNREVIEWED_CGROUP,
+            }],
+        )
+        inventory = observe_local_control_inventory(sample=lambda: snapshot, sleeper=lambda _: None)
+        self.assertEqual(inventory_diagnostic(inventory),
+            "attempts=1; unavailable=socket_ownership; bounds=none; inventory_detail="
+            "acpi/no_owner_observed,container/identity_not_reviewed,snap/no_owner_observed,unix/no_owner_observed")
 
     def _collect_tcp(self, scan, socket_uid=0):
         tcp = self._tcp_header() + (

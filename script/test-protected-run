@@ -382,65 +382,17 @@ while time.monotonic() < deadline:
     time.sleep(0.1)
 
 if report is None or report.get("setup_status") != expected["resident"]:
-    properties = subprocess.run(
-        [
-            "/usr/bin/systemctl",
-            "show",
-            unit,
-            "--property=LoadState",
-            "--property=ActiveState",
-            "--property=SubState",
-            "--property=Result",
-            "--property=ExecMainCode",
-            "--property=ExecMainStatus",
-        ],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    unit_state = {}
-    for line in properties.stdout.splitlines():
-        key, separator, value = line.partition("=")
-        if separator:
-            unit_state[key] = value
-
-    journal = subprocess.run(
-        [
-            "/usr/bin/journalctl",
-            "--unit",
-            unit,
-            "--no-pager",
-            "--output=cat",
-            "--lines=20",
-        ],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    service_error_codes = []
-    for line in journal.stdout.splitlines():
-        try:
-            entry = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        code = entry.get("error", {}).get("code")
-        if isinstance(code, str) and code not in service_error_codes:
-            service_error_codes.append(code)
-
-    diagnostic = {
-        "critical_codes": [
-            item.get("code")
-            for item in (report or {}).get("critical_findings", [])
-        ][:8],
-        "dns_routing_status": (dns or {}).get("routing_status"),
-        "network_application_status": (report or {}).get("network_application_status"),
-        "network_verification_status": (report or {}).get("network_verification_status"),
-        "readiness_status": (report or {}).get("readiness_status"),
-        "report_present": report is not None,
-        "service_error_codes": service_error_codes[:8],
-        "setup_status": (report or {}).get("setup_status"),
-        "unit_state": unit_state,
-    }
+    # Only the Action's bounded, allowlisted summary may leave the runner.
+    # A missing diagnostic must never replace the original readiness failure.
+    try:
+        summary = subprocess.run(
+            ["node", "script/lib/integration_diagnostics.cts", unit],
+            check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=6,
+        )
+        diagnostic = json.loads(summary.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        diagnostic = {}
+    diagnostic["report_present"] = report is not None
     print("bounded protected startup evidence: " + json.dumps(
         diagnostic,
         sort_keys=True,

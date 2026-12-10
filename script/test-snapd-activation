@@ -47,16 +47,24 @@ case "${1:-}:$#" in
     ;;
   saved:2)
     [[ "$2" == active || "$2" == idle ]] || die "expected an idle or active observation"
-    /usr/bin/python3 -I - "$RUNNER_TEMP/fence-hosted-runner-observation.json" "$2" <<'PY'
+    /usr/bin/python3 -I -B - "$RUNNER_TEMP/fence-hosted-runner-observation.json" "$2" <<'PY'
 import hashlib
 import json
 import sys
 
-with open(sys.argv[1], encoding="utf-8") as handle:
-    inventory = json.load(handle)["local_control_inventory"]
+sys.path.insert(0, "script/lib")
+from host_observation import MAX_SCHEMA4_OUTPUT_BYTES, _bounded_read, inventory_diagnostic, validate_schema4_observation
+
+try:
+    encoded = _bounded_read(sys.argv[1], MAX_SCHEMA4_OUTPUT_BYTES)
+    observation = validate_schema4_observation(json.loads(encoded))
+except (OSError, TypeError, ValueError, KeyError, RecursionError):
+    raise SystemExit("saved runner observation was invalid") from None
+inventory = observation["local_control_inventory"]
 snapshot = inventory["snapshot"]
 if inventory["stable"] is not True or snapshot["ownership_complete"] is not True:
-    raise SystemExit("saved ownership observation was incomplete")
+    detail = inventory_diagnostic(inventory, observation["host"]["os_version_id"] == "26.04")
+    raise SystemExit("saved ownership observation was incomplete: " + detail)
 owners = [(0, "systemd", "/usr/lib/systemd/systemd", "/init.scope", 1)]
 if sys.argv[2] == "active":
     owners.append((0, "snapd", "/usr/lib/snapd/snapd", "/system.slice/snapd.service", 1))

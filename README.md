@@ -116,6 +116,8 @@ Run Fence once per job, before checkout. In block mode it verifies that the fire
 
 If [setup fails](docs/troubleshooting.md#fence-fails-to-start), start with that error even if the post hook also fails. For local service errors, check [socket verification](docs/troubleshooting.md#socket-verification) and [incomplete socket inventory](docs/troubleshooting.md#incomplete-socket-inventory). If setup succeeded, the [post hook](docs/troubleshooting.md#post-job-evidence-validation-fails) can still fail the job when it can't verify readiness or continued protection. For a rejected TCP owner, `tcp_mismatch` can narrow down which executable check failed without exposing runner details.
 
+In Fence's own CI, check the runner observation step first. An incomplete [preflight inventory](docs/troubleshooting.md#incomplete-socket-inventory) can stop a test before Fence starts.
+
 ## Network Reports 📋
 
 After validating the evidence, Fence writes a network activity table and a `FENCE_REPORT_JSON=` line to the post-job log. It also adds the table to the job summary when available. Anyone who can read the job log can [fetch the report](docs/how-it-works.md#fetch-a-report).

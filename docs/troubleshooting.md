@@ -49,6 +49,10 @@ Either label can be `unverified` when the evidence is insufficient. These labels
 
 ### Incomplete socket inventory
 
+In Fence's own CI, `Hosted runner inventory diagnostic` describes the preflight before Fence starts. Check `unavailable` and `bounds` in the observation step even if the next step reports a Snap failure. That step checks the entire saved inventory. When both samples match and only socket ownership is incomplete, `inventory_detail` identifies the affected class and the missing evidence. A `tcp_owner_hint` of `hosted_proxy` or `hosted_resolver` means the service group matched. It doesn't verify the executable or establish the cause.
+
+If the native service already started, check `service_diagnostic` in the integration log. These tests use the Action's checks for recognized failure labels. Missing or ambiguous details leave the cause unverified and the job failed.
+
 `hosted_egress_unverified` means Fence couldn't confirm the optional hosted service pair. `hosted_egress_guard_unverified` means Fence couldn't verify the directory mounts or their cleanup. A TCP rejection alone doesn't identify the pair. Check the [security tradeoff](security.md#hosted-networking) before opting in. A successful setup logs `hosted_egress_active=true` only when Fence actually recognized the pair. `hosted_listener_startup=verified_after_retry` means the proxy was missing from an early scan and later passed two consecutive checks.
 
 `local_control_inventory_unavailable` means Fence could not fully inspect local services and their socket owners. Fence retries read failures within a fixed limit. At startup, it can also retry if the only missing detail is who owns a known socket. It won't accept an unexpected owner or start with incomplete checks, even in audit mode. The setup error can include the scan status, attempt count, and fixed reason codes, without process names or paths. An allowlist change will not fix this error.

@@ -703,6 +703,7 @@ if sys.argv[4]:
     ):
         fail("observed host differs from the requested Ubuntu runner label")
 
+ubuntu26 = (os_identity["id"], os_identity["version_id"], platform.machine()) == ("ubuntu", "26.04", "x86_64")
 result = {
     "schema_version": 4,
     "observation": "hosted_runner_fingerprint_candidate",
@@ -761,8 +762,7 @@ result = {
         filesystem_socket_access=lambda path: runner_access(
             path, os.W_OK, identity
         ),
-        ubuntu26=(os_identity["id"], os_identity["version_id"], platform.machine())
-        == ("ubuntu", "26.04", "x86_64"),
+        ubuntu26=ubuntu26,
     ),
     "next_step": "review_closed_host_invariants_before_any_enforcement_change",
 }
@@ -779,4 +779,7 @@ except OSError:
 with os.fdopen(descriptor, "w", encoding="utf-8") as destination:
     destination.write(encoded)
 print("Hosted runner inventory status: " + result["local_control_inventory"]["status"])
+diagnostic = helper.inventory_diagnostic(result["local_control_inventory"], ubuntu26)
+if diagnostic:
+    print("Hosted runner inventory diagnostic: " + diagnostic)
 PY
