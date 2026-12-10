@@ -43,7 +43,6 @@ import importlib.util
 import json
 import os
 import pathlib
-import platform
 import pwd
 import re
 import secrets
@@ -63,7 +62,6 @@ validate_schema4_observation = helper.validate_schema4_observation
 bounded_command_output = helper.bounded_command_output
 bounded_directory_entries = helper.bounded_directory_entries
 bounded_file_lines = helper.bounded_file_lines
-bounded_read = helper._bounded_read
 bounded_waitpid = helper.bounded_waitpid
 canonical_sudo_sources = helper.canonical_sudo_sources
 public_fixed_canonical_target = helper.public_fixed_canonical_target
@@ -79,7 +77,6 @@ sudo_policy_sha256 = helper.sudo_policy_sha256
 MAX_OUTPUT_BYTES = helper.MAX_SCHEMA4_OUTPUT_BYTES
 MAX_POLICY_SOURCE_BYTES = 256 * 1024
 MAX_CGROUP_PROCS_BYTES = 16 * 1024
-MAX_OS_RELEASE_BYTES = 4096
 MAX_POLICY_SOURCES = helper.MAX_SCHEMA4_POLICY_SOURCES
 MAX_AZURE_PLATFORM_AGENT_PROCESSES = helper.MAX_SCHEMA4_AZURE_PROCESSES
 FIXED_PATHS = list(helper.SCHEMA4_REQUIRED_PATHS)
@@ -644,6 +641,8 @@ def validate_result(result):
     return encoded
 
 
+version = helper.read_ubuntu_version(sys.argv[4] or None)
+ubuntu26 = helper.UBUNTU_LAYOUTS[version] == "ubuntu26"
 identity = runner_identity(sys.argv[1])
 sudo_sources = []
 main_sudoers = regular_file_observation("/etc/sudoers", sys.argv[1], identity)
@@ -681,52 +680,15 @@ docker_workload_count = (
     None if docker_ps is None else len([line for line in docker_ps.splitlines() if line])
 )
 
-os_identity = {"id": "unknown", "version_id": "unknown"}
-try:
-    os_release = bounded_read("/etc/os-release", MAX_OS_RELEASE_BYTES).decode(
-        "utf-8", errors="strict"
-    )
-    for line in os_release.splitlines():
-        key, _, value = line.partition("=")
-        if key in {"ID", "VERSION_ID"}:
-            os_identity[key.lower()] = value.strip().strip('"')[:64]
-except (FileNotFoundError, OSError, UnicodeDecodeError, ValueError):
-    pass
-
-if sys.argv[4]:
-    version = os_identity["version_id"]
-    if (
-        os_identity["id"] != "ubuntu"
-        or not helper.supported_ubuntu_lts_version(version)
-        or platform.machine() != "x86_64"
-        or sys.argv[4] not in ("ubuntu-latest", f"ubuntu-{version}")
-    ):
-        fail("observed host differs from the requested Ubuntu runner label")
-
-ubuntu26 = (os_identity["id"], os_identity["version_id"], platform.machine()) == ("ubuntu", "26.04", "x86_64")
 result = {
     "schema_version": 4,
     "observation": "hosted_runner_fingerprint_candidate",
     "status": "observation_only_no_protection",
     "protected_target": "github_hosted_ubuntu_24_04_x86_64",
     "host": {
-        "os_id": public_host_identity(
-            os_identity["id"],
-            helper.SCHEMA4_REVIEWED_OS_ID,
-            helper.UNREVIEWED_OS_ID,
-        ),
-        "os_version_id": public_host_identity(
-            os_identity["version_id"],
-            os_identity["version_id"]
-            if helper.supported_ubuntu_lts_version(os_identity["version_id"])
-            else helper.SCHEMA4_REVIEWED_OS_VERSION_ID,
-            helper.UNREVIEWED_OS_VERSION_ID,
-        ),
-        "architecture": public_host_identity(
-            platform.machine(),
-            helper.SCHEMA4_REVIEWED_ARCHITECTURE,
-            helper.UNREVIEWED_ARCHITECTURE,
-        ),
+        "os_id": helper.SCHEMA4_REVIEWED_OS_ID,
+        "os_version_id": version,
+        "architecture": helper.SCHEMA4_REVIEWED_ARCHITECTURE,
         "runner_principal": public_host_identity(
             sys.argv[1],
             helper.SCHEMA4_REVIEWED_RUNNER_PRINCIPAL,

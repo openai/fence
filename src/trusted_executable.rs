@@ -2,7 +2,8 @@ mod ubuntu26;
 
 use crate::hosted_runner::{
     AcceptedLocalControlInventoryV2, AcceptedPermissionAncestorV2, AcceptedTrustedExecutableV2,
-    hosted_runner_fingerprint_requirement, reviewed_ubuntu_version,
+    hosted_runner_fingerprint_requirement,
+    ubuntu::{UbuntuLayout, UbuntuRelease},
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -364,6 +365,7 @@ pub(crate) fn spawn_docker_probe_group_kill(leader: u32) -> Result<Child, Truste
 #[derive(Debug)]
 pub(crate) struct TrustedExecutableSet {
     executables: BTreeMap<TrustedExecutable, PinnedExecutable>,
+    ubuntu_release: UbuntuRelease,
     ubuntu26: Option<ubuntu26::Layout>,
     manager_helper: OnceLock<PinnedExecutable>,
     pub(crate) manager_files: OnceLock<crate::local_control::ManagerFiles>,
@@ -374,10 +376,13 @@ pub(crate) struct TrustedExecutableSet {
 
 impl TrustedExecutableSet {
     pub(crate) fn capture_reviewed_hosted() -> Result<Self, TrustedExecutableError> {
-        let is_ubuntu26 = normalize_reviewed_host_ancestors()?;
+        let ubuntu_release = normalize_reviewed_host_ancestors()?;
         let specs = reviewed_hosted_specs()?;
         let standard_descriptor_reservations = reserve_standard_descriptors()?;
-        let ubuntu26 = is_ubuntu26.then(ubuntu26::Layout::capture).transpose()?;
+        let ubuntu26 = (ubuntu_release.layout == UbuntuLayout::Ubuntu26)
+            .then(ubuntu26::Layout::capture)
+            .transpose()?;
+        let is_ubuntu26 = ubuntu26.is_some();
         let mut executables = BTreeMap::new();
         for spec in &specs {
             if spec.executable == TrustedExecutable::Docker
@@ -428,6 +433,7 @@ impl TrustedExecutableSet {
         drop(standard_descriptor_reservations);
         let set = Self {
             executables,
+            ubuntu_release,
             ubuntu26,
             manager_helper: OnceLock::new(),
             manager_files: OnceLock::new(),
@@ -507,6 +513,10 @@ impl TrustedExecutableSet {
 
     pub(crate) fn reviewed_runner(&self) -> Result<(u32, u32), TrustedExecutableError> {
         reviewed_runner_identity(&self.reviewed_passwd()?)
+    }
+
+    pub(crate) fn matches_ubuntu_release(&self, contents: &[u8]) -> bool {
+        UbuntuRelease::parse(contents) == Some(self.ubuntu_release)
     }
 
     pub(crate) fn uses_ubuntu26_layout(&self) -> bool {
@@ -694,7 +704,7 @@ struct ReviewedHostDirectory {
     metadata: fs::Metadata,
 }
 
-fn normalize_reviewed_host_ancestors() -> Result<bool, TrustedExecutableError> {
+fn normalize_reviewed_host_ancestors() -> Result<UbuntuRelease, TrustedExecutableError> {
     if std::env::consts::ARCH != "x86_64"
         || fs::metadata("/proc/self")
             .map_err(|_| TrustedExecutableError::unavailable())?
@@ -716,7 +726,7 @@ fn normalize_reviewed_host_ancestors() -> Result<bool, TrustedExecutableError> {
     let usr = open_reviewed_directory(REVIEWED_HOST_ANCESTORS[1])?;
     let (passwd_descriptor, passwd) = read_reviewed_host_file(&etc.descriptor, "passwd")?;
     let runner = reviewed_runner_identity(&passwd)?;
-    let is_ubuntu26 = verify_reviewed_host_image(&usr.descriptor)?;
+    let release = verify_reviewed_host_image(&usr.descriptor)?;
 
     for ancestor in [&etc, &usr] {
         validate_repairable_ancestor(ancestor, runner)?;
@@ -744,10 +754,10 @@ fn normalize_reviewed_host_ancestors() -> Result<bool, TrustedExecutableError> {
     {
         return Err(TrustedExecutableError::unavailable());
     }
-    if verify_reviewed_host_image(&usr.descriptor)? != is_ubuntu26 {
+    if verify_reviewed_host_image(&usr.descriptor)? != release {
         return Err(TrustedExecutableError::unavailable());
     }
-    Ok(is_ubuntu26)
+    Ok(release)
 }
 
 fn open_reviewed_directory(
@@ -864,7 +874,7 @@ fn reviewed_account_identity(
     Ok((uid, gid))
 }
 
-fn verify_reviewed_host_image(usr: &File) -> Result<bool, TrustedExecutableError> {
+fn verify_reviewed_host_image(usr: &File) -> Result<UbuntuRelease, TrustedExecutableError> {
     let path = format!("/proc/self/fd/{}/lib", usr.as_raw_fd());
     let lib = OpenOptions::new()
         .read(true)
@@ -888,15 +898,7 @@ fn verify_reviewed_host_image(usr: &File) -> Result<bool, TrustedExecutableError
         return Err(TrustedExecutableError::unavailable());
     }
     let (_, contents) = read_reviewed_host_file(&lib, "os-release")?;
-    reviewed_host_os_release(&contents)
-        .map(|version| version == "26.04")
-        .ok_or_else(TrustedExecutableError::unavailable)
-}
-
-fn reviewed_host_os_release(contents: &[u8]) -> Option<&str> {
-    std::str::from_utf8(contents)
-        .ok()
-        .and_then(reviewed_ubuntu_version)
+    UbuntuRelease::parse(&contents).ok_or_else(TrustedExecutableError::unavailable)
 }
 
 fn validate_repairable_ancestor(
@@ -1005,6 +1007,29 @@ mod tests {
     const TEST_EXECUTABLE_MODE: u32 = 0o755;
     static TEST_DIRECTORY_INDEX: AtomicUsize = AtomicUsize::new(0);
 
+    pub(super) fn test_set(ubuntu26: Option<ubuntu26::Layout>) -> TrustedExecutableSet {
+        let version = if ubuntu26.is_some() { "26.04" } else { "24.04" };
+        let contents = format!("ID=ubuntu\nVERSION_ID={version}\n");
+        TrustedExecutableSet {
+            executables: BTreeMap::new(),
+            ubuntu_release: UbuntuRelease::parse(contents.as_bytes()).unwrap(),
+            ubuntu26,
+            manager_helper: OnceLock::new(),
+            manager_files: OnceLock::new(),
+            hosted_egress: OnceLock::new(),
+            socket_failure: OnceLock::new(),
+        }
+    }
+
+    #[test]
+    fn host_release_must_match_even_when_two_versions_share_a_layout() {
+        let set = test_set(None);
+        assert!(set.matches_ubuntu_release(b"VERSION_ID=\"24.04\"\nID=ubuntu\n"));
+        assert!(!set.matches_ubuntu_release(b"ID=ubuntu\nVERSION_ID=28.04\n"));
+        assert!(!set.matches_ubuntu_release(b"ID=ubuntu\nVERSION_ID=26.04\n"));
+        assert!(!set.matches_ubuntu_release(b"ID=ubuntu\nID=ubuntu\nVERSION_ID=24.04\n"));
+    }
+
     pub(super) fn test_directory() -> PathBuf {
         let index = TEST_DIRECTORY_INDEX.fetch_add(1, Ordering::Relaxed);
         let root = PathBuf::from(format!(
@@ -1109,7 +1134,7 @@ mod tests {
             b"ID=ubuntu\nVERSION_ID=\"26.04\"\n".as_slice(),
             b"ID=ubuntu\nVERSION_ID=24.04\n".as_slice(),
         ] {
-            assert!(reviewed_host_os_release(supported).is_some());
+            assert!(UbuntuRelease::parse(supported).is_some());
         }
         for unsupported in [
             b"ID=debian\nVERSION_ID=\"24.04\"\n".as_slice(),
@@ -1117,7 +1142,7 @@ mod tests {
             b"ID=ubuntu\nVERSION_ID=\"42.04\"\n".as_slice(),
             b"ID=ubuntu\n".as_slice(),
         ] {
-            assert!(reviewed_host_os_release(unsupported).is_none());
+            assert!(UbuntuRelease::parse(unsupported).is_none());
         }
     }
 
@@ -1307,11 +1332,7 @@ mod tests {
         );
         let set = TrustedExecutableSet {
             executables,
-            ubuntu26: None,
-            manager_helper: OnceLock::new(),
-            manager_files: OnceLock::new(),
-            hosted_egress: OnceLock::new(),
-            socket_failure: OnceLock::new(),
+            ..test_set(None)
         };
 
         let command = set

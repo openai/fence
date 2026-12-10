@@ -9,6 +9,7 @@ import ipaddress
 import json
 import os
 import pathlib
+import platform
 import re
 import selectors
 import signal
@@ -120,9 +121,7 @@ SCHEMA4_PROBE_RESULTS = {
     "unavailable",
 }
 SCHEMA4_REVIEWED_OS_ID = "ubuntu"
-SCHEMA4_REVIEWED_OS_VERSION_ID = "24.04"
-MIN_REVIEWED_UBUNTU_LTS_YEAR = 24
-MAX_REVIEWED_UBUNTU_LTS_YEAR = 40
+MAX_OS_RELEASE_BYTES = 4096
 SCHEMA4_REVIEWED_ARCHITECTURE = "x86_64"
 SCHEMA4_REVIEWED_RUNNER_PRINCIPAL = "runner"
 SCHEMA4_REVIEWED_RUNNER_GROUPS = frozenset(
@@ -233,10 +232,9 @@ DERIVED_UNAVAILABLE_REASONS = {
 
 UNREVIEWED_EXECUTABLE_PATH = "unreviewed_executable_path"
 UNREVIEWED_CGROUP = "unreviewed_cgroup"
-SERVICE_RULES = json.loads(
-    (pathlib.Path(__file__).resolve().parents[2] / "src/hosted_runner/service_fingerprints.json")
-    .read_text(encoding="utf-8")
-)
+HOST_RULES = pathlib.Path(__file__).resolve().parents[2] / "src/hosted_runner"
+UBUNTU_LAYOUTS = json.loads((HOST_RULES / "ubuntu_releases.json").read_text(encoding="utf-8"))
+SERVICE_RULES = json.loads((HOST_RULES / "service_fingerprints.json").read_text(encoding="utf-8"))
 COMMON_SERVICES = SERVICE_RULES["common"]
 SYSTEMD_EXECUTABLE = COMMON_SERVICES["systemd"]["executable"]
 SYSTEMD_CGROUP = COMMON_SERVICES["systemd"]["cgroup"]
@@ -299,16 +297,51 @@ def sudo_policy_sha256(name, contents):
 
 
 def supported_ubuntu_lts_version(value):
-    if not isinstance(value, str):
-        return False
-    match = re.fullmatch(r"([0-9]{2})\.04", value)
-    if match is None:
-        return False
-    year = int(match.group(1))
-    return (
-        MIN_REVIEWED_UBUNTU_LTS_YEAR <= year <= MAX_REVIEWED_UBUNTU_LTS_YEAR
-        and year % 2 == 0
+    return isinstance(value, str) and UBUNTU_LAYOUTS.get(value) in ("base", "ubuntu26")
+
+
+def reviewed_ubuntu_version(contents):
+    if len(contents) > MAX_OS_RELEASE_BYTES:
+        return None
+    try:
+        text = contents.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    fields = {}
+    for line in text.replace("\r\n", "\n").split("\n"):
+        key, separator, value = line.partition("=")
+        if not separator or key not in ("ID", "VERSION_ID"):
+            continue
+        if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
+            value = value[1:-1]
+        if '"' in value or key in fields:
+            return None
+        fields[key] = value
+    version = fields.get("VERSION_ID")
+    if fields.get("ID") == SCHEMA4_REVIEWED_OS_ID and supported_ubuntu_lts_version(version):
+        return version
+    return None
+
+
+def matches_ubuntu_runner(version, requested_runner):
+    return supported_ubuntu_lts_version(version) and requested_runner in (
+        None, "ubuntu-latest", f"ubuntu-{version}"
     )
+
+
+def read_ubuntu_version(requested_runner=None):
+    try:
+        system = reviewed_ubuntu_version(_bounded_read("/usr/lib/os-release", MAX_OS_RELEASE_BYTES))
+        host = reviewed_ubuntu_version(_bounded_read("/etc/os-release", MAX_OS_RELEASE_BYTES))
+    except (OSError, ValueError):
+        raise SystemExit("could not read the Ubuntu release") from None
+    if (
+        system != host
+        or platform.machine() != SCHEMA4_REVIEWED_ARCHITECTURE
+        or not matches_ubuntu_runner(system, requested_runner)
+    ):
+        raise SystemExit("unsupported or inconsistent Ubuntu runner identity")
+    return system
 
 
 def public_host_identity(value, reviewed, unreviewed):
@@ -2184,8 +2217,11 @@ def validate_schema4_observation(observation):
     host = observation["host"]
     validate_local_control_inventory(
         observation["local_control_inventory"],
-        ubuntu26=(host["os_id"], host["os_version_id"], host["architecture"])
-        == ("ubuntu", "26.04", "x86_64"),
+        ubuntu26=(
+            host["os_id"] == SCHEMA4_REVIEWED_OS_ID
+            and host["architecture"] == SCHEMA4_REVIEWED_ARCHITECTURE
+            and UBUNTU_LAYOUTS.get(host["os_version_id"]) == "ubuntu26"
+        ),
     )
     encoded = json.dumps(observation, sort_keys=True, separators=(",", ":")).encode()
     if len(encoded) > MAX_SCHEMA4_OUTPUT_BYTES:
@@ -2523,13 +2559,55 @@ class HostObservationTests(unittest.TestCase):
                 self.assertEqual(sudo_policy_sha256(name, first), hashlib.sha256(first).hexdigest())
                 self.assertNotEqual(sudo_policy_sha256(name, first), sudo_policy_sha256(name, second))
 
-    def test_only_bounded_even_year_ubuntu_lts_versions_are_supported(self):
-        for version in ("24.04", "26.04", "40.04"):
-            with self.subTest(version=version):
-                self.assertTrue(supported_ubuntu_lts_version(version))
+    def test_release_identity_agrees_with_fence(self):
+        fixtures = pathlib.Path(__file__).resolve().parents[2] / "tests/fixtures/ubuntu-os-release.json"
+        for case in json.loads(fixtures.read_text(encoding="utf-8")):
+            with self.subTest(contents=case["contents"]):
+                self.assertEqual(reviewed_ubuntu_version(case["contents"].encode()), case["version"])
+
+    def test_only_reviewed_lts_versions_select_a_layout(self):
+        expected = {f"{year}.04": "base" for year in range(24, 41, 2)}
+        expected["26.04"] = "ubuntu26"
+        self.assertEqual(UBUNTU_LAYOUTS, expected)
         for version in ("22.04", "25.04", "42.04", "24.10", "024.04", "24.04.1", None):
             with self.subTest(version=version):
                 self.assertFalse(supported_ubuntu_lts_version(version))
+
+    def test_observer_requires_matching_release_files_and_runner(self):
+        base = b"ID=ubuntu\nVERSION_ID=24.04\n"
+        newer = b'VERSION_ID="26.04"\nID=ubuntu\n'
+
+        def read(system, host, label=None, arch="x86_64"):
+            with mock.patch.object(platform, "machine", return_value=arch), mock.patch.object(
+                os.sys.modules[__name__], "_bounded_read", side_effect=[system, host]
+            ) as files:
+                result = read_ubuntu_version(label)
+                self.assertEqual(files.call_args_list, [
+                    mock.call("/usr/lib/os-release", MAX_OS_RELEASE_BYTES),
+                    mock.call("/etc/os-release", MAX_OS_RELEASE_BYTES),
+                ])
+                return result
+
+        for data, version in ((base, "24.04"), (newer, "26.04")):
+            for label in (None, "ubuntu-latest", f"ubuntu-{version}"):
+                self.assertEqual(read(data, data, label), version)
+        for args in (
+            (base, newer),
+            (base, base.replace(b"24.04", b"28.04")),
+            (base, base, "ubuntu-26.04"),
+            (newer, newer, "ubuntu-24.04"),
+            (base, base, "ubuntu-latest", "aarch64"),
+            (b"", b""),
+            (base, base + b"ID=ubuntu\n"),
+            (base + b"#\xff", base),
+            (base, base + b"#" * MAX_OS_RELEASE_BYTES),
+            (PermissionError("private"), base),
+            (newer, ValueError("private")),
+        ):
+            with self.subTest(args=args):
+                with self.assertRaises(SystemExit) as failure:
+                    read(*args)
+                self.assertNotIn("private", str(failure.exception))
 
     @staticmethod
     def _private_owner(

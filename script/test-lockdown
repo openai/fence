@@ -46,13 +46,13 @@ report="$runtime_root/$invocation/report.json"
 
 test_environment=()
 acl_fixture=""
-rollback_version=""
+rollback_layout=""
 if [[ "$scenario" == "rollback" ]]; then
-  rollback_version="$(python3 -E -c 'import platform; print(platform.freedesktop_os_release()["VERSION_ID"])')"
   original_sockets="$(python3 -E script/lib/socket_evidence.py rollback)"
-  [[ "$original_sockets" =~ ^[0-9a-f]{64}$ ]] || die "missing socket identity evidence before rollback"
+  [[ "$original_sockets" =~ ^(base|ubuntu26):[0-9a-f]{64}$ ]] || die "missing socket identity evidence before rollback"
+  rollback_layout="${BASH_REMATCH[1]}"
 fi
-if [[ "$rollback_version" == "26.04" ]]; then
+if [[ "$rollback_layout" == "ubuntu26" ]]; then
   # Run only the two private fixtures as root. No live service sockets are borrowed.
   lib_test="$(cargo test --frozen --lib --no-run --message-format=json |
     python3 -E -I -c 'import json,sys
@@ -153,7 +153,7 @@ if [[ "$scenario" == "rollback" ]]; then
   restored_sockets="$(python3 -E script/lib/socket_evidence.py rollback)"
   [[ "$restored_sockets" == "$original_sockets" ]] || die "socket rollback did not restore the original inodes, mounts and permissions"
 fi
-if [[ "$rollback_version" == "26.04" ]]; then
+if [[ "$rollback_layout" == "ubuntu26" ]]; then
   for provider in /usr/bin/sudo /usr/bin/sudo.ws; do
     "$provider" --non-interactive --reset-timestamp /usr/bin/true >/dev/null
   done
