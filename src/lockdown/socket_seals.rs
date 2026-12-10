@@ -4,7 +4,7 @@ use super::{
     LockdownError, TrustedExecutable, TrustedExecutableSet, fixed_command, runner_path_writable,
 };
 use crate::hosted_runner::{
-    acpi,
+    ACPI_PATH, SERVICES,
     ubuntu26::{CONTROL_SOCKETS, MANAGER_PATH},
 };
 use crate::local_control::{
@@ -105,7 +105,7 @@ impl SocketSeals {
             verify_host_namespace().inspect_err(report)?;
             seals
                 .sockets
-                .push(Seal::capture(acpi::PATH, 0).inspect_err(report)?);
+                .push(Seal::capture(ACPI_PATH, 0).inspect_err(report)?);
         }
         if let Some(files) = tools.manager_files.get() {
             let manager = Stage::Original.report(tools, true);
@@ -209,7 +209,7 @@ impl SocketSeals {
             let report = Stage::Sealed.report(tools, seal.path == MANAGER_PATH);
             require(seal.chmod_attempted, Mode).inspect_err(report)?;
             seal.verify_owned(SEALED).inspect_err(report)?;
-            if seal.path == acpi::PATH {
+            if seal.path == ACPI_PATH {
                 runner_path_writable(tools, Path::new(seal.path).as_os_str(), ACCESS_TIMEOUT)
                     .and_then(|writable| check(!writable))
                     .inspect_err(|_| report(&RunnerAccess))?;
@@ -288,7 +288,7 @@ impl SocketSeals {
 }
 
 fn acpi_present() -> Result<bool, SealFailure> {
-    match fs::symlink_metadata(acpi::PATH) {
+    match fs::symlink_metadata(ACPI_PATH) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(_) => Err(VisibleFile),
@@ -298,7 +298,7 @@ fn acpi_present() -> Result<bool, SealFailure> {
 fn acpi_matches_inventory(present: bool, listeners: &[UnixListener]) -> bool {
     let mut rows = listeners
         .iter()
-        .filter(|row| row.name_sha256 == acpi::NAME_SHA256);
+        .filter(|row| row.name_sha256 == SERVICES.sockets.acpid);
     match rows.next() {
         None => !present,
         Some(row) => {
@@ -313,7 +313,7 @@ fn expected_paths(
     manager: bool,
 ) -> impl Iterator<Item = &'static str> {
     acpi_present
-        .then_some(acpi::PATH)
+        .then_some(ACPI_PATH)
         .into_iter()
         .chain(manager.then_some(MANAGER_PATH))
         .chain(
@@ -669,7 +669,7 @@ mod tests {
         assert!(!acpi_matches_inventory(false, &rows));
         let index = rows
             .iter()
-            .position(|row| row.name_sha256 == acpi::NAME_SHA256)
+            .position(|row| row.name_sha256 == SERVICES.sockets.acpid)
             .unwrap();
         rows.push(rows[index].clone());
         assert!(!acpi_matches_inventory(true, &rows));
@@ -689,9 +689,9 @@ mod tests {
         for ubuntu26 in [false, true] {
             let required: Vec<_> = expected_paths(ubuntu26, false, false).collect();
             assert_eq!(required.is_empty(), !ubuntu26);
-            assert!(!required.contains(&acpi::PATH));
+            assert!(!required.contains(&ACPI_PATH));
             let mut all = expected_paths(ubuntu26, true, false);
-            assert_eq!(all.next(), Some(acpi::PATH));
+            assert_eq!(all.next(), Some(ACPI_PATH));
             assert!(all.eq(required));
         }
     }

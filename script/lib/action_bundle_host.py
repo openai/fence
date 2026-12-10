@@ -14,6 +14,7 @@ from host_observation import (
     SCHEMA4_REVIEWED_RESOLVER_TARGET,
     SCHEMA4_REVIEWED_UNIT_STATES,
     SCHEMA4_REQUIRED_PATHS,
+    SNAPD_SOCKET_NAMES,
     UNREVIEWED_EXECUTABLE_PATH,
     UNREVIEWED_ARCHITECTURE,
     UNREVIEWED_METADATA_TARGET,
@@ -978,8 +979,8 @@ class ClassificationTests(unittest.TestCase):
             {"run_bundle": True, "classification": "bundle_compatible"},
         )
 
-    def test_saved_snap_activation_uses_the_native_owner_cases(self):
-        cases_path = pathlib.Path(__file__).resolve().parents[2] / "tests/fixtures/snapd-socket-owners.json"
+    def test_saved_activation_uses_the_native_owner_cases(self):
+        cases_path = pathlib.Path(__file__).resolve().parents[2] / "tests/fixtures/socket-activation-owners.json"
         cases = json.loads(cases_path.read_text(encoding="utf-8"))
         for version in ("24.04", "26.04"):
             observation, support, transitions = fixture()
@@ -994,7 +995,11 @@ class ClassificationTests(unittest.TestCase):
                         with self.assertRaises(ClassificationError):
                             classify(observation, support, transitions)
 
-        active = next(case["listener"] for case in cases if case["accepted"] and len(case["listener"]["owners"]) == 2)
+        active = next(
+            case["listener"] for case in cases
+            if case["accepted"] and len(case["listener"]["owners"]) == 2
+            and case["listener"]["name_sha256"] in SNAPD_SOCKET_NAMES
+        )
         daemon, manager = active["owners"]
         # These have different owner sets and are distinct rows under the public
         # aggregation key, but a reviewed socket may still occur only once.

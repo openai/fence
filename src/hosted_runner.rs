@@ -4,30 +4,63 @@ pub(crate) mod ubuntu26;
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 
-pub(crate) mod acpi {
-    #[cfg(any(target_os = "linux", test))]
-    pub(crate) const PATH: &str = "/run/acpid.socket";
-    pub(crate) const NAME_SHA256: &str =
-        "bd2ac0ffbc30238ee008d2538c48380a07484b43099cc924d90a4e56a8224cb9";
-    pub(crate) const EXECUTABLE: &str = "/usr/sbin/acpid";
-    pub(crate) const CGROUP: &str = "/system.slice/acpid.service";
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const ACPI_PATH: &str = "/run/acpid.socket";
+
+// The agent embeds the same reviewed identities the CI observer reads. Only
+// common services are general candidates. Others need their endpoint checks.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, bound(deserialize = "'de: 'static"))]
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(dead_code, reason = "Only the Linux agent checks live service owners")
+)]
+pub(crate) struct ServiceFingerprints {
+    pub common: CommonServices,
+    pub logind: Service,
+    pub sshd: Service,
+    pub snapd: Service,
+    pub uuidd: Service,
+    pub acpid: Service,
+    pub sockets: SocketNames,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, bound(deserialize = "'de: 'static"))]
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(dead_code, reason = "Only the Linux agent checks live service owners")
+)]
+pub(crate) struct CommonServices {
+    pub containerd: Service,
+    pub dbus: Service,
+    pub dockerd: Service,
+    pub systemd: Service,
+    pub journald: Service,
+    pub networkd: Service,
+    pub resolved: Service,
+    pub udevd: Service,
+    pub multipathd: Service,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-#[cfg_attr(
-    not(target_os = "linux"),
-    expect(dead_code, reason = "Only the Linux agent checks the service owner")
-)]
-pub(crate) struct SnapdActivation {
-    pub(crate) executable: &'static str,
-    pub(crate) cgroup: &'static str,
-    pub(crate) socket_name_sha256: [&'static str; 2],
+pub(crate) struct SocketNames {
+    pub snapd: [&'static str; 2],
+    pub uuidd: &'static str,
+    pub acpid: &'static str,
 }
 
-pub(crate) static SNAPD: LazyLock<SnapdActivation> = LazyLock::new(|| {
-    serde_json::from_str(include_str!("hosted_runner/snapd_activation.json"))
-        .expect("invalid built-in snapd socket activation rule")
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Service {
+    pub executable: &'static str,
+    pub cgroup: &'static str,
+}
+
+pub(crate) static SERVICES: LazyLock<ServiceFingerprints> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("hosted_runner/service_fingerprints.json"))
+        .expect("invalid built-in service fingerprints")
 });
 
 pub const HOSTED_RUNNER_FINGERPRINT_SCHEMA_VERSION: u32 = 3;
@@ -226,47 +259,31 @@ fn unix_stream(
     }
 }
 
-pub(crate) const fn service(
-    uid: u32,
-    basename: &'static str,
-    executable: &'static str,
-    cgroup: &'static str,
-) -> AcceptedLocalControlOwnerV2 {
-    AcceptedLocalControlOwnerV2 {
-        uid,
-        executable_basename: basename,
-        canonical_executable: executable,
-        unified_cgroup: cgroup,
-        processes: 1,
+impl Service {
+    pub(crate) fn basename(self) -> &'static str {
+        self.executable.rsplit('/').next().unwrap()
+    }
+
+    pub(crate) fn owner(self, uid: u32) -> AcceptedLocalControlOwnerV2 {
+        AcceptedLocalControlOwnerV2 {
+            uid,
+            executable_basename: self.basename(),
+            canonical_executable: self.executable,
+            unified_cgroup: self.cgroup,
+            processes: 1,
+        }
+    }
+
+    fn container(self) -> AcceptedRootContainerProcessV2 {
+        AcceptedRootContainerProcessV2 {
+            uid: 0,
+            executable_basename: self.basename(),
+            canonical_executable: self.executable,
+            unified_cgroup: self.cgroup,
+            instances: 1,
+        }
     }
 }
-
-pub(crate) const SYSTEMD_OWNER: AcceptedLocalControlOwnerV2 =
-    service(0, "systemd", "/usr/lib/systemd/systemd", "/init.scope");
-
-pub(crate) const ACPID_OWNER: AcceptedLocalControlOwnerV2 =
-    service(0, "acpid", acpi::EXECUTABLE, acpi::CGROUP);
-
-const DOCKERD_OWNER: AcceptedLocalControlOwnerV2 = service(
-    0,
-    "dockerd",
-    "/usr/bin/dockerd",
-    "/system.slice/docker.service",
-);
-
-const MULTIPATHD_OWNER: AcceptedLocalControlOwnerV2 = service(
-    0,
-    "multipathd",
-    "/usr/sbin/multipathd",
-    "/system.slice/multipathd.service",
-);
-
-const JOURNALD_OWNER: AcceptedLocalControlOwnerV2 = service(
-    0,
-    "systemd-journald",
-    "/usr/lib/systemd/systemd-journald",
-    "/system.slice/systemd-journald.service",
-);
 
 pub(crate) const SYSTEM_BUS_NAME_SHA256: &str =
     "8b5e213b2b72a7033476e1f46afb302f0e4123c6e6fd746f77eeb744050e3b91";
@@ -282,8 +299,6 @@ const JOURNAL_STDOUT_NAME_SHA256: &str =
     "68c0b0a26da3ac420889ddd0ab629df3f9defb482cf5a9daf7fdcd28ee545f29";
 const DYNAMIC_USER_NAME_SHA256: &str =
     "ded56518cb66a7ddcdf9434f3280745cbb457869ea692d34cf0df494949bca96";
-pub(crate) const UUIDD_NAME_SHA256: &str =
-    "e84916b142c7b55bdf364843e9360867ec403fc602cfb662c95d6299ebfb8e77";
 
 // Diagnostic labels only. The caller must match the complete reviewed key first.
 #[cfg(any(target_os = "linux", test))]
@@ -295,10 +310,10 @@ pub(crate) fn unix_listener_label(name_sha256: &str) -> Option<&'static str> {
         MANAGED_OOM_NAME_SHA256 => Some("managed_oom"),
         DOCKER_NAME_SHA256 => Some("docker"),
         JOURNAL_STDOUT_NAME_SHA256 => Some("journal_stdout"),
-        key if key == SNAPD.socket_name_sha256[0] => Some("snapd"),
+        key if key == SERVICES.sockets.snapd[0] => Some("snapd"),
         DYNAMIC_USER_NAME_SHA256 => Some("dynamic_user"),
-        UUIDD_NAME_SHA256 => Some("uuidd"),
-        key if key == SNAPD.socket_name_sha256[1] => Some("snapd_snap"),
+        key if key == SERVICES.sockets.uuidd => Some("uuidd"),
+        key if key == SERVICES.sockets.snapd[1] => Some("snapd_snap"),
         _ => ubuntu26::CONTROL_SOCKETS
             .iter()
             .find(|socket| socket.name_sha256 == name_sha256)
@@ -306,14 +321,11 @@ pub(crate) fn unix_listener_label(name_sha256: &str) -> Option<&'static str> {
     }
 }
 
-const DBUS_OWNER: AcceptedLocalControlOwnerV2 = service(
-    101,
-    "dbus-daemon",
-    "/usr/bin/dbus-daemon",
-    "/system.slice/dbus.service",
-);
+const DBUS_UID: u32 = 101;
 
 pub fn hosted_runner_fingerprint_requirement() -> HostedRunnerFingerprintV3 {
+    let common = &SERVICES.common;
+    let systemd = common.systemd.owner(0);
     HostedRunnerFingerprintV3 {
         schema_version: HOSTED_RUNNER_FINGERPRINT_SCHEMA_VERSION,
         protected_target: "github_hosted_ubuntu_24_04_x86_64",
@@ -526,34 +538,22 @@ pub fn hosted_runner_fingerprint_requirement() -> HostedRunnerFingerprintV3 {
                 ubuntu26: false,
                 unix_name_hash_schema: UNIX_NAME_HASH_SCHEMA_V1,
                 root_container_processes: vec![
-                    AcceptedRootContainerProcessV2 {
-                        uid: 0,
-                        executable_basename: "containerd",
-                        canonical_executable: "/usr/bin/containerd",
-                        unified_cgroup: "/system.slice/containerd.service",
-                        instances: 1,
-                    },
-                    AcceptedRootContainerProcessV2 {
-                        uid: 0,
-                        executable_basename: "dockerd",
-                        canonical_executable: "/usr/bin/dockerd",
-                        unified_cgroup: "/system.slice/docker.service",
-                        instances: 1,
-                    },
+                    common.containerd.container(),
+                    common.dockerd.container(),
                 ],
                 tcp_listeners: vec![
                     AcceptedTcpListenerV2 {
                         family: "ipv4",
                         bind_class: "wildcard",
                         port: 22,
-                        owners: vec![SYSTEMD_OWNER],
+                        owners: vec![systemd],
                         instances: 1,
                     },
                     AcceptedTcpListenerV2 {
                         family: "ipv6",
                         bind_class: "wildcard",
                         port: 22,
-                        owners: vec![SYSTEMD_OWNER],
+                        owners: vec![systemd],
                         instances: 1,
                     },
                 ],
@@ -561,42 +561,34 @@ pub fn hosted_runner_fingerprint_requirement() -> HostedRunnerFingerprintV3 {
                     unix_stream(
                         "abstract",
                         MULTIPATH_ABSTRACT_NAME_SHA256,
-                        vec![MULTIPATHD_OWNER, SYSTEMD_OWNER],
+                        vec![common.multipathd.owner(0), systemd],
                     ),
-                    unix_stream("abstract", ISCSI_ABSTRACT_NAME_SHA256, vec![SYSTEMD_OWNER]),
-                    unix_stream("filesystem", MANAGED_OOM_NAME_SHA256, vec![SYSTEMD_OWNER]),
+                    unix_stream("abstract", ISCSI_ABSTRACT_NAME_SHA256, vec![systemd]),
+                    unix_stream("filesystem", MANAGED_OOM_NAME_SHA256, vec![systemd]),
                     unix_stream(
                         "filesystem",
                         DOCKER_NAME_SHA256,
-                        vec![DOCKERD_OWNER, SYSTEMD_OWNER],
+                        vec![common.dockerd.owner(0), systemd],
                     ),
                     unix_stream(
                         "filesystem",
                         JOURNAL_STDOUT_NAME_SHA256,
-                        vec![SYSTEMD_OWNER, JOURNALD_OWNER],
+                        vec![systemd, common.journald.owner(0)],
                     ),
                     unix_stream(
                         "filesystem",
                         SYSTEM_BUS_NAME_SHA256,
-                        vec![SYSTEMD_OWNER, DBUS_OWNER],
+                        vec![systemd, common.dbus.owner(DBUS_UID)],
                     ),
+                    unix_stream("filesystem", SERVICES.sockets.snapd[0], vec![systemd]),
                     unix_stream(
                         "filesystem",
-                        SNAPD.socket_name_sha256[0],
-                        vec![SYSTEMD_OWNER],
+                        SERVICES.sockets.acpid,
+                        vec![SERVICES.acpid.owner(0), systemd],
                     ),
-                    unix_stream(
-                        "filesystem",
-                        acpi::NAME_SHA256,
-                        vec![ACPID_OWNER, SYSTEMD_OWNER],
-                    ),
-                    unix_stream("filesystem", DYNAMIC_USER_NAME_SHA256, vec![SYSTEMD_OWNER]),
-                    unix_stream("filesystem", UUIDD_NAME_SHA256, vec![SYSTEMD_OWNER]),
-                    unix_stream(
-                        "filesystem",
-                        SNAPD.socket_name_sha256[1],
-                        vec![SYSTEMD_OWNER],
-                    ),
+                    unix_stream("filesystem", DYNAMIC_USER_NAME_SHA256, vec![systemd]),
+                    unix_stream("filesystem", SERVICES.sockets.uuidd, vec![systemd]),
+                    unix_stream("filesystem", SERVICES.sockets.snapd[1], vec![systemd]),
                 ],
                 standard_lockdown_removable_unix_listener_name_sha256: DOCKER_NAME_SHA256,
             },
@@ -626,14 +618,26 @@ mod tests {
             .accepted
             .local_control_inventory;
         for (path, label, owners) in [
-            ("/run/snapd.socket", Some("snapd"), vec![SYSTEMD_OWNER]),
+            (
+                "/run/snapd.socket",
+                Some("snapd"),
+                vec![SERVICES.common.systemd.owner(0)],
+            ),
             (
                 "/run/snapd-snap.socket",
                 Some("snapd_snap"),
-                vec![SYSTEMD_OWNER],
+                vec![SERVICES.common.systemd.owner(0)],
             ),
-            ("/run/uuidd/request", Some("uuidd"), vec![SYSTEMD_OWNER]),
-            (acpi::PATH, None, vec![ACPID_OWNER, SYSTEMD_OWNER]),
+            (
+                "/run/uuidd/request",
+                Some("uuidd"),
+                vec![SERVICES.common.systemd.owner(0)],
+            ),
+            (
+                ACPI_PATH,
+                None,
+                vec![SERVICES.acpid.owner(0), SERVICES.common.systemd.owner(0)],
+            ),
         ] {
             let name = socket_digest(path);
             let listener = inventory
@@ -657,14 +661,14 @@ mod tests {
             .unix_listeners
             .iter()
             .map(|s| s.name_sha256)
-            .filter(|digest| *digest != acpi::NAME_SHA256)
+            .filter(|digest| *digest != SERVICES.sockets.acpid)
             .chain(ubuntu26::CONTROL_SOCKETS.iter().map(|s| s.name_sha256))
         {
             let label = unix_listener_label(digest).expect("reviewed listener");
             assert_ne!(label, "unknown");
             assert!(labels.insert(label));
         }
-        assert_eq!(unix_listener_label(acpi::NAME_SHA256), None);
+        assert_eq!(unix_listener_label(SERVICES.sockets.acpid), None);
         assert_eq!(unix_listener_label("unreviewed"), None);
     }
 
@@ -904,7 +908,7 @@ mod tests {
             listener.bind_class == "wildcard"
                 && listener.port == 22
                 && listener.instances == 1
-                && listener.owners == vec![SYSTEMD_OWNER]
+                && listener.owners == vec![SERVICES.common.systemd.owner(0)]
         }));
         assert_eq!(
             inventory
@@ -928,7 +932,7 @@ mod tests {
                 "68c0b0a26da3ac420889ddd0ab629df3f9defb482cf5a9daf7fdcd28ee545f29",
                 "8b5e213b2b72a7033476e1f46afb302f0e4123c6e6fd746f77eeb744050e3b91",
                 "ac10a069436547a18b02df8078e06421de7fc8953887fcc32f817af06b1b09bb",
-                acpi::NAME_SHA256,
+                SERVICES.sockets.acpid,
                 "ded56518cb66a7ddcdf9434f3280745cbb457869ea692d34cf0df494949bca96",
                 "e84916b142c7b55bdf364843e9360867ec403fc602cfb662c95d6299ebfb8e77",
                 "f7978cc2493e0ecd56d54a3f49e36c3bde79b3ac281baa0a0aed0efab0898c23",
@@ -965,15 +969,24 @@ mod tests {
         }));
         assert_eq!(
             inventory.unix_listeners[0].owners,
-            vec![MULTIPATHD_OWNER, SYSTEMD_OWNER]
+            vec![
+                SERVICES.common.multipathd.owner(0),
+                SERVICES.common.systemd.owner(0)
+            ]
         );
         assert_eq!(
             inventory.unix_listeners[3].owners,
-            vec![DOCKERD_OWNER, SYSTEMD_OWNER]
+            vec![
+                SERVICES.common.dockerd.owner(0),
+                SERVICES.common.systemd.owner(0)
+            ]
         );
         assert_eq!(
             inventory.unix_listeners[5].owners,
-            vec![SYSTEMD_OWNER, DBUS_OWNER]
+            vec![
+                SERVICES.common.systemd.owner(0),
+                SERVICES.common.dbus.owner(DBUS_UID)
+            ]
         );
         assert_eq!(
             inventory.standard_lockdown_removable_unix_listener_name_sha256,

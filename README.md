@@ -145,7 +145,7 @@ See the [security guide](docs/security.md) for more details.
 
 ## Development 🛠️
 
-See [Local development](docs/development.md) for build and test instructions.
+See [Local development](docs/development.md) for build and test instructions. The agent and CI share [service fingerprints](src/hosted_runner/service_fingerprints.json) for [socket activation](docs/v0.md#reviewed-socket-activation).
 
 ## Further Reading 📚
 

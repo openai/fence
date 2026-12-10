@@ -1,5 +1,5 @@
 //! Diagnostic-only evidence. No observed strings cross this boundary.
-use super::{BindClass, ParsedTcpListener, ubuntu26};
+use super::{BindClass, ParsedTcpListener, SERVICES};
 use serde::Serialize;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -47,8 +47,8 @@ pub(super) const UNKNOWN: Rejection = (Role::Unknown, Reason::Unknown);
 // A service association is a hint, never a verified identity. Don't match a basename.
 pub(super) fn candidate(path: &[u8], reason: Reason) -> Rejection {
     let role = match path {
-        b"/usr/lib/systemd/systemd" => Role::Manager,
-        p if p == ubuntu26::SSHD_PATH.as_bytes() => Role::Ssh,
+        p if p == SERVICES.common.systemd.executable.as_bytes() => Role::Manager,
+        p if p == SERVICES.sshd.executable.as_bytes() => Role::Ssh,
         b"/usr/lib/openssh/sshd-session" | b"/usr/lib/openssh/sshd-auth" => Role::SshSession,
         b"/usr/lib/systemd/systemd-executor" => Role::SystemService,
         _ if reason != Reason::UnreviewedExecutable => Role::SystemService,
@@ -71,9 +71,13 @@ pub(super) fn with_unit(rejection: Rejection, unit: &str) -> Rejection {
         | "/azure.slice/azurelinuxagent.service"
         | "/system.slice/azure-vm-agent.service"
         | "/azure.slice/azure-vm-agent.service" => Role::CloudAgent,
-        "/system.slice/docker.service" | "/system.slice/containerd.service" => Role::Container,
+        unit if unit == SERVICES.common.dockerd.cgroup
+            || unit == SERVICES.common.containerd.cgroup =>
+        {
+            Role::Container
+        }
         "/system.slice/runner-provisioner.service" => Role::RunnerProvisioner,
-        ubuntu26::SSHD_CGROUP => Role::Ssh,
+        unit if unit == SERVICES.sshd.cgroup => Role::Ssh,
         unit if rejection.0 == Role::ServiceAddon
             && unit.starts_with("/system.slice/")
             && unit.ends_with(".service") =>
@@ -123,7 +127,7 @@ mod tests {
     fn candidate_roles_require_exact_matches() {
         for (path, role) in [
             ("/usr/lib/systemd/systemd", Role::Manager),
-            (ubuntu26::SSHD_PATH, Role::Ssh),
+            (SERVICES.sshd.executable, Role::Ssh),
             ("/usr/lib/openssh/sshd-session", Role::SshSession),
             ("/usr/lib/openssh/sshd-auth", Role::SshSession),
             ("/usr/lib/systemd/systemd-executor", Role::SystemService),
@@ -144,7 +148,7 @@ mod tests {
             ("/azure.slice/azure-vm-agent.service", Role::CloudAgent),
             ("/system.slice/docker.service", Role::Container),
             ("/system.slice/containerd.service", Role::Container),
-            (ubuntu26::SSHD_CGROUP, Role::Ssh),
+            (SERVICES.sshd.cgroup, Role::Ssh),
             ("/fixture/ssh.service", Role::Other),
         ] {
             assert_eq!(with_unit((Role::Other, UnreviewedExecutable), unit).0, role);

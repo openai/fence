@@ -108,5 +108,113 @@
         {"uid": 0, "executable_basename": "systemd", "canonical_executable": "/usr/lib/systemd/systemd", "unified_cgroup": "/init.scope", "processes": 1}
       ]
     }
+  },
+  {
+    "name": "idle UUID socket",
+    "accepted": true,
+    "listener": {
+      "socket_type": "stream",
+      "name_kind": "filesystem",
+      "name_sha256": "e84916b142c7b55bdf364843e9360867ec403fc602cfb662c95d6299ebfb8e77",
+      "runner_reachable": true,
+      "ownership_complete": true,
+      "instances": 1,
+      "owners": [
+        {"uid": 0, "executable_basename": "systemd", "canonical_executable": "/usr/lib/systemd/systemd", "unified_cgroup": "/init.scope", "processes": 1}
+      ]
+    }
+  },
+  {
+    "name": "duplicate idle UUID socket",
+    "accepted": false,
+    "listener": {
+      "socket_type": "stream",
+      "name_kind": "filesystem",
+      "name_sha256": "e84916b142c7b55bdf364843e9360867ec403fc602cfb662c95d6299ebfb8e77",
+      "runner_reachable": true,
+      "ownership_complete": true,
+      "instances": 2,
+      "owners": [
+        {"uid": 0, "executable_basename": "systemd", "canonical_executable": "/usr/lib/systemd/systemd", "unified_cgroup": "/init.scope", "processes": 1}
+      ]
+    }
+  },
+  {
+    "name": "extra manager on the idle UUID socket",
+    "accepted": false,
+    "listener": {
+      "socket_type": "stream",
+      "name_kind": "filesystem",
+      "name_sha256": "e84916b142c7b55bdf364843e9360867ec403fc602cfb662c95d6299ebfb8e77",
+      "runner_reachable": true,
+      "ownership_complete": true,
+      "instances": 1,
+      "owners": [
+        {"uid": 0, "executable_basename": "systemd", "canonical_executable": "/usr/lib/systemd/systemd", "unified_cgroup": "/init.scope", "processes": 2}
+      ]
+    }
+  },
+  {
+    "name": "active UUID socket",
+    "accepted": true,
+    "listener": {
+      "socket_type": "stream",
+      "name_kind": "filesystem",
+      "name_sha256": "e84916b142c7b55bdf364843e9360867ec403fc602cfb662c95d6299ebfb8e77",
+      "runner_reachable": true,
+      "ownership_complete": true,
+      "instances": 1,
+      "owners": [
+        {"uid": 0, "executable_basename": "systemd", "canonical_executable": "/usr/lib/systemd/systemd", "unified_cgroup": "/init.scope", "processes": 1},
+        {"uid": 103, "executable_basename": "uuidd", "canonical_executable": "/usr/sbin/uuidd", "unified_cgroup": "/system.slice/uuidd.service", "processes": 1}
+      ]
+    }
+  },
+  {
+    "name": "UUID daemon running as root",
+    "accepted": false,
+    "listener": {
+      "socket_type": "stream",
+      "name_kind": "filesystem",
+      "name_sha256": "e84916b142c7b55bdf364843e9360867ec403fc602cfb662c95d6299ebfb8e77",
+      "runner_reachable": true,
+      "ownership_complete": true,
+      "instances": 1,
+      "owners": [
+        {"uid": 0, "executable_basename": "systemd", "canonical_executable": "/usr/lib/systemd/systemd", "unified_cgroup": "/init.scope", "processes": 1},
+        {"uid": 0, "executable_basename": "uuidd", "canonical_executable": "/usr/sbin/uuidd", "unified_cgroup": "/system.slice/uuidd.service", "processes": 1}
+      ]
+    }
+  },
+  {
+    "name": "UUID daemon with a regular user UID",
+    "accepted": false,
+    "listener": {
+      "socket_type": "stream",
+      "name_kind": "filesystem",
+      "name_sha256": "e84916b142c7b55bdf364843e9360867ec403fc602cfb662c95d6299ebfb8e77",
+      "runner_reachable": true,
+      "ownership_complete": true,
+      "instances": 1,
+      "owners": [
+        {"uid": 0, "executable_basename": "systemd", "canonical_executable": "/usr/lib/systemd/systemd", "unified_cgroup": "/init.scope", "processes": 1},
+        {"uid": 1000, "executable_basename": "uuidd", "canonical_executable": "/usr/sbin/uuidd", "unified_cgroup": "/system.slice/uuidd.service", "processes": 1}
+      ]
+    }
+  },
+  {
+    "name": "UUID daemon without the manager",
+    "accepted": false,
+    "listener": {
+      "socket_type": "stream",
+      "name_kind": "filesystem",
+      "name_sha256": "e84916b142c7b55bdf364843e9360867ec403fc602cfb662c95d6299ebfb8e77",
+      "runner_reachable": true,
+      "ownership_complete": true,
+      "instances": 1,
+      "owners": [
+        {"uid": 103, "executable_basename": "uuidd", "canonical_executable": "/usr/sbin/uuidd", "unified_cgroup": "/system.slice/uuidd.service", "processes": 1}
+      ]
+    }
   }
 ]
