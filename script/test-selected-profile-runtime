@@ -46,7 +46,7 @@ report_selected_profile_failure() {
   local status="$?"
   if [[ -x /usr/bin/journalctl ]]; then
     echo "bounded selected-profile service diagnostics:" >&2
-    /usr/bin/journalctl --no-pager --output=cat --lines=40 --unit "$unit" >&2 || true
+    node script/lib/integration_diagnostics.cts "$unit" selected-profile >&2 2>/dev/null || true
   fi
   return "$status"
 }

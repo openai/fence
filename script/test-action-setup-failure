@@ -89,6 +89,10 @@ wait "$ownership_pid"
 grep -Fq "Fence resident service exited while the Action was waiting for readiness" "$stdout"
 grep -Eq "^::error::Fence could not verify readiness: .*unavailable=socket_ownership; bounds=none; startup_check=$ownership_check; ownership_detail=([a-z_]+,)*identity_not_reviewed(,[a-z_]+)*,tcp_socket_check_failed,executable_unverified(,[a-z_]+)*; tcp_mismatch=loopback/other/unreviewed_executable \(local_control_inventory_unavailable\)" "$stderr" ||
   die "Action setup did not report the unreviewed owner in the expected startup check"
+node script/lib/integration_diagnostics.cts "fence-$ownership_invocation.service" 2>/dev/null |
+  grep -Eq "startup_check=$ownership_check; ownership_detail=.*tcp_socket_check_failed,executable_unverified.*; tcp_mismatch=loopback/other/unreviewed_executable " ||
+  die "Integration diagnostics did not preserve the rejected TCP owner evidence"
+echo "Integration startup diagnostic verified"
 
 # PID 1 is reviewed, but this additional abstract Unix listener is not.
 drift_fixture=fence-inventory-fixture
