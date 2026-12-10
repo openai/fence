@@ -145,7 +145,7 @@ See the [security guide](docs/security.md) for more details.
 
 ## Development 🛠️
 
-See [Local development](docs/development.md) for build and test instructions. The agent and CI share [Ubuntu layout rules](src/hosted_runner/ubuntu_releases.json) and [service fingerprints](src/hosted_runner/service_fingerprints.json) for [socket activation](docs/v0.md#reviewed-socket-activation).
+See [Local development](docs/development.md) for build and test instructions. The agent and CI share [Ubuntu layout rules](src/hosted_runner/ubuntu_releases.json) and [service fingerprints](src/hosted_runner/service_fingerprints.json) for [socket activation](docs/v0.md#reviewed-socket-activation). Both use the same [TCP listener test cases](tests/fixtures/tcp-listeners.json) and exclude unrelated connections from the listener limit.
 
 ## Further Reading 📚
 
