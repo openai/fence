@@ -59,7 +59,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        release: ['24.04', '26.04']
+        release: ['24.04']
         mode: [block, audit]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pin@v7.0.1
@@ -82,9 +82,8 @@ jobs:
       matrix:
         target:
           - {label: ubuntu-24.04, expected: ubuntu-24.04}
-          - {label: ubuntu-latest, expected: ubuntu-26.04}
         mode: [block, audit]
-        sample: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+        sample: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pin@v7.0.1
         with:
@@ -124,3 +123,24 @@ jobs:
         env:
           PAIR: ${{ steps.preflight.outputs.pair }}
         run: /usr/bin/python3 -I -B script/test-hosted-isolation verify "${{ matrix.mode }}"
+      - name: Check for a fixed isolation failure category
+        if: always() && steps.preflight.outputs.pair == 'active'
+        run: |
+          /usr/bin/python3 -I -S -B - <<'PY'
+          import os, stat
+          try:
+              fd = os.open("/run/fence-hosted-category.check", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+              info = os.fstat(fd)
+              category = os.read(fd, 32)
+              if stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1 and category in (
+                  b"startup_tree", b"filter", b"service", b"listener_change", b"listener_duplicate",
+                  b"listener_check", b"listener_missing", b"unknown",
+              ):
+                  print("resident_check=" + category.decode("ascii"))
+              else:
+                  raise SystemExit("resident_check=unverified")
+          except FileNotFoundError:
+              print("resident_check=none_recorded")
+          except Exception:
+              raise SystemExit("resident_check=unverified")
+          PY

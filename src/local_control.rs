@@ -1737,6 +1737,26 @@ impl HostedEgress {
     fn reject_binding(&self, reason: OwnershipDetail) {
         let _ = self.drift.set(());
         let _ = self.first_failure.set(reason);
+        if option_env!("FENCE_DISPOSABLE_RESOLVER_TEST") == Some("1")
+            && self.committed.get().is_some()
+            && let Ok(mut file) = File::create_new("/run/fence-hosted-category.check")
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let category = match reason {
+                OwnershipDetail::HostedDirectoryGuardUnverified => "startup_tree",
+                OwnershipDetail::HostedFilterUnverified => "filter",
+                OwnershipDetail::HostedPairMissing
+                | OwnershipDetail::HostedPairUnverified
+                | OwnershipDetail::HostedServiceChanged => "service",
+                OwnershipDetail::HostedListenerChanged => "listener_change",
+                OwnershipDetail::HostedListenerDuplicate => "listener_duplicate",
+                OwnershipDetail::HostedListenerUnverified => "listener_check",
+                OwnershipDetail::HostedListenerMissing => "listener_missing",
+                _ => "unknown",
+            };
+            let _ = file.write_all(category.as_bytes());
+            let _ = file.set_permissions(fs::Permissions::from_mode(0o444));
+        }
     }
 
     pub(crate) fn listener_retried(&self) -> bool {
