@@ -5926,6 +5926,21 @@ mod tests {
     }
 
     #[test]
+    fn hosted_resolver_appearing_after_readiness_latches_drift() {
+        let guard = hosted_guard();
+        let initial = hosted_sample(true, false).hosted_sockets;
+        let late = hosted_sample(true, true).hosted_sockets;
+        assert_eq!(guard.observe_bindings(&initial), HostedBinding::Verified);
+        guard.commit_no_restore();
+        assert_eq!(guard.observe_bindings(&late), HostedBinding::Rejected);
+        assert_eq!(
+            guard.first_failure.get(),
+            Some(&OwnershipDetail::HostedListenerChanged)
+        );
+        assert_eq!(guard.observe_bindings(&initial), HostedBinding::Rejected);
+    }
+
+    #[test]
     fn hosted_failure_explains_only_a_failed_startup_ownership_check() {
         use OwnershipDetail::*;
         let mut observed = accepted_observation();

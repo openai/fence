@@ -1,0 +1,4 @@
+create table inet fence_hosted
+add chain inet fence_hosted isolated { type filter hook input priority -10; policy accept; }
+add rule inet fence_hosted isolated iifname "lo" socket cgroupv2 level 2 "system.slice/fence-fixture-proxy.service" counter drop
+add rule inet fence_hosted isolated iifname "lo" socket cgroupv2 level 2 "system.slice/fence-fixture-resolver.service" counter drop

@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""Disposable loopback-only replay of the native hosted service filter."""
+
+import os
+from pathlib import Path
+import platform
+import pwd
+import re
+import runpy
+import signal
+import socket
+import subprocess
+import sys
+
+PYTHON = ["/usr/bin/python3", "-I", "-S", "-B"]
+NFT = ["/usr/sbin/nft"]
+ROLES = ("proxy", "resolver", "control")
+LOOPBACK = ("127.0.0.1", "::1")
+PORTS = (8080, 53, 8081)
+QUESTION = b"\x12\x34\x01\x00\x00\x01" + bytes(6) + b"\x05fence\x07invalid\x00\x00\x01\x00\x01"
+ANSWER = QUESTION[:2] + b"\x81\x80\x00\x01\x00\x01" + bytes(4) + QUESTION[12:] + b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x01\x00\x04\xc0\x00\x02\x01"
+
+
+def require(ok):
+    if not ok:
+        raise ValueError
+
+
+def wire(data, udp):
+    return data if udp else len(data).to_bytes(2, "big") + data
+
+
+# These units can serve only one fixed, synthetic exchange. They have no
+# upstream, run in the test network namespace and exit on pipe closure.
+SERVER = r'''
+import os, select, socket, sys
+require(os.stat("/proc/self/ns/net").st_ino == int(sys.argv[1]))
+require(set(socket.if_nameindex()) == {(1, "lo")})
+require(os.geteuid() != 0)
+print("idle", flush=True)
+require(sys.stdin.readline() == "bind\n")
+sockets = []
+for host in LOOPBACK:
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    for udp in (False, True):
+        sock = socket.socket(family, socket.SOCK_DGRAM if udp else socket.SOCK_STREAM)
+        sock.bind((host, int(sys.argv[2])))
+        if not udp:
+            sock.listen()
+        sockets.append(sock)
+print("bound", flush=True)
+while True:
+    for sock in select.select([sys.stdin, *sockets], [], [])[0]:
+        if sock is sys.stdin:
+            sys.exit(0)
+        if sock.type == socket.SOCK_DGRAM:
+            data, peer = sock.recvfrom(512)
+            require(data == QUESTION)
+            sock.sendto(ANSWER, peer)
+        else:
+            with sock.accept()[0] as peer:
+                peer.settimeout(2)
+                request = wire(QUESTION, False)
+                require(peer.recv(len(request), socket.MSG_WAITALL) == request)
+                peer.sendall(wire(ANSWER, False))
+'''
+
+
+def server_source():
+    import inspect
+    return (f"LOOPBACK={LOOPBACK!r}\nQUESTION={QUESTION!r}\nANSWER={ANSWER!r}\n"
+            + inspect.getsource(require) + "\n" + inspect.getsource(wire) + SERVER)
+
+
+def service(role, port, body):
+    path = f"/proc/{os.getpid()}/ns/net"
+    result = subprocess.Popen([
+        "/usr/bin/systemd-run", "--quiet", "--pipe", "--wait", "--collect",
+        "--unit=fence-fixture-" + role, "-p", "NetworkNamespacePath=" + path,
+        "-p", "RuntimeMaxSec=35s", "-p", "User=nobody", "-p", "NoNewPrivileges=yes",
+        "-p", "CapabilityBoundingSet=CAP_NET_BIND_SERVICE", "-p", "AmbientCapabilities=CAP_NET_BIND_SERVICE",
+        *PYTHON, "-c", body, str(os.stat(path).st_ino), str(port),
+    ], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    require(result.stdout.readline() == b"idle\n")
+    return result
+
+
+def command(args, data=b""):
+    return subprocess.run(args, input=data, capture_output=True, timeout=4, check=True).stdout
+
+
+def counters():
+    rules = command([*NFT, "-y", "list", "table", "inet", "fence_hosted"])
+    result = re.findall(rb"\bcounter packets ([0-9]+) bytes [0-9]+", rules)
+    require(len(result) == 2)
+    return tuple(map(int, result))
+
+
+def request(host, port, udp, deny):
+    # Run the client as the real unprivileged job user in a different cgroup.
+    pid = os.fork()
+    if not pid:
+        try:
+            account = pwd.getpwnam("runner")
+            os.setgroups([])
+            os.setgid(account.pw_gid)
+            os.setuid(account.pw_uid)
+            require(os.geteuid() != 0)
+            with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET,
+                               socket.SOCK_DGRAM if udp else socket.SOCK_STREAM) as client:
+                client.settimeout(0.5)
+                try:
+                    client.connect((host, port))
+                    require(udp or not deny)
+                    client.sendall(wire(QUESTION, udp))
+                    require(client.recv(512) == wire(ANSWER, udp) and not deny)
+                except TimeoutError:
+                    require(deny)
+            os._exit(0)
+        except BaseException:
+            os._exit(1)
+    require(os.waitpid(pid, 0)[1] == 0)
+
+
+def isolated(mode, phase, rules, server):
+    require(os.geteuid() == 0 and os.stat("/proc/self/ns/net").st_ino != os.stat("/proc/1/ns/net").st_ino)
+    require(set(socket.if_nameindex()) == {(1, "lo")})
+    command(["/usr/sbin/ip", "link", "set", "lo", "up"])
+    children = []
+    try:
+        for role, port in zip(ROLES, PORTS):
+            children.append(service(role, port, server))
+        print("fixtures=idle", flush=True)
+
+        def bind():
+            for child in children:
+                child.stdin.write(b"bind\n")
+                child.stdin.flush()
+                require(child.stdout.readline() == b"bound\n")
+            print("fixtures=bound", flush=True)
+
+        if phase == "existing":
+            bind()
+        command([*NFT, "-f", "-"], rules.encode())
+        require(counters() == (0, 0))
+        print("filter=installed", flush=True)
+        if phase == "late":
+            bind()
+        for index, port in enumerate(PORTS):
+            for host in LOOPBACK:
+                for udp in (False, True):
+                    before = counters()
+                    request(host, port, udp, index < 2 and mode == "block")
+                    after = counters()
+                    require(all((y > x if i == index else y == x)
+                                for i, (x, y) in enumerate(zip(before, after))))
+            print(ROLES[index] + "=checked", flush=True)
+        # Prove every endpoint was live under the very same service identity.
+        command([*NFT, "delete", "table", "inet", "fence_hosted"])
+        for port in PORTS:
+            for host in LOOPBACK:
+                for udp in (False, True):
+                    request(host, port, udp, False)
+        print("control=confirmed", flush=True)
+    finally:
+        for child in children:
+            child.stdin.close()
+        for child in children:
+            require(child.wait(timeout=5) == 0)
+
+
+def run():
+    _, release, mode = sys.argv
+    dns = runpy.run_path("script/test-cloud-dns")
+    dns["hosted_runner"]()
+    require(os.environ["GITHUB_JOB"] == "controlled" and dns["cloud"]() == "azure")
+    require(mode in ("block", "audit") and release in ("24.04", "26.04"))
+    os_info = platform.freedesktop_os_release()
+    require(os_info["ID"] == "ubuntu" and os_info["VERSION_ID"] == release)
+    print(f"fixture_cloud=azure release={release} mode={mode}", flush=True)
+    rules = Path("tests/fixtures/hosted-listeners.nft").read_text()
+    if mode == "audit":
+        rules = rules.replace(" counter drop", " counter")
+    source = Path(__file__).read_text().rsplit("# Entry point", 1)[0]
+    for phase in ("existing", "late"):
+        body = source + f"\nsignal.alarm(40)\nisolated({mode!r}, {phase!r}, {rules!r}, {server_source()!r})\n"
+        result = subprocess.run(
+            ["/usr/bin/sudo", "-n", "/usr/bin/unshare", "--net", "--", *PYTHON, "-"],
+            input=body.encode(), capture_output=True, timeout=45,
+        )
+        for line in result.stdout.splitlines():
+            require(line in (b"fixtures=idle", b"fixtures=bound", b"filter=installed",
+                             b"proxy=checked", b"resolver=checked", b"control=checked", b"control=confirmed"))
+            print(line.decode(), flush=True)
+        require(result.returncode == 0 and result.stdout.endswith(b"control=confirmed\n"))
+        print(f"fixture={phase} ipv4=pass ipv6=pass tcp=pass udp=pass localhost=pass", flush=True)
+
+
+# Entry point
+if __name__ == "__main__":
+    try:
+        run()
+    except Exception:
+        sys.exit("fixture=unverified")

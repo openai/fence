@@ -25,6 +25,7 @@ jobs:
       - run: script/bootstrap
       - run: cargo test --frozen --lib
       - run: script/test-action-wrapper
+      - run: /usr/bin/python3 -I -S -B script/test-hosted-relay --self-test
       - name: Build and validate disposable candidate
         id: bundle
         shell: bash
@@ -49,17 +50,40 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  stress:
-    name: ubuntu-latest ${{ matrix.mode }} sample ${{ matrix.sample }}
+  controlled:
+    name: Controlled Ubuntu ${{ matrix.release }} ${{ matrix.mode }}
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-${{ matrix.release }}
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        release: ['24.04', '26.04']
+        mode: [block, audit]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pin@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check existing and delayed listeners on loopback
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          /usr/bin/python3 -I -S -B script/test-hosted-listeners "${{ matrix.release }}" "${{ matrix.mode }}"
+
+  stress:
+    name: ${{ matrix.target.label }} ${{ matrix.mode }} sample ${{ matrix.sample }}
+    needs: build
+    runs-on: ${{ matrix.target.label }}
     timeout-minutes: 6
     strategy:
       fail-fast: false
       max-parallel: 8
       matrix:
+        target:
+          - {label: ubuntu-24.04, expected: ubuntu-24.04}
+          - {label: ubuntu-latest, expected: ubuntu-26.04}
         mode: [block, audit]
-        sample: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        sample: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pin@v7.0.1
         with:
@@ -77,7 +101,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(sha256sum action/bundle-manifest.json | cut -d' ' -f1)" = "$MANIFEST_SHA256"
           script/validate-action-bundle
-          /usr/bin/python3 -I -B script/test-hosted-isolation preflight ubuntu-26.04
+          /usr/bin/python3 -I -B script/test-hosted-isolation preflight "${{ matrix.target.expected }}"
       - name: Establish private service baseline
         if: steps.preflight.outputs.pair == 'active'
         run: /usr/bin/python3 -I -S -B script/test-hosted-relay baseline

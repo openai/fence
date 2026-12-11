@@ -7,9 +7,12 @@ import os
 from pathlib import Path
 import platform
 import pwd
+import runpy
+import secrets
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
 
@@ -17,6 +20,7 @@ import sys
 PAIR = ("egress-outbound-proxy.service", "egress-dns-resolver.service")
 BASELINE = "/run/fence-hosted-relay.check"
 ABSENT = hashlib.sha256(b"absent").digest()
+BASELINE_RESULTS = ("absent", "answer", "invalid", "no_answer", "error_reply", "unverified", "timeout_unverified")
 
 
 def require(ok):
@@ -24,27 +28,50 @@ def require(ok):
         raise ValueError
 
 
+def listener(table, fields):
+    udp = table.startswith("udp")
+    if not udp and fields[3] != b"0A":
+        return None
+    host, port = fields[1].split(b":")
+    port = int(port, 16)
+    if udp and port != 53:
+        return None
+    # Linux displays each address word in host byte order on x64.
+    address = ipaddress.ip_address(b"".join(
+        int(host[i:i + 8], 16).to_bytes(4, "little") for i in range(0, len(host), 8)
+    ))
+    if not (address.is_loopback or address.is_unspecified or port == 53):
+        return None
+    inode = int(fields[9])
+    require(inode > 0 and port > 0)
+    eligible = fields[7] == b"0" and address.is_loopback and (not udp or fields[3] == b"07")
+    token = hashlib.sha256(table.encode() + b"/" + fields[1] + b"/" + fields[9]).digest()
+    return inode, (token, address, port, udp, eligible)
+
+
 def listeners():
     found = {}
-    for table in ("tcp", "tcp6"):
+    for table in ("tcp", "tcp6", "udp", "udp6"):
         with open("/proc/net/" + table, "rb") as stream:
             next(stream)
             for index, row in enumerate(stream):
                 require(index < 16384)
-                fields = row.split()
-                if fields[3] != b"0A" or fields[7] != b"0":
-                    continue
-                host, port = fields[1].split(b":")
-                # Linux displays each address word in host byte order on x64.
-                address = ipaddress.ip_address(b"".join(
-                    int(host[i:i + 8], 16).to_bytes(4, "little") for i in range(0, len(host), 8)
-                ))
-                if address.is_loopback:
-                    inode = int(fields[9])
-                    require(inode > 0 and inode not in found and int(port, 16) > 0)
-                    token = hashlib.sha256(b"tcp/" + fields[1] + b"/" + fields[9]).digest()
-                    found[inode] = (token, address, int(port, 16))
+                parsed = listener(table, row.split())
+                if parsed:
+                    inode, details = parsed
+                    require(inode not in found)
+                    found[inode] = details
     return found
+
+
+def exact(rows, token):
+    [(inode, identity)] = [(i, row) for i, row in rows.items() if row[0] == token]
+    _, address, port, udp, eligible = identity
+    require(eligible)
+    # Any alias or wildcard could keep the packet from reaching the service.
+    require(not any(i != inode and row[2:4] == (port, udp)
+                    and (row[1] == address or row[1].is_unspecified) for i, row in rows.items()))
+    return inode, identity
 
 
 def service(unit, rows):
@@ -62,14 +89,19 @@ def service(unit, rows):
     for index, entry in enumerate((root / "fd").iterdir()):
         require(index < 4096)
         handles.add(os.readlink(entry))
-    owned = [row for inode, row in rows.items() if f"socket:[{inode}]" in handles]
-    require(len(owned) <= 1)
-    if owned:
-        require((owned[0][2] == 53) == (unit == PAIR[1]))
+    tokens = [ABSENT, ABSENT, ABSENT]
+    for inode, (token, address, port, udp, _) in rows.items():
+        if f"socket:[{inode}]" not in handles:
+            continue
+        require((port == 53) == (unit == PAIR[1]))
+        exact(rows, token)
+        slot = 0 if not udp else (1 if address.version == 4 else 2)
+        require(tokens[slot] == ABSENT)
+        tokens[slot] = token
     path = Path(os.readlink(root / "exe"))
     require(path.is_relative_to("/opt") and len(path.parts) >= 4)
     anchor = Path(*path.parts[:3])
-    return pid, owned[0][0] if owned else ABSENT, anchor_token(anchor)
+    return pid, tokens, anchor_token(anchor)
 
 
 def anchor_token(path):
@@ -88,8 +120,10 @@ def prepare(runner):
     pair = snapshot()
     require(pair[0][0] != pair[1][0] and snapshot() == pair)
     with os.fdopen(os.open(BASELINE, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "wb") as state:
-        for _, token, anchor in pair:
-            state.write(token + anchor)
+        for _, tokens, anchor in pair:
+            state.write(tokens[0] + anchor)
+        _, resolver_tokens, _ = pair[1]
+        state.write(b"".join(resolver_tokens[1:]))
         state.flush()
         os.fchown(state.fileno(), 0, runner.pw_gid)
         os.fchmod(state.fileno(), 0o440)
@@ -99,42 +133,112 @@ def prepare(runner):
     os.setuid(runner.pw_uid)
 
 
+def dns_reply(client, udp):
+    # Called only as the runner. Reuse the existing bounded parser and public
+    # question without using system DNS or adding any policy authorizations.
+    dns = runpy.run_path("script/test-cloud-dns")
+    txid = secrets.randbits(16)
+    question = dns["QUESTION"]
+    query = struct.pack("!6H", txid, 0x0100, 1, 0, 0, 0) + question
+    if udp:
+        require(client.send(query) == len(query))
+        reply = client.recv(4097)
+        require(len(reply) <= 4096)
+    else:
+        def receive(length):
+            part = client.recv(length, socket.MSG_WAITALL)
+            require(len(part) == length)
+            return part
+        client.sendall(struct.pack("!H", len(query)) + query)
+        size, = struct.unpack("!H", receive(2))
+        require(12 <= size <= 4096)
+        reply = receive(size)
+    return dns["answer_status"](reply, txid, question)
+
+
+def probe(mode, token):
+    inode, identity = exact(listeners(), token)
+    _, address, port, udp, _ = identity
+    family = socket.AF_INET if address.version == 4 else socket.AF_INET6
+    with socket.socket(family, socket.SOCK_DGRAM if udp else socket.SOCK_STREAM) as client:
+        client.settimeout(1.5)
+        try:
+            client.connect((str(address), port))
+        except TimeoutError:
+            # The agent independently required a TCP rule counter increase.
+            require(not udp and mode == "block")
+            result = "denied"
+        else:
+            if not udp:
+                require(mode != "block")
+            try:
+                result = dns_reply(client, udp) if port == 53 else "connected"
+            except TimeoutError:
+                # A quiet UDP service does not prove a firewall verdict.
+                result = "timeout_unverified"
+            if mode == "block" and result != "timeout_unverified":
+                result = "unexpected_reply"
+    require(exact(listeners(), token) == (inode, identity))
+    return result
+
+
 def verify(mode, runner):
     require(os.geteuid() == runner.pw_uid and os.getegid() == runner.pw_gid)
     with os.fdopen(os.open(BASELINE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as state:
         info = os.fstat(state.fileno())
         require(info.st_uid == 0 and info.st_gid == runner.pw_gid and info.st_nlink == 1)
         require(stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o440)
-        raw = state.read(129)
-    require(len(raw) == 128)
-    for offset in (0, 64):
-        token, anchor = raw[offset:offset + 32], raw[offset + 32:offset + 64]
-        if mode != "prepare":
+        raw = state.read(193)
+    require(len(raw) == 192)
+    proxy, proxy_anchor, tcp, dns_anchor, udp4, udp6 = (raw[i:i+32] for i in range(0, len(raw), 32))
+    if mode != "prepare":
+        for anchor in (proxy_anchor, dns_anchor):
             matches = [path for path in Path("/opt").iterdir()
                        if not path.is_symlink() and path.is_dir() and anchor_token(path) == anchor]
             require(len(matches) == 1 and os.statvfs(matches[0]).f_flag & os.ST_RDONLY)
             require(not os.access(matches[0], os.W_OK))
-        if token == ABSENT:
+    if proxy != ABSENT:
+        require(probe(mode, proxy) == ("denied" if mode == "block" else "connected"))
+    for transport, tokens in (("tcp", [tcp]), ("udp", [udp4, udp6])):
+        expected = "denied" if mode == "block" else "answer"
+        result = "absent"
+        for token in tokens:
+            if token != ABSENT:
+                try:
+                    result = probe(mode, token)
+                except Exception:
+                    result = "unverified"
+                if result != expected:
+                    break
+        require(result in BASELINE_RESULTS or result in ("denied", "unexpected_reply"))
+        print(f"resolver_{transport}={result}", flush=True)
+        require(result in ("absent", expected))
+    return proxy != ABSENT
+
+
+def self_test():
+    # Synthetic identities only. Never open a socket or read host state.
+    def row(table, host, state, inode):
+        return listener(table, f"0: {host}:0035 unused {state} 0 0 0 0 0 {inode}".encode().split())
+
+    a = row("udp", "0100007F", "07", 10)
+    b = row("udp6", "00000000000000000000000001000000", "07", 11)
+    c = row("tcp", "0100007F", "0A", 12)
+    for item in (a, b, c):
+        require(exact(dict([a, b, c]), item[1][0]) == item)
+    for conflict in (row("udp", "00000000", "07", 13), row("udp", "0100007F", "07", 14)):
+        try:
+            exact(dict([a, conflict]), a[1][0])
+        except ValueError:
             continue
-        [(inode, identity)] = [(i, row) for i, row in listeners().items() if row[0] == token]
-        _, address, port = identity
-        family = socket.AF_INET if address.version == 4 else socket.AF_INET6
-        with socket.socket(family, socket.SOCK_STREAM) as client:
-            client.settimeout(1.5)
-            try:
-                client.connect((str(address), port))
-            except TimeoutError:
-                require(mode == "block")
-            else:
-                require(mode != "block")
-        require(listeners().get(inode) == identity)
-    if mode != "prepare":
-        print("resolver_tcp=" + ("absent" if raw[64:96] == ABSENT else "verified"))
-    return raw[:32] != ABSENT
+        raise ValueError
 
 
 def main():
     _, mode = sys.argv
+    if mode == "--self-test":
+        self_test()
+        return 0
     require(mode in ("baseline", "prepare", "block", "audit") and platform.system() == "Linux" and platform.machine() == "x86_64")
     runner = pwd.getpwnam("runner")
     require(runner.pw_uid > 0 and runner.pw_gid > 0)
@@ -147,10 +251,16 @@ def main():
         if mode == "baseline":
             result = subprocess.run(
                 ["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-S", "-B", "-", "prepare"],
-                input=Path(__file__).read_bytes(), timeout=20, capture_output=True, check=True,
+                input=Path(__file__).read_bytes(), timeout=20, capture_output=True,
             )
-            require(result.stdout in (b"hosted_relay=prepared\n", b"hosted_relay=unverified\n"))
-            print(result.stdout.decode().strip())
+            lines = result.stdout.decode("ascii").splitlines()
+            for transport, line in zip(("tcp", "udp"), lines):
+                label, status = line.split("=")
+                require(label == "resolver_" + transport and status in BASELINE_RESULTS)
+                print("baseline_" + line, flush=True)
+            require(result.returncode == 0 and len(lines) == 3)
+            require(lines[-1] in ("hosted_relay=prepared", "hosted_relay=unverified"))
+            print(lines[-1])
             return 0
     if not verify(mode, runner):
         print("hosted_relay=unverified")

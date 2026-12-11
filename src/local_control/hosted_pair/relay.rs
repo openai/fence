@@ -220,6 +220,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hosted_fixtures_match_the_actual_filter_in_both_modes() {
+        let rules = include_str!("../../../tests/fixtures/hosted-listeners.nft");
+        for audit in [false, true] {
+            let expected = render(audit, "isolated")
+                .replace(UNITS[0], "fence-fixture-proxy.service")
+                .replace(UNITS[1], "fence-fixture-resolver.service");
+            let actual = if audit {
+                rules.replace(" counter drop", " counter")
+            } else {
+                rules.to_owned()
+            };
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
     fn hosted_relay_requires_both_exact_scopes_and_the_mode_verdict() {
         for audit in [true, false] {
             let chain = "isolated";
