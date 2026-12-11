@@ -183,6 +183,17 @@ def probe(mode, token):
     return result
 
 
+def counter_status(sample, expected):
+    if len(sample) > 192:
+        return "overflow"
+    if expected == b".":
+        return "matched" if sample.endswith(b".") else "baseline_busy"
+    change = sample.strip(b".")
+    if not change:
+        return "pending"
+    return "matched" if change == expected else "ambiguous"
+
+
 def verified_datagrams(mode, token):
     # Bracket two independent queries with fresh observations of the exact
     # resolver rule. Busy, stale or missing evidence cannot establish a deny.
@@ -200,20 +211,27 @@ def verified_datagrams(mode, token):
             while time.monotonic() < deadline:
                 sample = evidence.read(193)
                 if sample:
-                    require(len(sample) <= 192)
-                    if expected == b".":
-                        require(sample.endswith(b"."))
+                    status = counter_status(sample, expected)
+                    if status == "matched":
                         return
-                    if sample.strip(b"."):
-                        require(sample.strip(b".") == expected)
-                        return
+                    if status != "pending":
+                        print("resolver_counter=" + status, flush=True)
+                        raise ValueError
                 time.sleep(0.05)
+            print("resolver_counter=stale", flush=True)
             raise ValueError
 
         observe(b".")
         for _ in range(2):
-            result = probe(mode, token)
-            require(result == ("timeout_unverified" if mode == "block" else "answer"))
+            try:
+                result = probe(mode, token)
+            except Exception:
+                print("resolver_check=probe_failed", flush=True)
+                raise
+            if result != ("timeout_unverified" if mode == "block" else "answer"):
+                require(result in BASELINE_RESULTS or result == "unexpected_reply")
+                print("resolver_check=" + result, flush=True)
+                raise ValueError
             observe(marker)
         require(os.stat(path, follow_symlinks=False).st_ino == info.st_ino)
     print("resolver_counter=matched", flush=True)
@@ -257,6 +275,15 @@ def verify(mode, runner):
 
 def self_test():
     # Synthetic identities only. Never open a socket or read host state.
+    require(counter_status(b".", b".") == "matched")
+    require(counter_status(b"?", b".") == "baseline_busy")
+    require(counter_status(b"..", b"4") == "pending")
+    require(counter_status(b".4.", b"4") == "matched")
+    require(counter_status(b"6", b"6") == "matched")
+    for change in (b"?", b"6", b"44", b"4.4"):
+        require(counter_status(change, b"4") == "ambiguous")
+    require(counter_status(b"." * 193, b".") == "overflow")
+
     def row(table, host, state, inode):
         return listener(table, f"0: {host}:0035 unused {state} 0 0 0 0 0 {inode}".encode().split())
 
