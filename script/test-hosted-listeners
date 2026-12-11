@@ -34,7 +34,7 @@ def wire(data, udp):
 # These units can serve only one fixed, synthetic exchange. They have no
 # upstream, run in the test network namespace and exit on pipe closure.
 SERVER = r'''
-import os, select, socket, sys
+import errno, os, select, socket, sys
 require(os.stat("/proc/self/ns/net").st_ino == int(sys.argv[1]))
 require(set(socket.if_nameindex()) == {(1, "lo")})
 require(os.geteuid() != 0)
@@ -56,10 +56,14 @@ while True:
             operation = sys.stdin.readline()
             if not operation:
                 sys.exit(0)
-            require(operation in ("block\n", "audit\n"))
-            for host in LOOPBACK:
-                for udp in (False, True):
-                    exchange(host, CONTROL_PORT, udp, operation == "block")
+            mode, family, protocol = operation.split()
+            require(mode in ("block", "audit") and family in ("4", "6") and protocol in ("tcp", "udp"))
+            try:
+                exchange(LOOPBACK[family == "6"], CONTROL_PORT, protocol == "udp", mode == "block")
+            except PermissionError as error:
+                # A local output drop can be synchronous. The parent also
+                # requires the matching group's counter to advance.
+                require(mode == "block" and error.errno == errno.EPERM)
             print("sent", flush=True)
             continue
         if sock.type == socket.SOCK_DGRAM:
@@ -192,12 +196,13 @@ def isolated(mode, phase, rules, server):
         # The service initiates these exchanges with an unrelated listener.
         # Require a verdict and fresh origin-chain evidence for each service.
         for index, child in enumerate(children[:2]):
-            before = counters()
-            child.stdin.write((mode + "\n").encode())
-            child.stdin.flush()
-            require(child.stdout.readline() == b"sent\n")
-            after = counters()
-            require(after[6 + index] >= before[6 + index] + 4)
+            for family in (4, 6):
+                for protocol in ("tcp", "udp"):
+                    before = counters()
+                    child.stdin.write(f"{mode} {family} {protocol}\n".encode())
+                    child.stdin.flush()
+                    require(child.stdout.readline() == b"sent\n")
+                    require(counters()[6 + index] > before[6 + index])
         print("outbound=verified", flush=True)
         # Verify all three services answer, and the miss gets a refusal.
         command([*NFT, "delete", "table", "inet", "fence_hosted"])

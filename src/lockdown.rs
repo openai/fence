@@ -11,9 +11,9 @@ use crate::hosted_runner::{
 use crate::lifecycle::validate_test_service_context;
 use crate::local_control::{
     LocalControlObservation, LocalControlScanDiagnostic, LocalControlVerificationError,
-    MissingOwnerRetry, NoCurrentFenceOwner, PinnedCurrentFenceOwner, StartupCheck, UnixListener,
+    MissingOwnerRetry, PinnedCurrentFenceOwner, StartupCheck, UnixListener,
     accepted_local_control_snapshot, observe_local_control_inventory,
-    verify_reviewed_local_control_observation, verify_reviewed_local_control_snapshot,
+    verify_reviewed_local_control_snapshot,
 };
 use crate::runtime::{RuntimeError, TestRuntimeStore};
 use crate::trusted_executable::{TrustedExecutable, TrustedExecutableSet};
@@ -145,7 +145,7 @@ impl FingerprintFailure {
 }
 
 impl LockdownError {
-    fn new(code: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -369,8 +369,24 @@ impl<C: LockdownControl> LockdownSession<C> {
     pub fn establish_test_only(
         runtime: TestRuntimeStore,
         posture: LockdownPosture,
+        control: C,
+        inject_pre_ready_failure: bool,
+    ) -> Result<Self, LockdownError> {
+        Self::establish_checked_test_only(
+            runtime,
+            posture,
+            control,
+            inject_pre_ready_failure,
+            || Ok(()),
+        )
+    }
+
+    pub(crate) fn establish_checked_test_only(
+        runtime: TestRuntimeStore,
+        posture: LockdownPosture,
         mut control: C,
         inject_pre_ready_failure: bool,
+        recheck: impl FnOnce() -> Result<(), LockdownError>,
     ) -> Result<Self, LockdownError> {
         let mut evidence = initial_evidence(posture);
         runtime.write_state_exclusive(&LockdownState {
@@ -382,6 +398,7 @@ impl<C: LockdownControl> LockdownSession<C> {
         runtime.replace_report(&evidence)?;
 
         let result = establish_controls(&mut evidence, posture, &mut control).and_then(|()| {
+            recheck()?;
             if inject_pre_ready_failure {
                 Err(LockdownError::new(
                     "injected_pre_ready_lockdown_failure",
@@ -934,18 +951,18 @@ pub fn run_lockdown_test_service(
     posture: LockdownPosture,
     inject_pre_ready_failure: bool,
 ) -> Result<LockdownEvidence, LockdownError> {
-    let executables = Arc::new(
-        TrustedExecutableSet::capture_reviewed_hosted()
-            .map_err(|error| LockdownError::new(error.code, error.message))?,
-    );
+    let executables = TrustedExecutableSet::capture_reviewed_hosted()
+        .map_err(|error| LockdownError::new(error.code, error.message))?;
     validate_test_service_context(unit_name, &executables)
         .map_err(|error| LockdownError::new(error.code, error.message))?;
-    let listeners = verify_test_local_control_inventory(&executables)?;
-    let runtime = TestRuntimeStore::create(runtime_root, invocation_id)?;
-    let mut control = SystemLockdownControl::new(executables);
-    control.capture_control_sockets(&listeners)?;
-    LockdownSession::establish_test_only(runtime, posture, control, inject_pre_ready_failure)
-        .map(|session| session.evidence)
+    crate::dns_mediator::establish_lockdown_test(
+        executables,
+        runtime_root,
+        invocation_id,
+        posture,
+        inject_pre_ready_failure,
+    )
+    .map_err(|error| LockdownError::new(error.code, error.message))
 }
 
 #[doc(hidden)]
@@ -968,28 +985,6 @@ pub fn run_lockdown_acl_rejection_test_service(
         |probe| run_runner_access_probe(&executables, probe, canonical),
         RunnerAccessProbe::NotExecutable,
     )
-}
-
-fn verify_test_local_control_inventory(
-    executables: &TrustedExecutableSet,
-) -> Result<Vec<UnixListener>, LockdownError> {
-    let socket_access = SystemUnixSocketAccess::new(executables);
-    let observed = observe_local_control_inventory(
-        Path::new("/proc"),
-        &socket_access,
-        &NoCurrentFenceOwner,
-        executables,
-        MissingOwnerRetry::Never,
-        Some(StartupCheck::InitialInventory),
-    );
-    verify_reviewed_local_control_observation(
-        &executables
-            .reviewed_local_control_inventory()
-            .map_err(|error| LockdownError::new(error.code, error.message))?,
-        &observed,
-    )
-    .map_err(|error| LockdownError::new(error.code, error.message))?;
-    Ok(observed.snapshot.unix_listeners)
 }
 
 fn runner_access_probe_plan<'a>(
@@ -3296,6 +3291,32 @@ mod tests {
             ]
         );
         fs::remove_dir_all(report.parent().unwrap().parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn failed_final_host_recheck_rolls_back_before_the_test_commit() {
+        for posture in [
+            LockdownPosture::StandardBlock,
+            LockdownPosture::UnsafePreserve,
+            LockdownPosture::Audit,
+        ] {
+            let runtime = runtime("recheck-failure");
+            let report = runtime.report.clone();
+            let control = FakeControl::new();
+            let operations = Rc::clone(&control.operations);
+            let failure = LockdownError::new("hosted_egress_guard_unverified", "test failure");
+            let result = LockdownSession::establish_checked_test_only(
+                runtime,
+                posture,
+                control,
+                false,
+                || Err(failure.clone()),
+            );
+            assert_eq!(result.err(), Some(failure));
+            assert_eq!(operations.borrow().last(), Some(&"rollback"));
+            assert!(!operations.borrow().contains(&"commit_no_restore"));
+            fs::remove_dir_all(report.parent().unwrap().parent().unwrap()).unwrap();
+        }
     }
 
     #[test]

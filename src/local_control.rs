@@ -686,6 +686,7 @@ fn lockdown_removals_match(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn verify_reviewed_local_control_observation(
     accepted_inventory: &AcceptedLocalControlInventoryV2,
     observed: &LocalControlObservation,
@@ -1704,7 +1705,7 @@ impl HostedEgress {
         self.pair.is_some()
     }
 
-    fn verify(&self, tools: &TrustedExecutableSet) -> bool {
+    pub(crate) fn verify(&self, tools: &TrustedExecutableSet) -> bool {
         if self.drift.get().is_some() {
             return false;
         }

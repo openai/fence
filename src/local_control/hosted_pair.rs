@@ -400,8 +400,7 @@ impl Unit<'_> {
             |name: &str| read_bounded(&root.join(name), MAX_PROCESS_FILE_BYTES).map_err(|_| ());
         if process.uid != 0
             || !root_uids(&read("status")?)
-            || !same_object(&root.join("ns/mnt"), Path::new("/proc/self/ns/mnt"))?
-            || !same_object(&root.join("root"), Path::new("/"))?
+            || !shares_host_view(&root)?
             || read("cgroup")? != format!("0::{}\n", self.cgroup).as_bytes()
             || fs::read_link(root.join("exe")).map_err(|_| ())?.as_os_str() != self.executable
         {
@@ -437,6 +436,15 @@ impl Unit<'_> {
             anchor,
         })
     }
+}
+
+// The guarded mounts and both firewall hooks must govern the live services.
+fn shares_host_view(root: &Path) -> Result<bool, ()> {
+    Ok(
+        same_object(&root.join("ns/mnt"), Path::new("/proc/self/ns/mnt"))?
+            && same_object(&root.join("ns/net"), Path::new("/proc/self/ns/net"))?
+            && same_object(&root.join("root"), Path::new("/"))?,
+    )
 }
 
 fn same_object(a: &Path, b: &Path) -> Result<bool, ()> {
@@ -655,6 +663,26 @@ mod tests {
     use super::*;
 
     const ACTIVE: &str = "Id=sample.service\nLoadState=loaded\nActiveState=active\nSubState=running\nMainPID=51\nControlGroup=/system.slice/sample.service\nFragmentPath=/etc/systemd/system/sample.service\nDropInPaths=\nInvocationID=0123456789abcdef0123456789abcdef\nExecStart={ path=/opt/example ; argv[]=/opt/example ; ignore_errors=no ; pid=51 }\nNeedDaemonReload=no\n";
+
+    #[test]
+    fn both_namespaces_and_the_host_root_are_required() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("fence-service-view-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir(dir.join("ns")).unwrap();
+        symlink("/", dir.join("root")).unwrap();
+        symlink("/proc/self/ns/mnt", dir.join("ns/mnt")).unwrap();
+        assert!(shares_host_view(&dir).is_err());
+        symlink("/proc/self/ns/mnt", dir.join("ns/net")).unwrap();
+        assert_eq!(shares_host_view(&dir), Ok(false));
+        fs::remove_file(dir.join("ns/net")).unwrap();
+        symlink("/proc/self/ns/net", dir.join("ns/net")).unwrap();
+        assert_eq!(shares_host_view(&dir), Ok(true));
+        fs::remove_file(dir.join("root")).unwrap();
+        symlink(&dir, dir.join("root")).unwrap();
+        assert_eq!(shares_host_view(&dir), Ok(false));
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn require_one_running_unit_with_a_direct_command() {

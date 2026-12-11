@@ -47,7 +47,7 @@ The local DNS listener can answer the runner's own short name with loopback so a
 
 On verified Azure Ubuntu 24.04 and 26.04 hosts, Fence checks for both hosted services automatically. Both must be absent or both must pass verification. Fence never starts, stops or reconfigures them.
 
-Fence verifies each service's unit, direct command and view of the host filesystem. Any required environment file and explicit file arguments must stay inside the protected service directory. It mounts the service directories read-only and checks as the job user that every file and directory denies writes. Ambiguous startup settings, links to other files and unexpected changes fail verification. Fence leaves the original file contents and permissions alone.
+Fence verifies each service's unit, direct command, host root, mount namespace and network namespace. Any required environment file and explicit file arguments must stay inside the protected service directory. It mounts the service directories read-only and checks as the job user that every file and directory denies writes. Ambiguous startup settings, links to other files and unexpected changes fail verification. Fence leaves the original file contents and permissions alone.
 
 In block mode, separate input and output rules drop traffic matching either service group across interfaces, including established flows. The main outbound and DNS policies remain in force. Block also drops new loopback TCP connections and UDP packets when it cannot identify the receiver. Audit counts matches and preserves access. Fence verifies the resolver's UDP sockets and requires a fresh check before accepting a later TCP listener on the same endpoint.
 

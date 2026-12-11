@@ -229,13 +229,27 @@ pub(super) fn check_prior_references(guards: &[Guard], runner: u32) -> Result<()
     // Allow repeated views of the same table within one bounded scan.
     let mut descriptors = MAX_TOTAL_FILE_DESCRIPTORS * 8;
     for (_, process) in processes {
-        let tasks = match fs::read_dir(process.join("task")) {
-            Ok(tasks) => tasks,
-            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+        let Ok(process_pin) = pin(&process) else {
+            if matches!(process.try_exists(), Ok(false)) {
+                continue;
+            }
+            return Err(());
+        };
+        let tasks = PathBuf::from(format!("/proc/self/fd/{}/task", process_pin.as_raw_fd()));
+        let mut entries = match fs::read_dir(tasks) {
+            Ok(entries) => entries.peekable(),
+            Err(e)
+                if e.kind() == ErrorKind::NotFound && matches!(process.try_exists(), Ok(false)) =>
+            {
+                continue;
+            }
             Err(_) => return Err(()),
         };
+        if entries.peek().is_none() && !matches!(process.try_exists(), Ok(false)) {
+            return Err(());
+        }
         let mut mapped = false;
-        for entry in tasks {
+        for entry in entries {
             remaining = remaining.checked_sub(1).ok_or(())?;
             if Instant::now() >= end {
                 return Err(());

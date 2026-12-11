@@ -3728,7 +3728,7 @@ impl<R: RuntimeDocumentStore> DnsMediatedBlockSession<R> {
 pub fn run_protected_service(config: &Path) -> Result<(), DnsMediationError> {
     require_production_root_process()
         .map_err(|error| DnsMediationError::new(error.code, error.message))?;
-    let mut executables = TrustedExecutableSet::capture_reviewed_hosted()
+    let executables = TrustedExecutableSet::capture_reviewed_hosted()
         .map_err(|error| DnsMediationError::new(error.code, error.message))?;
     let runtime = ProductionRuntimeStore::open(config).map_err(runtime_error)?;
     validate_production_service_context(&runtime.invocation_id, &executables)
@@ -3759,6 +3759,29 @@ pub fn run_protected_service(config: &Path) -> Result<(), DnsMediationError> {
             "protected run accepts only reviewed block or audit modes with the hosted workflow-bootstrap profile",
         ));
     }
+    with_verified_host(
+        executables,
+        pin,
+        plan.assurance_status == AssuranceStatus::AuditObservationOnly,
+        |host| run_verified_service(runtime, plan, host),
+    )
+}
+
+struct VerifiedHost {
+    pin: CloudPin,
+    executables: Arc<TrustedExecutableSet>,
+    lockdown: SystemLockdownControl,
+    initial_local_control: LocalControlSnapshot,
+}
+
+// All callers have validated their service context. Retain the original
+// executable pins for cleanup even if a provisional guard fails to install.
+fn with_verified_host<T>(
+    mut executables: TrustedExecutableSet,
+    pin: CloudPin,
+    audit: bool,
+    run: impl FnOnce(VerifiedHost) -> Result<T, DnsMediationError>,
+) -> Result<T, DnsMediationError> {
     if pin.cloud == Cloud::Azure && executables.supports_hosted_egress() {
         executables
             .pin_hosted_acl_verifier()
@@ -3771,7 +3794,7 @@ pub fn run_protected_service(config: &Path) -> Result<(), DnsMediationError> {
         })?;
     }
     let executables = Arc::new(executables);
-    let result = run_verified_service(runtime, pin, plan, Arc::clone(&executables));
+    let result = verify_host(Arc::clone(&executables), pin, audit).and_then(run);
     if let Some(hosted) = executables.hosted_egress.get()
         && hosted.rollback_if_provisional(&executables).is_err()
     {
@@ -3783,21 +3806,16 @@ pub fn run_protected_service(config: &Path) -> Result<(), DnsMediationError> {
     result
 }
 
-fn run_verified_service(
-    runtime: ProductionRuntimeStore,
-    pin: CloudPin,
-    plan: PlanData,
+fn verify_host(
     executables: Arc<TrustedExecutableSet>,
-) -> Result<(), DnsMediationError> {
+    pin: CloudPin,
+    audit: bool,
+) -> Result<VerifiedHost, DnsMediationError> {
     if let Some(hosted) = executables.hosted_egress.get() {
         hosted
-            .install_guards(
-                &executables,
-                plan.assurance_status == AssuranceStatus::AuditObservationOnly,
-            )
+            .install_guards(&executables, audit)
             .map_err(|code| DnsMediationError::new(code, "could not verify hosted isolation"))?;
     }
-    let hostname_policy = plan.runtime_hostname_policy.clone();
     let mut lockdown = SystemLockdownControl::new(Arc::clone(&executables));
     lockdown
         .verify_supported_host_at(StartupCheck::InitialHost)
@@ -3812,6 +3830,26 @@ fn run_verified_service(
         })?;
     }
 
+    Ok(VerifiedHost {
+        pin,
+        executables,
+        lockdown,
+        initial_local_control,
+    })
+}
+
+fn run_verified_service(
+    runtime: ProductionRuntimeStore,
+    plan: PlanData,
+    host: VerifiedHost,
+) -> Result<(), DnsMediationError> {
+    let VerifiedHost {
+        pin,
+        executables,
+        lockdown,
+        initial_local_control,
+    } = host;
+    let hostname_policy = plan.runtime_hostname_policy.clone();
     match (plan.assurance_status, plan.container_policy) {
         (AssuranceStatus::AuditObservationOnly, None) => {
             let mediation = DnsMediationSession::establish(
@@ -3885,16 +3923,56 @@ fn run_verified_service(
     }
 }
 
+pub(crate) fn establish_lockdown_test(
+    executables: TrustedExecutableSet,
+    runtime_root: &Path,
+    invocation_id: &str,
+    posture: LockdownPosture,
+    inject_pre_ready_failure: bool,
+) -> Result<crate::lockdown::LockdownEvidence, DnsMediationError> {
+    use crate::lockdown::{LockdownError, LockdownSession};
+
+    with_verified_host(
+        executables,
+        CloudPin::capture()?,
+        posture == LockdownPosture::Audit,
+        |host| {
+            let runtime =
+                TestRuntimeStore::create(runtime_root, invocation_id).map_err(runtime_error)?;
+            LockdownSession::establish_checked_test_only(
+                runtime,
+                posture,
+                host.lockdown,
+                inject_pre_ready_failure,
+                || {
+                    host.pin
+                        .verify()
+                        .map_err(|error| LockdownError::new(error.code, error.message))?;
+                    if let Some(guard) = host.executables.hosted_egress.get()
+                        && !guard.verify(&host.executables)
+                    {
+                        return Err(LockdownError::new(
+                            "hosted_egress_guard_unverified",
+                            "could not reverify hosted isolation",
+                        ));
+                    }
+                    Ok(())
+                },
+            )
+            .map(|session| session.evidence)
+            .map_err(startup_lockdown_error)
+        },
+    )
+}
+
 pub fn run_selected_profile_runtime_test_service(
     unit_name: &str,
     runtime_root: &Path,
     config: crate::config::NormalizedConfig,
     inject_worker_failure: bool,
 ) -> Result<(), DnsMediationError> {
-    let executables = Arc::new(
-        TrustedExecutableSet::capture_reviewed_hosted()
-            .map_err(|error| DnsMediationError::new(error.code, error.message))?,
-    );
+    let executables = TrustedExecutableSet::capture_reviewed_hosted()
+        .map_err(|error| DnsMediationError::new(error.code, error.message))?;
     validate_test_service_context(unit_name, &executables)
         .map_err(|error| DnsMediationError::new(error.code, error.message))?;
     let pin = CloudPin::capture()?;
@@ -3918,32 +3996,36 @@ pub fn run_selected_profile_runtime_test_service(
             "DNS-mediated block evidence accepts only standard block with the reviewed hosted workflow-bootstrap profile and no user allowlist entries",
         ));
     }
-    let mut lockdown = SystemLockdownControl::new(Arc::clone(&executables));
-    lockdown
-        .verify_supported_host_at(StartupCheck::InitialHost)
-        .map_err(startup_lockdown_error)?;
-    let initial_local_control = verify_pre_activation_local_control(&executables, &mut lockdown)?;
-    let runtime =
-        TestRuntimeStore::create(runtime_root, &plan.invocation_id).map_err(runtime_error)?;
-    let (materialization_submitter, materialization_requests) = materialization_request_channel();
-    let mediation = DnsMediationSession::establish(
-        &runtime.directory,
-        pin,
-        executables,
-        &lockdown,
-        DnsBlockRuntimeScope::TestEvidence.dns_scope(),
-        plan.runtime_hostname_policy.clone(),
-        Some(materialization_submitter),
-    )?;
-    let mut session = DnsMediatedBlockSession::establish(
-        runtime,
-        mediation,
-        lockdown,
-        materialization_requests,
-        plan,
-        DnsBlockRuntimeScope::TestEvidence,
-        &initial_local_control,
-    )?;
+    let mut session = with_verified_host(executables, pin, false, |host| {
+        let VerifiedHost {
+            pin,
+            executables,
+            lockdown,
+            initial_local_control,
+        } = host;
+        let runtime =
+            TestRuntimeStore::create(runtime_root, &plan.invocation_id).map_err(runtime_error)?;
+        let (materialization_submitter, materialization_requests) =
+            materialization_request_channel();
+        let mediation = DnsMediationSession::establish(
+            &runtime.directory,
+            pin,
+            executables,
+            &lockdown,
+            DnsBlockRuntimeScope::TestEvidence.dns_scope(),
+            plan.runtime_hostname_policy.clone(),
+            Some(materialization_submitter),
+        )?;
+        DnsMediatedBlockSession::establish(
+            runtime,
+            mediation,
+            lockdown,
+            materialization_requests,
+            plan,
+            DnsBlockRuntimeScope::TestEvidence,
+            &initial_local_control,
+        )
+    })?;
     if inject_worker_failure {
         let failure = session._mediation.inject_test_worker_failure();
         session.record_critical(failure.code, failure.message);
