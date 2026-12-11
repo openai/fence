@@ -35,6 +35,8 @@ struct Service {
     invocation: String,
     path_fingerprint: String,
     command: String,
+    arguments: String,
+    startup_files: Vec<PathBuf>,
     directory_acls: Option<String>,
     fragment: Vec<Identity>,
     executable: Vec<Identity>,
@@ -135,7 +137,14 @@ impl HostedPair {
         let [a, b] = &self.0;
         let count = usize::from(a.anchor.is_some())
             + usize::from(b.anchor.is_some() && a.anchor != b.anchor);
-        guards.len() == count && guards.iter().all(Guard::verify)
+        guards.len() == count
+            && guards.iter().all(Guard::verify)
+            && self.0.iter().all(|service| {
+                service
+                    .startup_files
+                    .iter()
+                    .all(|path| guards.iter().any(|guard| guard.protects_file(path)))
+            })
     }
 
     pub(super) fn recheck_absence(
@@ -186,6 +195,8 @@ struct Unit<'a> {
     fragment: &'a str,
     executable: &'a str,
     command: &'a str,
+    argv: &'a str,
+    environment: Option<&'a str>,
 }
 
 fn parse<'a>(name: &str, text: &'a str) -> Result<Option<Unit<'a>>, ()> {
@@ -238,7 +249,6 @@ fn parse<'a>(name: &str, text: &'a str) -> Result<Option<Unit<'a>>, ()> {
         "ExecReload",
         "ExecStop",
         "ExecStopPost",
-        "EnvironmentFiles",
         "Environment",
         "PassEnvironment",
         "RootDirectory",
@@ -249,15 +259,23 @@ fn parse<'a>(name: &str, text: &'a str) -> Result<Option<Unit<'a>>, ()> {
             return Err(());
         }
     }
+    let environment = fields
+        .get("EnvironmentFiles")
+        .copied()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.strip_suffix(" (ignore_errors=no)").ok_or(()))
+        .transpose()?;
     let command = get("ExecStart")?;
     let (executable, args) = command
         .strip_prefix("{ path=")
         .and_then(|s| s.strip_suffix(" }"))
         .and_then(|s| s.split_once(" ; argv[]="))
         .ok_or(())?;
+    let (argv, metadata) = args.split_once(" ; ").ok_or(())?;
     if !executable.starts_with("/opt/")
-        || args.split_once(" ; ").map(|(argv, _)| argv) != Some(executable)
-        || args.contains(['{', '}'])
+        || argv.split(' ').next() != Some(executable)
+        || metadata.contains(['{', '}'])
+        || (argv != executable && environment.is_none())
     {
         return Err(());
     }
@@ -268,10 +286,108 @@ fn parse<'a>(name: &str, text: &'a str) -> Result<Option<Unit<'a>>, ()> {
         fragment,
         executable,
         command,
+        argv,
+        environment,
     }))
 }
 
+// Only a direct child of the protected tree or one of its descendants
+// can be a startup input. Membership and type are checked on the pinned tree.
+fn input_path(value: &str, anchor: &Path) -> Result<PathBuf, ()> {
+    let path = Path::new(value);
+    if path == anchor
+        || !path.starts_with(anchor)
+        || !value.split('/').skip(1).all(|part| {
+            !matches!(part, "" | "." | "..")
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+        })
+    {
+        return Err(());
+    }
+    Ok(path.to_owned())
+}
+
+fn variable(s: &str) -> bool {
+    let Some(var) = s.strip_prefix('$') else {
+        return false;
+    };
+    let name = var
+        .strip_prefix('{')
+        .and_then(|v| v.strip_suffix('}'))
+        .unwrap_or(var);
+    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 impl Unit<'_> {
+    // Compare argument boundaries against the live process. Refuse shell
+    // syntax, extra words and unguarded paths. Never retain argument values
+    // in evidence or evaluate the environment file.
+    fn startup_files(&self, anchor: &Path, live: &[u8]) -> Result<Vec<PathBuf>, ()> {
+        let mut files = Vec::new();
+        if let Some(path) = self.environment {
+            files.push(input_path(path, anchor)?);
+        }
+        let argv = std::str::from_utf8(live)
+            .map_err(|_| ())?
+            .strip_suffix('\0')
+            .ok_or(())?;
+        let mut actual = argv.split('\0');
+        if actual.next() != Some(self.executable) {
+            return Err(());
+        }
+        for arg in self.argv.split(' ').skip(1) {
+            let word = actual.next().ok_or(())?;
+            let (flag, value) = arg.split_once('=').unwrap_or(("", arg));
+            if arg.starts_with('=') {
+                return Err(());
+            }
+            if !flag.is_empty()
+                && (!flag.starts_with('-')
+                    || !flag
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)))
+            {
+                return Err(());
+            }
+            let expanded = if flag.is_empty() {
+                word
+            } else {
+                word.strip_prefix(flag)
+                    .and_then(|s| s.strip_prefix('='))
+                    .ok_or(())?
+            };
+            if variable(value) {
+                if expanded.starts_with('/') {
+                    files.push(input_path(expanded, anchor)?);
+                } else if expanded.is_empty()
+                    || expanded.contains("..")
+                    || !expanded
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+                {
+                    return Err(());
+                }
+            } else if arg != word {
+                return Err(());
+            } else if value.starts_with('/') {
+                files.push(input_path(value, anchor)?);
+            } else if !value.starts_with('-')
+                || !value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+            {
+                return Err(());
+            }
+        }
+        if actual.next().is_some() {
+            return Err(());
+        }
+        Ok(files)
+    }
+
     fn pin(&self, tools: &TrustedExecutableSet, deadline: Option<Instant>) -> Result<Service, ()> {
         let root = Path::new("/proc").join(self.pid.to_string());
         let observe = || {
@@ -284,7 +400,6 @@ impl Unit<'_> {
             |name: &str| read_bounded(&root.join(name), MAX_PROCESS_FILE_BYTES).map_err(|_| ());
         if process.uid != 0
             || !root_uids(&read("status")?)
-            || read("cmdline")?.strip_suffix(&[0]) != Some(self.executable.as_bytes())
             || !same_object(&root.join("ns/mnt"), Path::new("/proc/self/ns/mnt"))?
             || !same_object(&root.join("root"), Path::new("/"))?
             || read("cgroup")? != format!("0::{}\n", self.cgroup).as_bytes()
@@ -299,9 +414,8 @@ impl Unit<'_> {
         let anchor = guard_path(Path::new(self.executable), &executable, runner.0)?;
         // Every accepted service needs a protected startup tree, including
         // siblings of the live executable that it may read on restart.
-        if anchor.is_none() {
-            return Err(());
-        }
+        let live = read("cmdline")?;
+        let startup_files = self.startup_files(anchor.as_deref().ok_or(())?, &live)?;
         let directory_acls = access_acls(tools, &writable, runner, deadline)?;
         let file = executable.last().ok_or(())?;
         if file.device != process.executable_device
@@ -315,6 +429,8 @@ impl Unit<'_> {
             invocation: self.invocation.to_owned(),
             path_fingerprint: process.executable_path_fingerprint,
             command: domain_hash(b"fence-hosted-command-v1\0", self.command.as_bytes()),
+            arguments: domain_hash(b"fence-hosted-arguments-v1\0", &live),
+            startup_files,
             directory_acls,
             fragment,
             executable,
@@ -581,6 +697,55 @@ mod tests {
         }
     }
 
+    #[test]
+    fn startup_files_require_one_guarded_tree_and_matching_arguments() {
+        let text = ACTIVE
+            .replace("/opt/example", "/opt/example/tool")
+            .replace(
+                " ; ignore_errors=",
+                " --input /opt/example/config --port=$PORT ; ignore_errors=",
+            )
+            .replace(
+                "DropInPaths=",
+                "DropInPaths=\nEnvironmentFiles=/opt/example/env (ignore_errors=no)",
+            );
+        let anchor = Path::new("/opt/example");
+        let live = b"/opt/example/tool\0--input\0/opt/example/config\0--port=42\0";
+        let unit = parse("sample.service", &text).unwrap().unwrap();
+        assert_eq!(
+            unit.startup_files(anchor, live).unwrap(),
+            [
+                PathBuf::from("/opt/example/env"),
+                PathBuf::from("/opt/example/config")
+            ]
+        );
+        for bad in [
+            "/opt/example2/env",
+            "/opt/example/../env",
+            "/opt/example/./env",
+            "/opt/example/*",
+            "/opt/example//env",
+            "relative",
+        ] {
+            assert!(input_path(bad, anchor).is_err());
+        }
+        for bad in ["42\\x", "42\0extra", "/other/config", "../config", ""] {
+            let changed =
+                format!("/opt/example/tool\0--input\0/opt/example/config\0--port={bad}\0");
+            assert!(unit.startup_files(anchor, changed.as_bytes()).is_err());
+        }
+        for changed in [
+            text.replace("ignore_errors=no)", "ignore_errors=yes)"),
+            text.replace(
+                "DropInPaths=",
+                "DropInPaths=\nEnvironmentFiles=/extra (ignore_errors=no)",
+            ),
+        ] {
+            assert!(parse("sample.service", &changed).is_err());
+        }
+        assert!(unit.startup_files(anchor, &live[..live.len() - 1]).is_err());
+    }
+
     fn fixture(pid: u32) -> Service {
         Service {
             process: ProcessPin {
@@ -591,6 +756,8 @@ mod tests {
             },
             invocation: pid.to_string(),
             command: "command".into(),
+            arguments: "args".into(),
+            startup_files: Vec::new(),
             directory_acls: None,
             path_fingerprint: "expected".into(),
             fragment: vec![],

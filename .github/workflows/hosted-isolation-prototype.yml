@@ -1,86 +1,126 @@
-name: Hosted startup input categories
+name: Hosted isolation prototype
 
 on:
   push:
     branches: [prototype/hosted-isolation-v016]
 
-permissions: {}
+permissions:
+  contents: read
 
 jobs:
-  review:
-    name: Startup check ${{ matrix.label }} sample ${{ matrix.sample }}
-    runs-on: ${{ matrix.label }}
-    timeout-minutes: 2
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      artifact: ${{ steps.bundle.outputs.artifact }}
+      manifest: ${{ steps.bundle.outputs.manifest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pin@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - run: script/validate-locks --ci
+      - run: script/prepare-rust
+      - run: script/bootstrap
+      - run: cargo test --frozen --lib
+      - run: script/test-action-wrapper
+      - run: /usr/bin/python3 -I -S -B script/test-hosted-relay --self-test
+      - name: Build and validate disposable candidate
+        id: bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(python3 -I -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          export FENCE_DISPOSABLE_RESOLVER_TEST=1
+          export BUILD_VERSION="v$version"
+          export SOURCE_DATE_EPOCH="$(git show -s --format=%ct "$GITHUB_SHA")"
+          script/build --release --targets x86_64-unknown-linux-gnu --dist-dir "$RUNNER_TEMP/dist"
+          script/assemble-action-bundle \
+            --artifact "$RUNNER_TEMP/dist/fence_v${version}_linux-amd64" \
+            --version "$version" --source-commit "$GITHUB_SHA" --output-root "$RUNNER_TEMP/candidate"
+          script/validate-action-bundle --root "$RUNNER_TEMP/candidate"
+          echo "manifest=$(sha256sum "$RUNNER_TEMP/candidate/action/bundle-manifest.json" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "artifact=prototype-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # pin@v7.0.2
+        with:
+          name: ${{ steps.bundle.outputs.artifact }}
+          path: |
+            ${{ runner.temp }}/candidate/action/bin/fence
+            ${{ runner.temp }}/candidate/action/bundle-manifest.json
+          if-no-files-found: error
+          retention-days: 1
+
+  controlled:
+    name: Controlled Ubuntu ${{ matrix.release }} ${{ matrix.mode }}
+    needs: build
+    runs-on: ubuntu-${{ matrix.release }}
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        release: ['24.04', '26.04']
+        mode: [block, audit]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pin@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check existing and delayed listeners on loopback
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          /usr/bin/python3 -I -S -B script/test-hosted-listeners "${{ matrix.release }}" "${{ matrix.mode }}"
+
+  stress:
+    name: ${{ matrix.target.label }} ${{ matrix.mode }} sample ${{ matrix.sample }}
+    needs: build
+    runs-on: ${{ matrix.target.label }}
+    timeout-minutes: 6
     strategy:
       fail-fast: false
       max-parallel: 8
       matrix:
-        label: [ubuntu-24.04, ubuntu-latest]
-        sample: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        target:
+          - {label: ubuntu-24.04, expected: ubuntu-24.04}
+          - {label: ubuntu-latest, expected: ubuntu-26.04}
+        mode: [block, audit]
+        sample: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
     steps:
-      - name: Classify service inputs without reading file contents
-        shell: bash
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pin@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # pin@8.0.2
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: action
+      - name: Check source, bundle and hosted services
+        id: preflight
+        env:
+          MANIFEST_SHA256: ${{ needs.build.outputs.manifest }}
         run: |
-          /usr/bin/python3 -I -S -B - <<'PY'
-          import os, re, stat, subprocess, sys
-          from pathlib import Path
-
-          def classify(path, anchor):
-              target = Path(path)
-              if not re.fullmatch(r"(/[a-zA-Z0-9._+-]+)+", path) or ".." in target.parts:
-                  return "unsupported"
-              if not target.exists():
-                  return "missing"
-              if any(p.is_symlink() for p in [target, *target.parents]):
-                  return "alias"
-              info = target.lstat()
-              if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                  return "other"
-              if target.is_relative_to(anchor):
-                  return "guarded"
-              safe = lambda p: p.stat().st_uid == 0 and not (p.stat().st_mode & 0o022)
-              if all(safe(p) for p in target.parents):
-                  return "protected" if safe(target) else "leaf"
-              return "sibling" if target.is_relative_to("/opt") else "outside"
-
-          def check(unit):
-              data = subprocess.run(["/usr/bin/systemctl", "show", "--no-pager", "--all",
-                                     "--property=ActiveState,ExecStart,EnvironmentFiles", "--", unit],
-                                    capture_output=True, timeout=4, check=True)
-              if data.stderr or len(data.stdout) > 16384:
-                  raise ValueError
-              rows = dict(row.split("=",1) for row in data.stdout.decode().splitlines())
-              if rows["ActiveState"] != "active":
-                  return False
-              path, args = rows["ExecStart"].removeprefix("{ path=").split(" ; argv[]=", 1)
-              anchor = Path(*Path(path).parts[:3])
-              env, _, policy = rows.get("EnvironmentFiles","").partition(" (ignore_errors=")
-              print("startup_file=" + classify(env, anchor))
-              print("file_requirement=" + {"no)": "required", "yes)": "optional"}.get(policy,"unknown"))
-              kinds = set()
-              for arg in args.split(" ; ",1)[0].split()[1:]:
-                  value = arg.partition("=")[2] if "=" in arg else arg
-                  if re.fullmatch(r"\$([a-zA-Z_][a-zA-Z_0-9]*|\{[a-zA-Z_][a-zA-Z_0-9]*\})",value):
-                      kinds.add("variable")
-                  elif value.startswith("/"):
-                      kinds.add(classify(value, anchor))
-                  elif re.fullmatch(r"--?[a-zA-Z0-9_-]+",value):
-                      kinds.add("switch")
-                  elif re.fullmatch(r"[0-9.:]+|true|false",value):
-                      kinds.add("scalar")
-                  else:
-                      kinds.add("other")
-              for kind in sorted(kinds):
-                  print("argument_kind=" + kind)
-              return True
-
-          try:
-              if os.geteuid() == 0 or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
-                  raise ValueError
-              pair = [check(unit) for unit in ("egress-outbound-proxy.service", "egress-dns-resolver.service")]
-              if pair[0] != pair[1]:
-                  raise ValueError
-              print("pair=active" if pair[0] else "pair=absent")
-          except Exception:
-              sys.exit("startup_check=unverified")
-          PY
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(sha256sum action/bundle-manifest.json | cut -d' ' -f1)" = "$MANIFEST_SHA256"
+          script/validate-action-bundle
+          /usr/bin/python3 -I -B script/test-hosted-isolation preflight "${{ matrix.target.expected }}"
+      - name: Establish private service baseline
+        if: steps.preflight.outputs.pair == 'active'
+        run: /usr/bin/python3 -I -S -B script/test-hosted-relay baseline
+      - name: Activate candidate
+        if: steps.preflight.outputs.pair == 'active'
+        uses: ./
+        with:
+          invocation_id: hosted-isolation
+          allow_hosted_egress: true
+          mode: ${{ matrix.mode }}
+      - name: Check service isolation
+        if: steps.preflight.outputs.pair == 'active'
+        run: /usr/bin/python3 -I -B script/test-hosted-relay "${{ matrix.mode }}"
+      - name: Check direct DNS policy
+        if: steps.preflight.outputs.pair == 'active'
+        run: /usr/bin/python3 -I -S -B script/test-cloud-dns --policy hosted-isolation "${{ matrix.mode }}"
+      - name: Verify controls and fresh resident evidence
+        if: steps.preflight.outputs.pair == 'active'
+        env:
+          PAIR: ${{ steps.preflight.outputs.pair }}
+        run: /usr/bin/python3 -I -B script/test-hosted-isolation verify "${{ matrix.mode }}"

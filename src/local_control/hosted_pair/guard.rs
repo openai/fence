@@ -145,6 +145,12 @@ impl Guard {
         })
     }
 
+    pub(super) fn protects_file(&self, path: &Path) -> bool {
+        self.startup
+            .get(path)
+            .is_some_and(|id| id.mode & libc::S_IFMT == libc::S_IFREG)
+    }
+
     pub(in crate::local_control) fn verify(&self) -> bool {
         self.matches(true)
             && self.owned.as_ref().is_some_and(|held| {
@@ -194,7 +200,11 @@ const MAX_ENTRIES: usize = 256;
 
 fn startup_tree(root: &File, path: &Path) -> Result<StartupTree, ()> {
     fn visit(file: &File, path: &Path, mount: u64, tree: &mut StartupTree) -> Result<(), ()> {
-        if tree.len() >= MAX_ENTRIES || path.components().count() > 24 || mount_id(file)? != mount {
+        if tree.len() >= MAX_ENTRIES
+            || path.components().count() > 24
+            || path.as_os_str().len() >= libc::PATH_MAX as usize
+            || mount_id(file)? != mount
+        {
             return Err(());
         }
         let m = file.metadata().map_err(|_| ())?;
