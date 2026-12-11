@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Disposable loopback-only replay of the native hosted service filter."""
 
+from contextlib import ExitStack
 import os
 from pathlib import Path
-import platform
 import pwd
 import re
 import runpy
@@ -75,15 +75,20 @@ def server_source():
 
 def service(role, port, body):
     path = f"/proc/{os.getpid()}/ns/net"
-    result = subprocess.Popen([
+    return subprocess.Popen([
         "/usr/bin/systemd-run", "--quiet", "--pipe", "--wait", "--collect",
         "--unit=fence-fixture-" + role, "-p", "NetworkNamespacePath=" + path,
         "-p", "RuntimeMaxSec=35s", "-p", "User=nobody", "-p", "NoNewPrivileges=yes",
         "-p", "CapabilityBoundingSet=CAP_NET_BIND_SERVICE", "-p", "AmbientCapabilities=CAP_NET_BIND_SERVICE",
         *PYTHON, "-c", body, str(os.stat(path).st_ino), str(port),
     ], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    require(result.stdout.readline() == b"idle\n")
-    return result
+
+
+def stop(child):
+    try:
+        child.stdin.close()
+    finally:
+        require(child.wait(timeout=5) == 0)
 
 
 def command(args, data=b""):
@@ -130,9 +135,12 @@ def isolated(mode, phase, rules, server):
     require(set(socket.if_nameindex()) == {(1, "lo")})
     command(["/usr/sbin/ip", "link", "set", "lo", "up"])
     children = []
-    try:
+    with ExitStack() as cleanup:
         for role, port in zip(ROLES, PORTS):
-            children.append(service(role, port, server))
+            child = service(role, port, server)
+            cleanup.callback(stop, child)
+            require(child.stdout.readline() == b"idle\n")
+            children.append(child)
         print("fixtures=idle", flush=True)
 
         def bind():
@@ -176,23 +184,28 @@ def isolated(mode, phase, rules, server):
                 for udp in (False, True):
                     request(host, port, udp, False)
         print("lookup_miss=verified", flush=True)
-        print("control=confirmed", flush=True)
-    finally:
-        for child in children:
-            child.stdin.close()
-        for child in children:
-            require(child.wait(timeout=5) == 0)
+    print("control=confirmed", flush=True)
 
 
 def run():
-    _, release, mode = sys.argv
     dns = runpy.run_path("script/test-cloud-dns")
     dns["hosted_runner"]()
-    require(os.environ["GITHUB_JOB"] == "controlled" and dns["cloud"]() == "azure")
-    require(mode in ("block", "audit") and release in ("24.04", "26.04"))
-    os_info = platform.freedesktop_os_release()
-    require(os_info["ID"] == "ubuntu" and os_info["VERSION_ID"] == release)
-    print(f"fixture_cloud=azure release={release} mode={mode}", flush=True)
+    provider = dns["cloud"]()
+    release = runpy.run_path("script/lib/host_observation.py")["read_ubuntu_version"]()
+    modes = ("block", "audit")
+    if os.environ["GITHUB_JOB"] == "controlled":
+        _, expected, mode = sys.argv
+        require(provider == "azure" and release == expected and expected in ("24.04", "26.04") and mode in modes)
+        modes = (mode,)
+    else:
+        require(os.environ["GITHUB_JOB"] == "lockdown" and len(sys.argv) == 1)
+        require(provider in ("azure", "aws"))
+    for mode in modes:
+        print(f"fixture_cloud={provider} release={release} mode={mode}", flush=True)
+        exercise(mode)
+
+
+def exercise(mode):
     rules = Path("tests/fixtures/hosted-listeners.nft").read_text()
     if mode == "audit":
         rules = rules.replace(" counter drop", " counter")

@@ -37,6 +37,28 @@ def preflight(runner):
         states.append(sorted(result.stdout.splitlines()))
     if all(state == [b"ActiveState=active", b"LoadState=loaded", b"SubState=running"] for state in states):
         pair = "active"
+        # Fixed test categories only. These never feed the agent or skip activation.
+        for name in ("egress-outbound-proxy.service", "egress-dns-resolver.service"):
+            props = "ExecStart,ExecCondition,ExecStartPre,ExecStartPost,ExecReload,ExecStop,ExecStopPost,EnvironmentFiles,Environment,PassEnvironment,RootDirectory,RootImage,WorkingDirectory"
+            data = subprocess.run(["/usr/bin/systemctl", "show", "--no-pager", "--all",
+                                   "--property=" + props, "--", name], capture_output=True, timeout=5, check=True)
+            require(not data.stderr)
+            for line in data.stdout.splitlines():
+                key, _, value = line.partition(b"=")
+                if not value:
+                    continue
+                if key == b"ExecStart":
+                    path, _, args = value.removeprefix(b"{ path=").partition(b" ; argv[]=")
+                    if args.partition(b" ; ")[0] != path:
+                        print("startup_input=arguments")
+                elif key in (b"RootDirectory", b"RootImage", b"WorkingDirectory"):
+                    print("startup_input=directory")
+                elif key.startswith(b"Exec"):
+                    print("startup_input=hook")
+                elif key == b"EnvironmentFiles":
+                    print("startup_input=external")
+                else:
+                    print("startup_input=environment")
     elif all(state == [b"ActiveState=inactive", b"LoadState=not-found", b"SubState=dead"] for state in states):
         pair = "absent"
         print("sample=pair_absent")

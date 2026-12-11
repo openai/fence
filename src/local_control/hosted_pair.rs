@@ -24,7 +24,7 @@ const UNITS: [&str; 2] = [
     "egress-outbound-proxy.service",
     "egress-dns-resolver.service",
 ];
-const PROPERTIES: &str = "--property=Id,LoadState,ActiveState,SubState,MainPID,ControlGroup,FragmentPath,DropInPaths,InvocationID,ExecStart,NeedDaemonReload";
+const PROPERTIES: &str = "--property=Id,LoadState,ActiveState,SubState,MainPID,ControlGroup,FragmentPath,DropInPaths,InvocationID,ExecStart,NeedDaemonReload,ExecCondition,ExecStartPre,ExecStartPost,ExecReload,ExecStop,ExecStopPost,EnvironmentFiles,Environment,PassEnvironment,RootDirectory,RootImage,WorkingDirectory";
 
 #[derive(Eq, PartialEq)]
 pub(crate) struct HostedPair([Service; 2]);
@@ -229,6 +229,26 @@ fn parse<'a>(name: &str, text: &'a str) -> Result<Option<Unit<'a>>, ()> {
     {
         return Err(());
     }
+    // systemctl omits empty command arrays even with --all. Refuse any
+    // additional commands, alternate roots or external startup inputs.
+    for key in [
+        "ExecCondition",
+        "ExecStartPre",
+        "ExecStartPost",
+        "ExecReload",
+        "ExecStop",
+        "ExecStopPost",
+        "EnvironmentFiles",
+        "Environment",
+        "PassEnvironment",
+        "RootDirectory",
+        "RootImage",
+        "WorkingDirectory",
+    ] {
+        if fields.get(key).is_some_and(|value| !value.is_empty()) {
+            return Err(());
+        }
+    }
     let command = get("ExecStart")?;
     let (executable, args) = command
         .strip_prefix("{ path=")
@@ -236,7 +256,7 @@ fn parse<'a>(name: &str, text: &'a str) -> Result<Option<Unit<'a>>, ()> {
         .and_then(|s| s.split_once(" ; argv[]="))
         .ok_or(())?;
     if !executable.starts_with("/opt/")
-        || args.split_ascii_whitespace().next() != Some(executable)
+        || args.split_once(" ; ").map(|(argv, _)| argv) != Some(executable)
         || args.contains(['{', '}'])
     {
         return Err(());
@@ -264,6 +284,9 @@ impl Unit<'_> {
             |name: &str| read_bounded(&root.join(name), MAX_PROCESS_FILE_BYTES).map_err(|_| ());
         if process.uid != 0
             || !root_uids(&read("status")?)
+            || read("cmdline")?.strip_suffix(&[0]) != Some(self.executable.as_bytes())
+            || !same_object(&root.join("ns/mnt"), Path::new("/proc/self/ns/mnt"))?
+            || !same_object(&root.join("root"), Path::new("/"))?
             || read("cgroup")? != format!("0::{}\n", self.cgroup).as_bytes()
             || fs::read_link(root.join("exe")).map_err(|_| ())?.as_os_str() != self.executable
         {
@@ -274,6 +297,11 @@ impl Unit<'_> {
         let fragment = chain(self.fragment, (0, 0), &mut writable)?;
         let executable = chain(self.executable, runner, &mut writable)?;
         let anchor = guard_path(Path::new(self.executable), &executable, runner.0)?;
+        // Every accepted service needs a protected startup tree, including
+        // siblings of the live executable that it may read on restart.
+        if anchor.is_none() {
+            return Err(());
+        }
         let directory_acls = access_acls(tools, &writable, runner, deadline)?;
         let file = executable.last().ok_or(())?;
         if file.device != process.executable_device
@@ -293,6 +321,11 @@ impl Unit<'_> {
             anchor,
         })
     }
+}
+
+fn same_object(a: &Path, b: &Path) -> Result<bool, ()> {
+    let key = |p| fs::metadata(p).map(|m| (m.dev(), m.ino())).map_err(|_| ());
+    Ok(key(a)? == key(b)?)
 }
 
 fn root_uids(status: &[u8]) -> bool {
@@ -524,6 +557,14 @@ mod tests {
             ("0123456789abcdef", "xyz"),
             ("/opt/example", "/other/example"),
             ("argv[]=/opt/example", "argv[]=/opt/other"),
+            (
+                "argv[]=/opt/example",
+                "argv[]=/opt/example --config /tmp/input",
+            ),
+            ("DropInPaths=", "DropInPaths=\nEnvironmentFiles=/tmp/input"),
+            ("DropInPaths=", "DropInPaths=\nExecStartPre=other"),
+            ("DropInPaths=", "DropInPaths=\nEnvironment=INPUT=other"),
+            ("DropInPaths=", "DropInPaths=\nRootDirectory=/other"),
             ("pid=51 }", "pid=51 } { path=/opt/other }"),
             ("NeedDaemonReload=no", "NeedDaemonReload=yes"),
         ] {

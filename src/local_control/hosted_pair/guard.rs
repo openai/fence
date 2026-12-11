@@ -1,10 +1,12 @@
 //! Make the service directory read-only at its verified host path. A bind does
 //! not revoke descriptors opened before setup or establish code provenance.
 use super::{Identity, TrustedExecutable, TrustedExecutableSet, fixed_command, read_bounded};
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 type Directory = (u64, u64, u32, u32, u32);
 
@@ -14,6 +16,7 @@ pub(in crate::local_control) struct Guard {
     original: File,
     expected: Directory,
     original_mount: u64,
+    startup: StartupTree,
     owned: Option<Mount>,
 }
 
@@ -46,6 +49,7 @@ impl Guard {
             path: path.to_owned(),
             parent: pin("/opt")?,
             original_mount: mount_id(&original)?,
+            startup: startup_tree(&original, Path::new(path))?,
             original,
             expected: (
                 expected.device,
@@ -84,6 +88,12 @@ impl Guard {
                     TrustedExecutable::Mount,
                     &["--no-canonicalize", "--internal-only", "-o", &options, "--", &anchor, &target],
                 ).is_ok_and(|out| out.status.success() && out.stderr.is_empty()))
+            || !guard.verify()
+            || crate::lockdown::verify_runner_read_only(
+                tools,
+                &guard.startup.keys().map(|p| p.as_os_str()).collect::<Vec<_>>(),
+                Instant::now() + Duration::from_secs(2),
+            ).is_err()
             || !guard.verify()
         {
             // Either helper can fail after changing the mount. The exact
@@ -137,6 +147,10 @@ impl Guard {
 
     pub(in crate::local_control) fn verify(&self) -> bool {
         self.matches(true)
+            && self.owned.as_ref().is_some_and(|held| {
+                startup_tree(&held.file, Path::new(&self.path))
+                    .is_ok_and(|tree| tree == self.startup)
+            })
     }
 
     fn matches(&self, require_read_only: bool) -> bool {
@@ -171,6 +185,50 @@ impl Guard {
         );
         self.visible(false).map(|_| ())
     }
+}
+
+// Keep the entire small startup tree on the same mount. A hard link
+// outside a read-only bind would leave the underlying file writable.
+type StartupTree = BTreeMap<PathBuf, Identity>;
+const MAX_ENTRIES: usize = 256;
+
+fn startup_tree(root: &File, path: &Path) -> Result<StartupTree, ()> {
+    fn visit(file: &File, path: &Path, mount: u64, tree: &mut StartupTree) -> Result<(), ()> {
+        if tree.len() >= MAX_ENTRIES || path.components().count() > 24 || mount_id(file)? != mount {
+            return Err(());
+        }
+        let m = file.metadata().map_err(|_| ())?;
+        if !(m.is_dir() || (m.is_file() && m.nlink() == 1 && m.mode() & 0o6000 == 0)) {
+            return Err(());
+        }
+        let id = Identity {
+            device: m.dev(),
+            inode: m.ino(),
+            mode: m.mode(),
+            uid: m.uid(),
+            gid: m.gid(),
+            file: Some((m.ctime(), m.ctime_nsec(), m.len())),
+        };
+        if tree.insert(path.to_owned(), id).is_some() {
+            return Err(());
+        }
+        if m.is_dir() {
+            let parent = format!("/proc/self/fd/{}", file.as_raw_fd());
+            for entry in fs::read_dir(parent).map_err(|_| ())? {
+                let entry = entry.map_err(|_| ())?;
+                let child = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                    .open(entry.path())
+                    .map_err(|_| ())?;
+                visit(&child, &path.join(entry.file_name()), mount, tree)?;
+            }
+        }
+        Ok(())
+    }
+    let mut tree = BTreeMap::new();
+    visit(root, path, mount_id(root)?, &mut tree)?;
+    Ok(tree)
 }
 
 fn pin(path: impl AsRef<Path>) -> Result<File, ()> {
@@ -308,6 +366,27 @@ fn check_mounts<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_tree_refuses_aliases_and_rechecks_all_siblings() {
+        let root = std::env::temp_dir().join(format!("fence-startup-tree-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let dir = pin(&root).unwrap();
+        let path = root.join("startup");
+        fs::write(&path, b"data").unwrap();
+        let baseline = startup_tree(&dir, &root).unwrap();
+        fs::write(&path, b"changed").unwrap();
+        assert!(startup_tree(&dir, &root).unwrap() != baseline);
+        let other = root.join("alias");
+        fs::hard_link(&path, &other).unwrap();
+        assert!(startup_tree(&dir, &root).is_err());
+        fs::remove_file(&other).unwrap();
+        std::os::unix::fs::symlink(&path, &other).unwrap();
+        assert!(startup_tree(&dir, &root).is_err());
+        fs::remove_file(other).unwrap();
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
 
     #[test]
     fn remount_keeps_restrictions_and_refuses_unknown_options() {

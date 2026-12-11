@@ -48,6 +48,8 @@ test_environment=()
 acl_fixture=""
 rollback_layout=""
 if [[ "$scenario" == "rollback" ]]; then
+  # This matrix covers every runner label. The fixtures use only private loopback.
+  /usr/bin/python3 -I -S -B script/test-hosted-listeners
   original_sockets="$(python3 -E script/lib/socket_evidence.py rollback)"
   [[ "$original_sockets" =~ ^(base|ubuntu26):[0-9a-f]{64}$ ]] || die "missing socket identity evidence before rollback"
   rollback_layout="${BASH_REMATCH[1]}"

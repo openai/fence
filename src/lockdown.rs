@@ -2236,6 +2236,25 @@ fn unix_socket_has_listener(path: &Path) -> Result<bool, LockdownError> {
     }
 }
 
+// Require a successful negative predicate for every pinned path. A failed
+// command, an ambiguous result or an expired deadline is never a denial.
+pub(crate) fn verify_runner_read_only(
+    tools: &TrustedExecutableSet,
+    paths: &[&OsStr],
+    deadline: Instant,
+) -> Result<(), LockdownError> {
+    if paths.is_empty() {
+        return Err(unsupported_fingerprint());
+    }
+    for batch in paths.chunks(crate::local_control::MAX_UNIX_LISTENERS) {
+        let checks: Vec<_> = batch.iter().map(|&path| (path, false)).collect();
+        if !socket_probe::run_predicates(tools, &checks, deadline)? {
+            return Err(unsupported_fingerprint());
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn runner_path_writable(
     executables: &TrustedExecutableSet,
     path: &OsStr,

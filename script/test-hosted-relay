@@ -103,13 +103,54 @@ def service(unit, rows):
     path = Path(os.readlink(root / "exe"))
     require(path.is_relative_to("/opt") and len(path.parts) >= 4)
     anchor = Path(*path.parts[:3])
-    return pid, tokens, anchor_token(anchor)
+    executable = (root / "exe").stat()
+    require(os.path.samestat(executable, path.lstat()))
+    return pid, tokens, anchor_token(anchor), executable_token(path, executable)
 
 
 def anchor_token(path):
     info = path.lstat()
     require(stat.S_ISDIR(info.st_mode))
     return hashlib.sha256(f"directory/{path}/{info.st_dev}/{info.st_ino}".encode()).digest()
+
+
+def executable_token(path, info):
+    key = f"executable/{path}/{info.st_dev}/{info.st_ino}/{info.st_ctime_ns}/{info.st_size}"
+    return hashlib.sha256(key.encode()).digest()
+
+
+def guarded_entry(mode, links, readonly, writable):
+    return readonly and not writable and (stat.S_ISDIR(mode) or (stat.S_ISREG(mode) and links == 1))
+
+
+def verify_tree(anchor, executable):
+    # As the runner, check every visible entry without opening any for writing.
+    # Keep each directory pinned while walking its children. Reject aliases.
+    remaining = 256
+    matches = 0
+
+    def visit(path, parent=None):
+        nonlocal remaining, matches
+        remaining -= 1
+        require(remaining >= 0 and len(path.parts) <= 24)
+        fd = os.open(path if parent is None else path.name, os.O_PATH | os.O_NOFOLLOW, dir_fd=parent)
+        try:
+            pinned = f"/proc/self/fd/{fd}"
+            info = os.fstat(fd)
+            require(os.path.samestat(info, path.lstat()))
+            require(guarded_entry(info.st_mode, info.st_nlink, os.fstatvfs(fd).f_flag & os.ST_RDONLY,
+                                  os.access(pinned, os.W_OK, effective_ids=True)))
+            if stat.S_ISDIR(info.st_mode):
+                with os.scandir(pinned) as entries:
+                    for entry in entries:
+                        visit(path / entry.name, fd)
+            elif executable_token(path, info) == executable:
+                matches += 1
+        finally:
+            os.close(fd)
+
+    visit(anchor)
+    require(matches == 1)
 
 
 def prepare(runner):
@@ -122,9 +163,9 @@ def prepare(runner):
     pair = snapshot()
     require(pair[0][0] != pair[1][0] and snapshot() == pair)
     with os.fdopen(os.open(BASELINE, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "wb") as state:
-        for _, tokens, anchor in pair:
-            state.write(tokens[0] + anchor)
-        _, resolver_tokens, _ = pair[1]
+        for _, tokens, anchor, executable in pair:
+            state.write(tokens[0] + anchor + executable)
+        _, resolver_tokens, _, _ = pair[1]
         state.write(b"".join(resolver_tokens[1:]))
         state.flush()
         os.fchown(state.fileno(), 0, runner.pw_gid)
@@ -303,15 +344,22 @@ def verify(mode, runner):
         info = os.fstat(state.fileno())
         require(info.st_uid == 0 and info.st_gid == runner.pw_gid and info.st_nlink == 1)
         require(stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o440)
-        raw = state.read(193)
-    require(len(raw) == 192)
-    proxy, proxy_anchor, tcp, dns_anchor, udp4, udp6 = (raw[i:i+32] for i in range(0, len(raw), 32))
+        raw = state.read(257)
+    require(len(raw) == 256)
+    proxy, proxy_anchor, proxy_exe, tcp, dns_anchor, dns_exe, udp4, udp6 = (
+        raw[i:i+32] for i in range(0, len(raw), 32)
+    )
     if mode != "prepare":
-        for anchor in (proxy_anchor, dns_anchor):
-            matches = [path for path in Path("/opt").iterdir()
-                       if not path.is_symlink() and path.is_dir() and anchor_token(path) == anchor]
-            require(len(matches) == 1 and os.statvfs(matches[0]).f_flag & os.ST_RDONLY)
-            require(not os.access(matches[0], os.W_OK))
+        anchors = {}
+        with os.scandir("/opt") as entries:
+            for index, entry in enumerate(entries):
+                require(index < 512)
+                if entry.is_dir(follow_symlinks=False):
+                    path = Path(entry.path)
+                    anchors[anchor_token(path)] = path
+        verify_tree(anchors[proxy_anchor], proxy_exe)
+        verify_tree(anchors[dns_anchor], dns_exe)
+        print("startup_files=verified", flush=True)
     if proxy != ABSENT:
         require(probe(mode, proxy) == ("denied" if mode == "block" else "connected"))
     for transport, tokens in (("tcp", [tcp]), ("udp", [udp4, udp6])):
@@ -334,6 +382,12 @@ def verify(mode, runner):
 
 def self_test():
     # Synthetic identities only. Never open a socket or read host state.
+    for mode, links in ((stat.S_IFDIR, 2), (stat.S_IFREG, 1)):
+        require(guarded_entry(mode, links, True, False))
+        require(not guarded_entry(mode, links, False, False))
+        require(not guarded_entry(mode, links, True, True))
+    for mode, links in ((stat.S_IFREG, 2), (stat.S_IFLNK, 1), (stat.S_IFIFO, 1)):
+        require(not guarded_entry(mode, links, True, False))
     for expected in ("answer", "denied"):
         require(verified_result("tcp", "absent", expected))
         require(verified_result("udp", expected, expected))
