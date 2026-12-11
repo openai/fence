@@ -588,6 +588,43 @@ mod tests {
     }
 
     #[test]
+    fn reject_a_runner_writer_to_a_sibling_even_when_the_path_is_read_only() {
+        use std::io::Write;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let root = std::env::temp_dir().join(format!("fence-sibling-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let tree = root.join("tree");
+        fs::create_dir(&tree).unwrap();
+        fs::write(tree.join("startup"), b"input").unwrap();
+        let sibling = tree.join("sibling");
+        let mut writer = File::create_new(&sibling).unwrap();
+        fs::set_permissions(&sibling, fs::Permissions::from_mode(0o400)).unwrap();
+        let dir = pin(&tree).unwrap();
+        let baseline = startup_tree(&dir, &tree).unwrap();
+        let objects = baseline.values().map(|id| (id.device, id.inode)).collect();
+
+        fs::write(root.join("status"), b"Uid:\t1\t1\t1\t1\n").unwrap();
+        fs::write(root.join("maps"), b"0-1 r--p 0 00:00 0\n").unwrap();
+        fs::create_dir(root.join("ns")).unwrap();
+        symlink("/proc/self/ns/mnt", root.join("ns/mnt")).unwrap();
+        symlink("/", root.join("root")).unwrap();
+        symlink("/", root.join("cwd")).unwrap();
+        fs::create_dir(root.join("fd")).unwrap();
+        let check = || check_task(&root, 1, &objects, &mut false, &mut 1);
+        assert!(check().is_ok());
+        symlink(
+            format!("/proc/self/fd/{}", writer.as_raw_fd()),
+            root.join("fd/1"),
+        )
+        .unwrap();
+        assert!(check().is_err());
+        writer.write_all(b"changed").unwrap();
+        assert!(startup_tree(&dir, &tree).unwrap() != baseline);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn startup_tree_refuses_aliases_and_rechecks_all_siblings() {
         let root = std::env::temp_dir().join(format!("fence-startup-tree-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
