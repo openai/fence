@@ -491,6 +491,9 @@ function reportedStartupFailure(output: string): { code: string; reason: string 
       reason = "the runner did not meet the required host security checks";
       detail = fingerprintFromJournal(output);
       break;
+    case "hosted_filter_cleanup_unverified":
+      reason = "the hosted filter installation and cleanup could not be confirmed";
+      break;
     case "hosted_group_unverified":
     case "hosted_filter_unavailable":
     case "hosted_filter_unverified":

@@ -128,18 +128,30 @@ def verify(mode, runner):
             else:
                 require(mode != "block")
         require(listeners().get(inode) == identity)
+    if mode != "prepare":
+        print("resolver_tcp=" + ("absent" if raw[64:96] == ABSENT else "verified"))
     return raw[:32] != ABSENT
 
 
 def main():
     _, mode = sys.argv
-    require(mode in ("prepare", "block", "audit") and platform.system() == "Linux" and platform.machine() == "x86_64")
+    require(mode in ("baseline", "prepare", "block", "audit") and platform.system() == "Linux" and platform.machine() == "x86_64")
     runner = pwd.getpwnam("runner")
     require(runner.pw_uid > 0 and runner.pw_gid > 0)
     if mode == "prepare":
+        require(sys.argv[0] == "-")
         prepare(runner)
     else:
         require(os.environ["GITHUB_ACTIONS"] == "true" and os.environ["RUNNER_ENVIRONMENT"] == "github-hosted")
+        require(os.getuid() == runner.pw_uid and os.environ["GITHUB_JOB"] == "stress")
+        if mode == "baseline":
+            result = subprocess.run(
+                ["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-S", "-B", "-", "prepare"],
+                input=Path(__file__).read_bytes(), timeout=20, capture_output=True, check=True,
+            )
+            require(result.stdout in (b"hosted_relay=prepared\n", b"hosted_relay=unverified\n"))
+            print(result.stdout.decode().strip())
+            return 0
     if not verify(mode, runner):
         print("hosted_relay=unverified")
         return 0 if mode == "prepare" else 1

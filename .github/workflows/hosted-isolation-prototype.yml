@@ -23,7 +23,8 @@ jobs:
       - run: script/validate-locks --ci
       - run: script/prepare-rust
       - run: script/bootstrap
-      - run: cargo test --frozen --lib hosted
+      - run: cargo test --frozen --lib
+      - run: script/test-action-wrapper
       - name: Build and validate disposable candidate
         id: bundle
         shell: bash
@@ -55,11 +56,11 @@ jobs:
     timeout-minutes: 6
     strategy:
       fail-fast: false
-      max-parallel: 6
+      max-parallel: 8
       matrix:
         runner: [ubuntu-24.04, ubuntu-26.04]
         mode: [block, audit]
-        sample: [1, 2, 3, 4, 5, 6]
+        sample: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pin@v7.0.1
         with:
@@ -80,8 +81,9 @@ jobs:
           /usr/bin/python3 -I -B script/test-hosted-isolation preflight "${{ matrix.runner }}"
       - name: Establish private service baseline
         if: steps.preflight.outputs.pair == 'active'
-        run: sudo -n /usr/bin/python3 -I -B script/test-hosted-relay prepare
+        run: /usr/bin/python3 -I -S -B script/test-hosted-relay baseline
       - name: Activate candidate
+        if: steps.preflight.outputs.pair == 'active'
         uses: ./
         with:
           invocation_id: hosted-isolation
@@ -91,8 +93,10 @@ jobs:
         if: steps.preflight.outputs.pair == 'active'
         run: /usr/bin/python3 -I -B script/test-hosted-relay "${{ matrix.mode }}"
       - name: Check direct DNS policy
+        if: steps.preflight.outputs.pair == 'active'
         run: /usr/bin/python3 -I -S -B script/test-cloud-dns --policy hosted-isolation "${{ matrix.mode }}"
       - name: Verify controls and fresh resident evidence
+        if: steps.preflight.outputs.pair == 'active'
         env:
           PAIR: ${{ steps.preflight.outputs.pair }}
         run: /usr/bin/python3 -I -B script/test-hosted-isolation verify "${{ matrix.mode }}"

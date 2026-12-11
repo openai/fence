@@ -3,6 +3,7 @@
 use super::{TrustedExecutable, TrustedExecutableSet, UNITS};
 use crate::nft_backend::{COMMAND_TIMEOUT, run_process_bounded};
 use std::fs::File;
+use std::io::Read;
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::fs::MetadataExt;
 use std::time::{Duration, Instant};
@@ -13,6 +14,7 @@ const CHAIN: &str = "type filter hook input priority -10; policy accept;";
 pub(in crate::local_control) struct Relay {
     groups: [File; 2],
     handles: [u64; 4],
+    chain: String,
     audit: bool,
 }
 
@@ -47,17 +49,17 @@ fn rule(unit: &str) -> String {
     format!("iifname \"lo\" socket cgroupv2 level 2 \"system.slice/{unit}\" counter")
 }
 
-fn render(audit: bool) -> String {
+fn render(audit: bool, chain: &str) -> String {
     let verdict = if audit { "" } else { " drop" };
     let [proxy, dns] = UNITS.map(rule);
     format!(
-        "create table inet {TABLE}\nadd chain inet {TABLE} isolated {{ {CHAIN} }}\nadd rule inet {TABLE} isolated {proxy}{verdict}\nadd rule inet {TABLE} isolated {dns}{verdict}\n"
+        "create table inet {TABLE}\nadd chain inet {TABLE} {chain} {{ {CHAIN} }}\nadd rule inet {TABLE} {chain} {proxy}{verdict}\nadd rule inet {TABLE} {chain} {dns}{verdict}\n"
     )
 }
 
 // Some installed nft JSON encoders omit the cgroup ancestor level. Match
 // the complete numeric-priority listing, allowing only live counter changes.
-fn parse(text: &str, audit: bool) -> Result<([u64; 4], [u64; 2]), ()> {
+fn parse(text: &str, audit: bool, chain: &str) -> Result<([u64; 4], [u64; 2]), ()> {
     let mut rows = text.lines().map(str::trim).filter(|s| !s.is_empty());
     let mut handles = [0; 4];
     let mut packets = [0; 2];
@@ -86,7 +88,7 @@ fn parse(text: &str, audit: bool) -> Result<([u64; 4], [u64; 2]), ()> {
         values.next().is_none().then_some(()).ok_or(())
     };
     owned(rows.next().ok_or(())?, 0, &format!("table inet {TABLE} {{"))?;
-    owned(rows.next().ok_or(())?, 1, "chain isolated {")?;
+    owned(rows.next().ok_or(())?, 1, &format!("chain {chain} {{"))?;
     if rows.next() != Some(CHAIN) {
         return Err(());
     }
@@ -100,6 +102,7 @@ fn parse(text: &str, audit: bool) -> Result<([u64; 4], [u64; 2]), ()> {
 }
 
 fn read(
+    chain: &str,
     tools: &TrustedExecutableSet,
     audit: bool,
     end: Option<Instant>,
@@ -110,7 +113,7 @@ fn read(
         "",
         end,
     )?;
-    parse(&text, audit)
+    parse(&text, audit, chain)
 }
 
 impl Relay {
@@ -123,14 +126,33 @@ impl Relay {
             a.map_err(|_| "hosted_group_unverified")?,
             b.map_err(|_| "hosted_group_unverified")?,
         ];
-        // Exclusive atomic creation. Never flush, replace or adopt a pre-existing table.
-        nft(tools, &["-f", "-"], &render(audit), None).map_err(|_| "hosted_filter_unavailable")?;
-        let (handles, _) = read(tools, audit, None).map_err(|_| "hosted_filter_unverified")?;
-        Ok(Self {
+        // Bind a private, single-use identity to the atomic create. A lost
+        // reply is never permission to retry, adopt a rule or delete by name.
+        let mut bytes = [0; 16];
+        File::open("/dev/urandom")
+            .and_then(|mut file| file.read_exact(&mut bytes))
+            .map_err(|_| "hosted_filter_unavailable")?;
+        let chain = format!("isolated_{:032x}", u128::from_ne_bytes(bytes));
+        let applied = nft(tools, &["-f", "-"], &render(audit, &chain), None);
+        let observed = read(&chain, tools, audit, None);
+        let failed = applied.is_err() || observed.is_err();
+        // A second read is for cleanup only. Never make a failed install ready.
+        let (handles, _) = observed
+            .or_else(|_| read(&chain, tools, audit, None))
+            .map_err(|_| "hosted_filter_cleanup_unverified")?;
+        let state = Self {
             groups,
             handles,
+            chain,
             audit,
-        })
+        };
+        if failed {
+            state
+                .rollback(tools)
+                .map_err(|_| "hosted_filter_cleanup_unverified")?;
+            return Err("hosted_filter_unverified");
+        }
+        Ok(state)
     }
 
     pub(in crate::local_control) fn verify(
@@ -145,7 +167,7 @@ impl Relay {
                 return Err(());
             }
         }
-        let (handles, packets) = read(tools, self.audit, end)?;
+        let (handles, packets) = read(&self.chain, tools, self.audit, end)?;
         (handles == self.handles).then_some(packets).ok_or(())
     }
 
@@ -200,13 +222,15 @@ mod tests {
     #[test]
     fn hosted_relay_requires_both_exact_scopes_and_the_mode_verdict() {
         for audit in [true, false] {
+            let chain = "isolated";
             let verdict = if audit { "" } else { " drop" };
             let [a, b] = UNITS.map(rule);
             let text = format!(
                 "table inet {TABLE} {{ # handle 4\nchain isolated {{ # handle 1\n{CHAIN}\n{a} packets 3 bytes 84{verdict} # handle 2\n{b} packets 0 bytes 0{verdict} # handle 3\n}}\n}}"
             );
-            assert_eq!(parse(&text, audit), Ok(([4, 1, 2, 3], [3, 0])));
-            assert!(parse(&text, !audit).is_err());
+            assert_eq!(parse(&text, audit, chain), Ok(([4, 1, 2, 3], [3, 0])));
+            assert!(parse(&text, !audit, chain).is_err());
+            assert!(parse(&text, audit, "foreign").is_err());
             for bad in [
                 text.replace("level 2", "level 1"),
                 text.replace(&a, &b),
@@ -215,7 +239,7 @@ mod tests {
                 text.replace("lo\"", "lo*\""),
                 format!("{text}\naccept"),
             ] {
-                assert!(parse(&bad, audit).is_err());
+                assert!(parse(&bad, audit, chain).is_err());
             }
         }
     }
