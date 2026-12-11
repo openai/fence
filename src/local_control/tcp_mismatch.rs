@@ -179,6 +179,7 @@ mod tests {
     #[test]
     fn different_rejections_cannot_form_a_synthetic_match() {
         let mut row = ParsedTcpListener {
+            address: std::net::Ipv6Addr::UNSPECIFIED.into(),
             cookie: 1,
             inode: 42,
             socket_uid: 0,
