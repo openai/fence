@@ -15,6 +15,7 @@ import stat
 import struct
 import subprocess
 import sys
+import time
 
 
 PAIR = ("egress-outbound-proxy.service", "egress-dns-resolver.service")
@@ -182,6 +183,43 @@ def probe(mode, token):
     return result
 
 
+def verified_datagrams(mode, token):
+    # Bracket two independent queries with fresh observations of the exact
+    # resolver rule. Busy, stale or missing evidence cannot establish a deny.
+    _, (_, address, _, _, _) = exact(listeners(), token)
+    marker = str(address.version).encode()
+    path = "/run/fence-hosted-dns.check"
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb", buffering=0) as evidence:
+        info = os.fstat(evidence.fileno())
+        require(info.st_uid == 0 and info.st_nlink == 1 and stat.S_ISREG(info.st_mode))
+        require(stat.S_IMODE(info.st_mode) == 0o444 and info.st_size <= 192)
+        evidence.seek(0, os.SEEK_END)
+
+        def observe(expected):
+            deadline = time.monotonic() + 12
+            while time.monotonic() < deadline:
+                sample = evidence.read(193)
+                if sample:
+                    require(len(sample) <= 192)
+                    if expected == b".":
+                        require(sample.endswith(b"."))
+                        return
+                    if sample.strip(b"."):
+                        require(sample.strip(b".") == expected)
+                        return
+                time.sleep(0.05)
+            raise ValueError
+
+        observe(b".")
+        for _ in range(2):
+            result = probe(mode, token)
+            require(result == ("timeout_unverified" if mode == "block" else "answer"))
+            observe(marker)
+        require(os.stat(path, follow_symlinks=False).st_ino == info.st_ino)
+    print("resolver_counter=matched", flush=True)
+    return "denied" if mode == "block" else "answer"
+
+
 def verify(mode, runner):
     require(os.geteuid() == runner.pw_uid and os.getegid() == runner.pw_gid)
     with os.fdopen(os.open(BASELINE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as state:
@@ -205,7 +243,8 @@ def verify(mode, runner):
         for token in tokens:
             if token != ABSENT:
                 try:
-                    result = probe(mode, token)
+                    result = (verified_datagrams(mode, token) if transport == "udp" and mode != "prepare"
+                              else probe(mode, token))
                 except Exception:
                     result = "unverified"
                 if result != expected:
@@ -271,7 +310,7 @@ def main():
 
 if __name__ == "__main__":
     try:
-        signal.alarm(25)
+        signal.alarm(90)
         sys.exit(main())
     except Exception:
         sys.exit("hosted_relay=failed")

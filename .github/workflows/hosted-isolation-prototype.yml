@@ -32,6 +32,7 @@ jobs:
         run: |
           set -euo pipefail
           version="$(python3 -I -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          export FENCE_DISPOSABLE_RESOLVER_TEST=1
           export BUILD_VERSION="v$version"
           export SOURCE_DATE_EPOCH="$(git show -s --format=%ct "$GITHUB_SHA")"
           script/build --release --targets x86_64-unknown-linux-gnu --dist-dir "$RUNNER_TEMP/dist"
@@ -83,7 +84,7 @@ jobs:
           - {label: ubuntu-24.04, expected: ubuntu-24.04}
           - {label: ubuntu-latest, expected: ubuntu-26.04}
         mode: [block, audit]
-        sample: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        sample: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pin@v7.0.1
         with:

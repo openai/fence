@@ -3,19 +3,63 @@
 use super::{TrustedExecutable, TrustedExecutableSet, UNITS};
 use crate::nft_backend::{COMMAND_TIMEOUT, run_process_bounded};
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::PermissionsExt;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const TABLE: &str = "fence_hosted";
 const CHAIN: &str = "type filter hook input priority -10; policy accept;";
 
 pub(in crate::local_control) struct Relay {
+    probe: Option<Mutex<Probe>>,
     groups: [File; 2],
     handles: [u64; 4],
     chain: String,
     audit: bool,
+}
+
+// Only the disposable test binary publishes these fixed counter changes.
+// Nothing reads this evidence inside Fence or uses it to approve a listener.
+struct Probe {
+    file: File,
+    previous: (u64, u64),
+    samples: usize,
+}
+
+impl Probe {
+    fn open() -> std::io::Result<Self> {
+        let file = File::create_new("/run/fence-hosted-dns.check")?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o444))?;
+        Ok(Self {
+            file,
+            previous: (0, 0),
+            samples: 0,
+        })
+    }
+
+    fn change(before: (u64, u64), now: (u64, u64)) -> u8 {
+        // Fixed question: 32 bytes plus UDP and the IP header.
+        match (now.0.checked_sub(before.0), now.1.checked_sub(before.1)) {
+            (Some(0), Some(0)) => b'.',
+            (Some(1), Some(60)) => b'4',
+            (Some(1), Some(80)) => b'6',
+            _ => b'?',
+        }
+    }
+
+    fn record(&mut self, now: (u64, u64)) {
+        if self.samples < 192 {
+            let value = Self::change(self.previous, now);
+            self.previous = now;
+            self.samples += 1;
+            if self.file.write_all(&[value]).is_err() {
+                self.samples = 192;
+            }
+        }
+    }
 }
 
 fn pin(unit: &str) -> Result<File, ()> {
@@ -59,10 +103,10 @@ fn render(audit: bool, chain: &str) -> String {
 
 // Some installed nft JSON encoders omit the cgroup ancestor level. Match
 // the complete numeric-priority listing, allowing only live counter changes.
-fn parse(text: &str, audit: bool, chain: &str) -> Result<([u64; 4], [u64; 2]), ()> {
+fn parse(text: &str, audit: bool, chain: &str) -> Result<([u64; 4], [(u64, u64); 2]), ()> {
     let mut rows = text.lines().map(str::trim).filter(|s| !s.is_empty());
     let mut handles = [0; 4];
-    let mut packets = [0; 2];
+    let mut packets = [(0, 0); 2];
     let mut owned = |line: &str, index: usize, expected: &str| {
         let (body, id) = line.rsplit_once("# handle ").ok_or(())?;
         handles[index] = id.parse::<u64>().map_err(|_| ())?;
@@ -77,11 +121,11 @@ fn parse(text: &str, audit: bool, chain: &str) -> Result<([u64; 4], [u64; 2]), (
         if values.next() != Some("packets") {
             return Err(());
         }
-        packets[index - 2] = values.next().ok_or(())?.parse::<u64>().map_err(|_| ())?;
+        packets[index - 2].0 = values.next().ok_or(())?.parse::<u64>().map_err(|_| ())?;
         if values.next() != Some("bytes") {
             return Err(());
         }
-        values.next().ok_or(())?.parse::<u64>().map_err(|_| ())?;
+        packets[index - 2].1 = values.next().ok_or(())?.parse::<u64>().map_err(|_| ())?;
         if !audit && values.next() != Some("drop") {
             return Err(());
         }
@@ -106,7 +150,7 @@ fn read(
     tools: &TrustedExecutableSet,
     audit: bool,
     end: Option<Instant>,
-) -> Result<([u64; 4], [u64; 2]), ()> {
+) -> Result<([u64; 4], [(u64, u64); 2]), ()> {
     let text = nft(
         tools,
         &["-a", "-y", "list", "table", "inet", TABLE],
@@ -133,6 +177,13 @@ impl Relay {
             .and_then(|mut file| file.read_exact(&mut bytes))
             .map_err(|_| "hosted_filter_unavailable")?;
         let chain = format!("isolated_{:032x}", u128::from_ne_bytes(bytes));
+        let probe = if option_env!("FENCE_DISPOSABLE_RESOLVER_TEST") == Some("1") {
+            Some(Mutex::new(
+                Probe::open().map_err(|_| "hosted_filter_unavailable")?,
+            ))
+        } else {
+            None
+        };
         let applied = nft(tools, &["-f", "-"], &render(audit, &chain), None);
         let observed = read(&chain, tools, audit, None);
         let failed = applied.is_err() || observed.is_err();
@@ -141,6 +192,7 @@ impl Relay {
             .or_else(|_| read(&chain, tools, audit, None))
             .map_err(|_| "hosted_filter_cleanup_unverified")?;
         let state = Self {
+            probe,
             groups,
             handles,
             chain,
@@ -168,7 +220,15 @@ impl Relay {
             }
         }
         let (handles, packets) = read(&self.chain, tools, self.audit, end)?;
-        (handles == self.handles).then_some(packets).ok_or(())
+        if handles != self.handles {
+            return Err(());
+        }
+        if let Some(probe) = &self.probe
+            && let Ok(mut sample) = probe.lock()
+        {
+            sample.record(packets[1]);
+        }
+        Ok(packets.map(|pair| pair.0))
     }
 
     // A timeout alone is not evidence of a deny. Test only reviewed, already
@@ -220,6 +280,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hosted_probe_rejects_ambiguous_or_reset_counters() {
+        assert_eq!(Probe::change((1, 60), (1, 60)), b'.');
+        assert_eq!(Probe::change((1, 60), (2, 120)), b'4');
+        assert_eq!(Probe::change((1, 60), (2, 140)), b'6');
+        for now in [(2, 119), (0, 0), (2, 20), (3, 180)] {
+            assert_eq!(Probe::change((1, 60), now), b'?');
+        }
+    }
+
+    #[test]
     fn hosted_fixtures_match_the_actual_filter_in_both_modes() {
         let rules = include_str!("../../../tests/fixtures/hosted-listeners.nft");
         for audit in [false, true] {
@@ -244,7 +314,10 @@ mod tests {
             let text = format!(
                 "table inet {TABLE} {{ # handle 4\nchain isolated {{ # handle 1\n{CHAIN}\n{a} packets 3 bytes 84{verdict} # handle 2\n{b} packets 0 bytes 0{verdict} # handle 3\n}}\n}}"
             );
-            assert_eq!(parse(&text, audit, chain), Ok(([4, 1, 2, 3], [3, 0])));
+            assert_eq!(
+                parse(&text, audit, chain),
+                Ok(([4, 1, 2, 3], [(3, 84), (0, 0)]))
+            );
             assert!(parse(&text, !audit, chain).is_err());
             assert!(parse(&text, audit, "foreign").is_err());
             for bad in [
