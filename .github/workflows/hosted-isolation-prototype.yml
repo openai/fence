@@ -83,8 +83,8 @@ jobs:
         target:
           - {label: ubuntu-24.04, expected: ubuntu-24.04}
           - {label: ubuntu-latest, expected: ubuntu-26.04}
-        mode: [block, audit]
-        sample: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        mode: [audit]
+        sample: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pin@v7.0.1
         with:
