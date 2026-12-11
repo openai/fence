@@ -186,8 +186,11 @@ def probe(mode, token):
 def counter_status(sample, expected):
     if len(sample) > 192:
         return "overflow"
+    if sample.strip(b".46?"):
+        return "invalid"
     if expected == b".":
-        return "matched" if sample.endswith(b".") else "baseline_busy"
+        # Only before the first query may we wait for a quiet interval.
+        return "matched" if sample.endswith(b".") else "baseline_wait"
     change = sample.strip(b".")
     if not change:
         return "pending"
@@ -208,17 +211,22 @@ def verified_datagrams(mode, token):
 
         def observe(expected):
             deadline = time.monotonic() + 12
+            failure = "stale"
             while time.monotonic() < deadline:
                 sample = evidence.read(193)
                 if sample:
                     status = counter_status(sample, expected)
                     if status == "matched":
                         return
-                    if status != "pending":
+                    if status == "baseline_wait":
+                        if failure != "baseline_busy":
+                            print("resolver_counter=baseline_wait", flush=True)
+                        failure = "baseline_busy"
+                    elif status != "pending":
                         print("resolver_counter=" + status, flush=True)
                         raise ValueError
                 time.sleep(0.05)
-            print("resolver_counter=stale", flush=True)
+            print("resolver_counter=" + failure, flush=True)
             raise ValueError
 
         observe(b".")
@@ -276,11 +284,14 @@ def verify(mode, runner):
 def self_test():
     # Synthetic identities only. Never open a socket or read host state.
     require(counter_status(b".", b".") == "matched")
-    require(counter_status(b"?", b".") == "baseline_busy")
+    require(counter_status(b"?", b".") == "baseline_wait")
+    require(counter_status(b".4", b".") == "baseline_wait")
+    require(counter_status(b"?.", b".") == "matched")
+    require(counter_status(b"x.", b".") == "invalid")
     require(counter_status(b"..", b"4") == "pending")
     require(counter_status(b".4.", b"4") == "matched")
     require(counter_status(b"6", b"6") == "matched")
-    for change in (b"?", b"6", b"44", b"4.4"):
+    for change in (b"?", b"?.", b"6", b"44", b"4.4"):
         require(counter_status(change, b"4") == "ambiguous")
     require(counter_status(b"." * 193, b".") == "overflow")
 
