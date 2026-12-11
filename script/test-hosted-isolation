@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import runpy
 import socket
 import subprocess
 import sys
@@ -19,9 +20,10 @@ def require(condition):
 
 def preflight(runner):
     require(os.environ["GITHUB_REF"] == "refs/heads/prototype/hosted-isolation-v016" and os.environ["GITHUB_JOB"] == "stress")
-    release = platform.freedesktop_os_release()
     require(runner in ("ubuntu-24.04", "ubuntu-26.04"))
-    require(release["ID"] == "ubuntu" and runner == "ubuntu-" + release["VERSION_ID"])
+    release = runpy.run_path("script/lib/host_observation.py")["read_ubuntu_version"](runner)
+    require(runpy.run_path("script/test-cloud-dns")["cloud"]() == "azure")
+    print(f"sample_cloud=azure release={release}")
     manifest = json.loads(Path("action/bundle-manifest.json").read_bytes())
     require(manifest["source_commit"] == os.environ["GITHUB_SHA"])
 
@@ -37,6 +39,7 @@ def preflight(runner):
         pair = "active"
     elif all(state == [b"ActiveState=inactive", b"LoadState=not-found", b"SubState=dead"] for state in states):
         pair = "absent"
+        print("sample=pair_absent")
     else:
         raise ValueError
     print("pair=" + pair)
@@ -64,13 +67,26 @@ def access(mode, routing):
 
 
 def localhost():
-    with socket.create_server(("127.0.0.1", 0)) as server:
-        server.settimeout(3)
-        with socket.create_connection(server.getsockname(), timeout=3) as client:
+    for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+        with socket.create_server((host, 0), family=family) as server, socket.socket(family) as client:
+            server.settimeout(3)
+            client.settimeout(3)
+            client.connect(server.getsockname())
             with server.accept()[0] as peer:
-                client.sendall(b"x")
                 peer.settimeout(3)
+                client.sendall(b"x")
                 require(peer.recv(1) == b"x")
+                peer.sendall(b"y")
+                require(client.recv(1) == b"y")
+        with socket.socket(family, socket.SOCK_DGRAM) as server, socket.socket(family, socket.SOCK_DGRAM) as client:
+            server.settimeout(3)
+            client.settimeout(3)
+            server.bind((host, 0))
+            client.connect(server.getsockname())
+            require(client.send(b"x") == 1)
+            message, peer = server.recvfrom(2)
+            require(peer == client.getsockname() and message == b"x")
+            require(server.sendto(b"y", peer) == 1 and client.recv(2) == b"y")
 
 
 def verify(mode):
@@ -80,8 +96,7 @@ def verify(mode):
 
     def read(name):
         evidence = json.loads((directory / name).read_bytes())
-        require(evidence["cloud"] in ("azure", "aws") and evidence["mode"] == mode)
-        require(not active or evidence["cloud"] == "azure")
+        require(evidence["cloud"] == "azure" and evidence["mode"] == mode)
         require(evidence["hosted_egress_active"] is active)
         return evidence
 

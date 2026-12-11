@@ -291,6 +291,12 @@ def verified_datagrams(mode, token):
     return "denied"
 
 
+def verified_result(transport, result, expected):
+    # TCP can be idle. This experiment requires a real UDP positive control
+    # before activation and correlated traffic after activation.
+    return result == expected or (transport == "tcp" and result == "absent")
+
+
 def verify(mode, runner):
     require(os.geteuid() == runner.pw_uid and os.getegid() == runner.pw_gid)
     with os.fdopen(os.open(BASELINE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as state:
@@ -322,12 +328,17 @@ def verify(mode, runner):
                     break
         require(result in BASELINE_RESULTS or result in ("denied", "unexpected_reply"))
         print(f"resolver_{transport}={result}", flush=True)
-        require(result in ("absent", expected))
+        require(verified_result(transport, result, expected))
     return proxy != ABSENT
 
 
 def self_test():
     # Synthetic identities only. Never open a socket or read host state.
+    for expected in ("answer", "denied"):
+        require(verified_result("tcp", "absent", expected))
+        require(verified_result("udp", expected, expected))
+        for status in ("absent", "timeout_unverified", "unverified", "unexpected_reply"):
+            require(not verified_result("udp", status, expected))
     rule = f'iifname "lo" socket cgroupv2 level 2 "system.slice/{PAIR[1]}" counter packets 1 bytes 60 # handle 3'
     require(audit_count(rule) == (1, 60, 3))
     for bad in (rule.replace(" #", " drop #"), rule.replace(PAIR[1], PAIR[0]), rule + "\n" + rule):

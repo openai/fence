@@ -88,7 +88,7 @@ When Fence needs to verify which process requested a storage endpoint, it asks t
 
 ## Hosted Networking
 
-This v0.16.0 prototype tests hosted proxy and DNS resolver isolation on Azure Ubuntu 24.04 and 26.04. With `allow_hosted_egress: true`, Fence makes the reviewed service directories read-only. It blocks local connections to the two services in block mode and counts them in audit mode. The default remains off during testing.
+This v0.16.0 prototype tests hosted proxy and DNS resolver isolation on Azure Ubuntu 24.04 and 26.04. With `allow_hosted_egress: true`, Fence makes the reviewed service directories read-only. It blocks local connections to the two services in block mode and counts them in audit mode. Fence checks the UDP resolver owner throughout the job. A matching TCP resolver can start later after a fresh check. Block also drops loopback TCP connection attempts and UDP packets when the receiver cannot be identified. This can turn an immediate connection refusal into a timeout. The default remains off during testing.
 
 If the proxy listener times out, setup fails. A [follow-up check](docs/troubleshooting.md#incomplete-socket-inventory) can show whether the listener appeared later on that runner.
 

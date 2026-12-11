@@ -47,7 +47,7 @@ The local DNS listener can answer the runner's own short name with loopback so a
 
 `allow_hosted_egress` is off by default. In this prototype on Azure Ubuntu 24.04 and 26.04, it allows an existing hosted proxy and resolver to stay active together. Fence never starts, stops or reconfigures these services. Block still enforces the same firewall, sudo and container policy. Audit still observes traffic.
 
-On the reviewed shared directory layout, Fence mounts each service directory read-only onto itself. A receiving socket rule targets loopback traffic to each service group. Block drops that traffic and audit counts it. This prevents other users from replacing the directory through its writable parent. Fence verifies these mounts throughout the job and leaves permissions unchanged.
+On the reviewed shared directory layout, Fence mounts each service directory read-only onto itself. The directory mount prevents replacement through the writable parent. Fence pins the UDP resolver and checks the original socket groups. A TCP resolver can start on the same endpoint after a verified challenge. Block drops loopback traffic to both service groups and also drops TCP opens and UDP traffic with no verified receiving group. Audit counts those packets. Fence verifies these mounts throughout the job and leaves permissions unchanged.
 
 The job user may still be able to change files used by these privileged services. Fence checks for replacement throughout the job, but a change could take effect before the next check. Local services may also relay requests. If either risk is unacceptable, leave the option off. When the pair is active, Fence reports `hosted_egress_active=true` and `protection_available=false`.
 

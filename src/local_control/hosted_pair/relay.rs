@@ -16,7 +16,7 @@ const CHAIN: &str = "type filter hook input priority -10; policy accept;";
 pub(in crate::local_control) struct Relay {
     probe: Option<Mutex<Probe>>,
     groups: [File; 2],
-    handles: [u64; 4],
+    handles: [u64; 7],
     chain: String,
     audit: bool,
 }
@@ -93,19 +93,34 @@ fn rule(unit: &str) -> String {
     format!("iifname \"lo\" socket cgroupv2 level 2 \"system.slice/{unit}\" counter")
 }
 
+// Failed socket lookups skip the current rule. Require a positive match
+// outside both hosted groups before skipping the fallback. Gate TCP opens
+// without treating a half-open request socket as a new listener.
+fn other_groups() -> String {
+    let [a, b] = UNITS;
+    format!(
+        "iifname \"lo\" socket cgroupv2 level 2 != \"system.slice/{a}\" socket cgroupv2 level 2 != \"system.slice/{b}\" return"
+    )
+}
+
+const OPEN: &str = "iifname \"lo\" tcp flags & syn == syn counter";
+const DATAGRAM: &str = "iifname \"lo\" meta l4proto udp counter";
+type Listing = ([u64; 7], [(u64, u64); 2]);
+
 fn render(audit: bool, chain: &str) -> String {
     let verdict = if audit { "" } else { " drop" };
     let [proxy, dns] = UNITS.map(rule);
+    let others = other_groups();
     format!(
-        "create table inet {TABLE}\nadd chain inet {TABLE} {chain} {{ {CHAIN} }}\nadd rule inet {TABLE} {chain} {proxy}{verdict}\nadd rule inet {TABLE} {chain} {dns}{verdict}\n"
+        "create table inet {TABLE}\nadd chain inet {TABLE} {chain} {{ {CHAIN} }}\nadd rule inet {TABLE} {chain} {proxy}{verdict}\nadd rule inet {TABLE} {chain} {dns}{verdict}\nadd rule inet {TABLE} {chain} {others}\nadd rule inet {TABLE} {chain} {OPEN}{verdict}\nadd rule inet {TABLE} {chain} {DATAGRAM}{verdict}\n"
     )
 }
 
 // Some installed nft JSON encoders omit the cgroup ancestor level. Match
 // the complete numeric-priority listing, allowing only live counter changes.
-fn parse(text: &str, audit: bool, chain: &str) -> Result<([u64; 4], [(u64, u64); 2]), ()> {
+fn parse(text: &str, audit: bool, chain: &str) -> Result<Listing, ()> {
     let mut rows = text.lines().map(str::trim).filter(|s| !s.is_empty());
-    let mut handles = [0; 4];
+    let mut handles = [0; 7];
     let mut packets = [(0, 0); 2];
     let mut owned = |line: &str, index: usize, expected: &str| {
         let (body, id) = line.rsplit_once("# handle ").ok_or(())?;
@@ -113,7 +128,7 @@ fn parse(text: &str, audit: bool, chain: &str) -> Result<([u64; 4], [(u64, u64);
         if handles[index] == 0 {
             return Err(());
         }
-        if index < 2 {
+        if index < 2 || index == 4 {
             return (body.trim_end() == expected).then_some(()).ok_or(());
         }
         let suffix = body.strip_prefix(expected).ok_or(())?;
@@ -121,11 +136,14 @@ fn parse(text: &str, audit: bool, chain: &str) -> Result<([u64; 4], [(u64, u64);
         if values.next() != Some("packets") {
             return Err(());
         }
-        packets[index - 2].0 = values.next().ok_or(())?.parse::<u64>().map_err(|_| ())?;
+        let count = values.next().ok_or(())?.parse::<u64>().map_err(|_| ())?;
         if values.next() != Some("bytes") {
             return Err(());
         }
-        packets[index - 2].1 = values.next().ok_or(())?.parse::<u64>().map_err(|_| ())?;
+        let bytes = values.next().ok_or(())?.parse::<u64>().map_err(|_| ())?;
+        if let Some(slot) = packets.get_mut(index - 2) {
+            *slot = (count, bytes);
+        }
         if !audit && values.next() != Some("drop") {
             return Err(());
         }
@@ -139,6 +157,11 @@ fn parse(text: &str, audit: bool, chain: &str) -> Result<([u64; 4], [(u64, u64);
     for (i, unit) in UNITS.into_iter().enumerate() {
         owned(rows.next().ok_or(())?, i + 2, &rule(unit))?;
     }
+    owned(rows.next().ok_or(())?, 4, &other_groups())?;
+    let syn = rows.next().ok_or(())?;
+    let normalized = syn.replace("tcp flags syn / syn ", "tcp flags & syn == syn ");
+    owned(&normalized, 5, OPEN)?;
+    owned(rows.next().ok_or(())?, 6, DATAGRAM)?;
     if !rows.eq(["}", "}"]) {
         return Err(());
     }
@@ -150,7 +173,7 @@ fn read(
     tools: &TrustedExecutableSet,
     audit: bool,
     end: Option<Instant>,
-) -> Result<([u64; 4], [(u64, u64); 2]), ()> {
+) -> Result<Listing, ()> {
     let text = nft(
         tools,
         &["-a", "-y", "list", "table", "inet", TABLE],
@@ -161,6 +184,14 @@ fn read(
 }
 
 impl Relay {
+    pub(in crate::local_control) fn group_ids(&self) -> Result<[u64; 2], ()> {
+        let [a, b] = self
+            .groups
+            .each_ref()
+            .map(|file| file.metadata().map(|m| m.ino()).map_err(|_| ()));
+        Ok([a?, b?])
+    }
+
     pub(in crate::local_control) fn install(
         tools: &TrustedExecutableSet,
         audit: bool,
@@ -312,15 +343,21 @@ mod tests {
             let verdict = if audit { "" } else { " drop" };
             let [a, b] = UNITS.map(rule);
             let text = format!(
-                "table inet {TABLE} {{ # handle 4\nchain isolated {{ # handle 1\n{CHAIN}\n{a} packets 3 bytes 84{verdict} # handle 2\n{b} packets 0 bytes 0{verdict} # handle 3\n}}\n}}"
+                "table inet {TABLE} {{ # handle 4\nchain isolated {{ # handle 1\n{CHAIN}\n{a} packets 3 bytes 84{verdict} # handle 2\n{b} packets 0 bytes 0{verdict} # handle 3\n{} # handle 5\n{OPEN} packets 0 bytes 0{verdict} # handle 6\n{DATAGRAM} packets 0 bytes 0{verdict} # handle 7\n}}\n}}",
+                other_groups()
             );
             assert_eq!(
                 parse(&text, audit, chain),
-                Ok(([4, 1, 2, 3], [(3, 84), (0, 0)]))
+                Ok(([4, 1, 2, 3, 5, 6, 7], [(3, 84), (0, 0)]))
             );
             assert!(parse(&text, !audit, chain).is_err());
             assert!(parse(&text, audit, "foreign").is_err());
             for bad in [
+                text.replace(" != ", " == "),
+                text.replace("return", "accept"),
+                text.replace("l4proto udp", "l4proto tcp"),
+                text.replace("syn == syn", "syn == ack"),
+                text.replace(&other_groups(), ""),
                 text.replace("level 2", "level 1"),
                 text.replace(&a, &b),
                 text.replace("input", "output"),

@@ -17,6 +17,7 @@ NFT = ["/usr/sbin/nft"]
 ROLES = ("proxy", "resolver", "control")
 LOOPBACK = ("127.0.0.1", "::1")
 PORTS = (8080, 53, 8081)
+UNBOUND = 8082
 QUESTION = b"\x12\x34\x01\x00\x00\x01" + bytes(6) + b"\x05fence\x07invalid\x00\x00\x01\x00\x01"
 ANSWER = QUESTION[:2] + b"\x81\x80\x00\x01\x00\x01" + bytes(4) + QUESTION[12:] + b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x01\x00\x04\xc0\x00\x02\x01"
 
@@ -92,7 +93,7 @@ def command(args, data=b""):
 def counters():
     rules = command([*NFT, "-y", "list", "table", "inet", "fence_hosted"])
     result = re.findall(rb"\bcounter packets ([0-9]+) bytes [0-9]+", rules)
-    require(len(result) == 2)
+    require(len(result) == 4)
     return tuple(map(int, result))
 
 
@@ -111,11 +112,13 @@ def request(host, port, udp, deny):
                 client.settimeout(0.5)
                 try:
                     client.connect((host, port))
-                    require(udp or not deny)
+                    require(udp or (not deny and port != UNBOUND))
                     client.sendall(wire(QUESTION, udp))
-                    require(client.recv(512) == wire(ANSWER, udp) and not deny)
+                    require(client.recv(512) == wire(ANSWER, udp) and not deny and port != UNBOUND)
                 except TimeoutError:
                     require(deny)
+                except ConnectionRefusedError:
+                    require(port == UNBOUND and not deny)
             os._exit(0)
         except BaseException:
             os._exit(1)
@@ -142,25 +145,32 @@ def isolated(mode, phase, rules, server):
         if phase == "existing":
             bind()
         command([*NFT, "-f", "-"], rules.encode())
-        require(counters() == (0, 0))
+        require(counters() == (0, 0, 0, 0))
         print("filter=installed", flush=True)
         if phase == "late":
             bind()
-        for index, port in enumerate(PORTS):
+        for index, port in enumerate((*PORTS, UNBOUND)):
             for host in LOOPBACK:
                 for udp in (False, True):
+                    # An unbound destination cannot match either service.
+                    # Audit also lets service traffic reach the fallback.
+                    hits = {index} if index < 2 else set()
+                    if port == UNBOUND or (index < 2 and mode == "audit"):
+                        hits.add(3 if udp else 2)
                     before = counters()
-                    request(host, port, udp, index < 2 and mode == "block")
+                    request(host, port, udp, (index < 2 or port == UNBOUND) and mode == "block")
                     after = counters()
-                    require(all((y > x if i == index else y == x)
+                    require(all((y > x if i in hits else y == x)
                                 for i, (x, y) in enumerate(zip(before, after))))
-            print(ROLES[index] + "=checked", flush=True)
-        # Prove every endpoint was live under the very same service identity.
+            if port != UNBOUND:
+                print(ROLES[index] + "=checked", flush=True)
+        # Verify all three services answer, and the miss gets a refusal.
         command([*NFT, "delete", "table", "inet", "fence_hosted"])
-        for port in PORTS:
+        for port in (*PORTS, UNBOUND):
             for host in LOOPBACK:
                 for udp in (False, True):
                     request(host, port, udp, False)
+        print("lookup_miss=verified", flush=True)
         print("control=confirmed", flush=True)
     finally:
         for child in children:
@@ -190,9 +200,10 @@ def run():
         )
         for line in result.stdout.splitlines():
             require(line in (b"fixtures=idle", b"fixtures=bound", b"filter=installed",
-                             b"proxy=checked", b"resolver=checked", b"control=checked", b"control=confirmed"))
+                             b"proxy=checked", b"resolver=checked", b"control=checked",
+                             b"lookup_miss=verified", b"control=confirmed"))
             print(line.decode(), flush=True)
-        require(result.returncode == 0 and result.stdout.endswith(b"control=confirmed\n"))
+        require(result.returncode == 0 and result.stdout.endswith(b"lookup_miss=verified\ncontrol=confirmed\n"))
         print(f"fixture={phase} ipv4=pass ipv6=pass tcp=pass udp=pass localhost=pass", flush=True)
 
 
