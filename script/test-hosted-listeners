@@ -93,7 +93,7 @@ def command(args, data=b""):
 def counters():
     rules = command([*NFT, "-y", "list", "table", "inet", "fence_hosted"])
     result = re.findall(rb"\bcounter packets ([0-9]+) bytes [0-9]+", rules)
-    require(len(result) == 4)
+    require(len(result) == 6)
     return tuple(map(int, result))
 
 
@@ -145,7 +145,7 @@ def isolated(mode, phase, rules, server):
         if phase == "existing":
             bind()
         command([*NFT, "-f", "-"], rules.encode())
-        require(counters() == (0, 0, 0, 0))
+        require(counters() == (0,) * 6)
         print("filter=installed", flush=True)
         if phase == "late":
             bind()
@@ -154,9 +154,14 @@ def isolated(mode, phase, rules, server):
                 for udp in (False, True):
                     # An unbound destination cannot match either service.
                     # Audit also lets service traffic reach the fallback.
-                    hits = {index} if index < 2 else set()
+                    hits = set()
+                    if index < 2:
+                        if not udp:
+                            hits.add(index)
+                        if udp or mode == "audit":
+                            hits.add(index + 2)
                     if port == UNBOUND or (index < 2 and mode == "audit"):
-                        hits.add(3 if udp else 2)
+                        hits.add(5 if udp else 4)
                     before = counters()
                     request(host, port, udp, (index < 2 or port == UNBOUND) and mode == "block")
                     after = counters()

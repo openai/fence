@@ -1,5 +1,5 @@
-//! Disposable prototype. Only filter the receiving sockets of the two pinned
-//! services. No additional outbound or DNS permissions, even for root.
+//! Enforce service isolation and handle failed loopback lookups without
+//! granting additional outbound or DNS permissions, even for root.
 use super::{TrustedExecutable, TrustedExecutableSet, UNITS};
 use crate::nft_backend::{COMMAND_TIMEOUT, run_process_bounded};
 use std::fs::File;
@@ -16,7 +16,7 @@ const CHAIN: &str = "type filter hook input priority -10; policy accept;";
 pub(in crate::local_control) struct Relay {
     probe: Option<Mutex<Probe>>,
     groups: [File; 2],
-    handles: [u64; 7],
+    handles: [u64; 9],
     chain: String,
     audit: bool,
 }
@@ -89,6 +89,13 @@ fn nft(
     String::from_utf8(bytes).map_err(|_| ())
 }
 
+// A UDP packet must never count toward a TCP listener challenge.
+fn tcp_rule(unit: &str) -> String {
+    format!(
+        "iifname \"lo\" meta l4proto tcp socket cgroupv2 level 2 \"system.slice/{unit}\" counter"
+    )
+}
+
 fn rule(unit: &str) -> String {
     format!("iifname \"lo\" socket cgroupv2 level 2 \"system.slice/{unit}\" counter")
 }
@@ -105,14 +112,15 @@ fn other_groups() -> String {
 
 const OPEN: &str = "iifname \"lo\" tcp flags & syn == syn counter";
 const DATAGRAM: &str = "iifname \"lo\" meta l4proto udp counter";
-type Listing = ([u64; 7], [(u64, u64); 2]);
+type Listing = ([u64; 9], [(u64, u64); 4]);
 
 fn render(audit: bool, chain: &str) -> String {
     let verdict = if audit { "" } else { " drop" };
+    let [tcp_proxy, tcp_dns] = UNITS.map(tcp_rule);
     let [proxy, dns] = UNITS.map(rule);
     let others = other_groups();
     format!(
-        "create table inet {TABLE}\nadd chain inet {TABLE} {chain} {{ {CHAIN} }}\nadd rule inet {TABLE} {chain} {proxy}{verdict}\nadd rule inet {TABLE} {chain} {dns}{verdict}\nadd rule inet {TABLE} {chain} {others}\nadd rule inet {TABLE} {chain} {OPEN}{verdict}\nadd rule inet {TABLE} {chain} {DATAGRAM}{verdict}\n"
+        "create table inet {TABLE}\nadd chain inet {TABLE} {chain} {{ {CHAIN} }}\nadd rule inet {TABLE} {chain} {tcp_proxy}{verdict}\nadd rule inet {TABLE} {chain} {tcp_dns}{verdict}\nadd rule inet {TABLE} {chain} {proxy}{verdict}\nadd rule inet {TABLE} {chain} {dns}{verdict}\nadd rule inet {TABLE} {chain} {others}\nadd rule inet {TABLE} {chain} {OPEN}{verdict}\nadd rule inet {TABLE} {chain} {DATAGRAM}{verdict}\n"
     )
 }
 
@@ -120,15 +128,15 @@ fn render(audit: bool, chain: &str) -> String {
 // the complete numeric-priority listing, allowing only live counter changes.
 fn parse(text: &str, audit: bool, chain: &str) -> Result<Listing, ()> {
     let mut rows = text.lines().map(str::trim).filter(|s| !s.is_empty());
-    let mut handles = [0; 7];
-    let mut packets = [(0, 0); 2];
+    let mut handles = [0; 9];
+    let mut packets = [(0, 0); 4];
     let mut owned = |line: &str, index: usize, expected: &str| {
         let (body, id) = line.rsplit_once("# handle ").ok_or(())?;
         handles[index] = id.parse::<u64>().map_err(|_| ())?;
         if handles[index] == 0 {
             return Err(());
         }
-        if index < 2 || index == 4 {
+        if index < 2 || index == 6 {
             return (body.trim_end() == expected).then_some(()).ok_or(());
         }
         let suffix = body.strip_prefix(expected).ok_or(())?;
@@ -154,14 +162,19 @@ fn parse(text: &str, audit: bool, chain: &str) -> Result<Listing, ()> {
     if rows.next() != Some(CHAIN) {
         return Err(());
     }
-    for (i, unit) in UNITS.into_iter().enumerate() {
-        owned(rows.next().ok_or(())?, i + 2, &rule(unit))?;
+    for (i, body) in UNITS
+        .map(tcp_rule)
+        .into_iter()
+        .chain(UNITS.map(rule))
+        .enumerate()
+    {
+        owned(rows.next().ok_or(())?, i + 2, &body)?;
     }
-    owned(rows.next().ok_or(())?, 4, &other_groups())?;
+    owned(rows.next().ok_or(())?, 6, &other_groups())?;
     let syn = rows.next().ok_or(())?;
     let normalized = syn.replace("tcp flags syn / syn ", "tcp flags & syn == syn ");
-    owned(&normalized, 5, OPEN)?;
-    owned(rows.next().ok_or(())?, 6, DATAGRAM)?;
+    owned(&normalized, 7, OPEN)?;
+    owned(rows.next().ok_or(())?, 8, DATAGRAM)?;
     if !rows.eq(["}", "}"]) {
         return Err(());
     }
@@ -257,9 +270,9 @@ impl Relay {
         if let Some(probe) = &self.probe
             && let Ok(mut sample) = probe.lock()
         {
-            sample.record(packets[1]);
+            sample.record(packets[3]);
         }
-        Ok(packets.map(|pair| pair.0))
+        Ok([packets[0].0, packets[1].0])
     }
 
     // A timeout alone is not evidence of a deny. Test only reviewed, already
@@ -341,18 +354,23 @@ mod tests {
         for audit in [true, false] {
             let chain = "isolated";
             let verdict = if audit { "" } else { " drop" };
+            let [ta, tb] = UNITS.map(tcp_rule);
             let [a, b] = UNITS.map(rule);
             let text = format!(
-                "table inet {TABLE} {{ # handle 4\nchain isolated {{ # handle 1\n{CHAIN}\n{a} packets 3 bytes 84{verdict} # handle 2\n{b} packets 0 bytes 0{verdict} # handle 3\n{} # handle 5\n{OPEN} packets 0 bytes 0{verdict} # handle 6\n{DATAGRAM} packets 0 bytes 0{verdict} # handle 7\n}}\n}}",
+                "table inet {TABLE} {{ # handle 4\nchain isolated {{ # handle 1\n{CHAIN}\n{ta} packets 1 bytes 60{verdict} # handle 8\n{tb} packets 0 bytes 0{verdict} # handle 9\n{a} packets 3 bytes 84{verdict} # handle 2\n{b} packets 13 bytes 780{verdict} # handle 3\n{} # handle 5\n{OPEN} packets 0 bytes 0{verdict} # handle 6\n{DATAGRAM} packets 0 bytes 0{verdict} # handle 7\n}}\n}}",
                 other_groups()
             );
             assert_eq!(
                 parse(&text, audit, chain),
-                Ok(([4, 1, 2, 3, 5, 6, 7], [(3, 84), (0, 0)]))
+                Ok((
+                    [4, 1, 8, 9, 2, 3, 5, 6, 7],
+                    [(1, 60), (0, 0), (3, 84), (13, 780)]
+                ))
             );
             assert!(parse(&text, !audit, chain).is_err());
             assert!(parse(&text, audit, "foreign").is_err());
             for bad in [
+                text.replace("meta l4proto tcp ", ""),
                 text.replace(" != ", " == "),
                 text.replace("return", "accept"),
                 text.replace("l4proto udp", "l4proto tcp"),

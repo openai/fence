@@ -1665,7 +1665,8 @@ impl HostedEgress {
             let relay = self.relay.get().ok_or(())?;
             self.udp.get().ok_or(())?;
             let check = |i, row: &ParsedTcpListener| {
-                relay.challenge(tools, i, (row.address, row.port).into())
+                relay.challenge(tools, i, (row.address, row.port).into())?;
+                verify_challenged_socket(row)
             };
             check(0, self.proxy.get().ok_or(())?)?;
             if let Some(resolver) = self.resolver.get().ok_or(())? {
@@ -2004,6 +2005,20 @@ fn hosted_socket(
     }
 }
 
+fn verify_challenged_socket(row: &ParsedTcpListener) -> Result<(), ()> {
+    let rows =
+        read_tcp_listeners(row.family, Instant::now() + SOCKET_PROBE_TIMEOUT).map_err(|_| ())?;
+    unchanged_listener(row, &rows).then_some(()).ok_or(())
+}
+
+fn unchanged_listener(expected: &ParsedTcpListener, rows: &[ParsedTcpListener]) -> bool {
+    let mut candidates = rows.iter().filter(|row| {
+        row.port == expected.port
+            && (row.address.is_unspecified() || row.address == expected.address)
+    });
+    candidates.next() == Some(expected) && candidates.next().is_none()
+}
+
 pub(crate) fn observe_local_control_inventory(
     proc_root: &Path,
     socket_access: &dyn UnixSocketAccess,
@@ -2021,6 +2036,7 @@ pub(crate) fn observe_local_control_inventory(
             .is_some_and(|relay| {
                 relay
                     .challenge(tools, 1, (row.address, row.port).into())
+                    .and_then(|()| verify_challenged_socket(row))
                     .is_ok()
             })
     };
@@ -6119,6 +6135,18 @@ mod tests {
             Some(&OwnershipDetail::HostedListenerChanged)
         );
         assert_eq!(guard.observe_bindings(&initial), HostedBinding::Rejected);
+    }
+
+    #[test]
+    fn challenge_cannot_confirm_a_replaced_or_ambiguous_socket() {
+        let row = hosted_proxy();
+        assert!(unchanged_listener(&row, std::slice::from_ref(&row)));
+        assert!(!unchanged_listener(&row, &[]));
+        let mut other = row.clone();
+        other.cookie += 1;
+        assert!(!unchanged_listener(&row, std::slice::from_ref(&other)));
+        other.address = Ipv4Addr::UNSPECIFIED.into();
+        assert!(!unchanged_listener(&row, &[row.clone(), other]));
     }
 
     #[test]

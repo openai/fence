@@ -86,6 +86,7 @@ fn verify_with(
         }
         if owner.identity_complete
             && (1..1000).contains(&owner.key.uid)
+            && row.socket_uid == owner.key.uid
             && owner.key.canonical_executable == resolved.executable
             && owner.key.unified_cgroup == resolved.cgroup
         {
@@ -209,6 +210,8 @@ mod tests {
         ];
         rows[2].address = [127, 0, 0, 1].into();
         rows[3].address = [127, 0, 0, 53].into();
+        assert!(check(&rows, &scan).is_err());
+        rows[3].socket_uid = 99;
         assert_eq!(
             check(&rows, &scan),
             Ok([Some(v4.clone()), Some(v6.clone())])
