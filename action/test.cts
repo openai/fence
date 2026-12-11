@@ -1310,6 +1310,11 @@ test("setup explains recognized failures without guessing at missing or unrelate
     schema_version: 1, command: "run", status: "error", error: { code, message: "private_fixture_value\n::error::injected" },
   });
   const cases = [
+    [failure("hosted_filter_cleanup_unverified"), /the hosted filter installation and cleanup could not be confirmed \(hosted_filter_cleanup_unverified\)/],
+    [failure("hosted_filter_unavailable"), /the hosted isolation check could not be verified \(hosted_filter_unavailable\)/],
+    [failure("hosted_group_unverified"), /the hosted isolation check could not be verified \(hosted_group_unverified\)/],
+    [failure("hosted_filter_unverified"), /the hosted isolation check could not be verified \(hosted_filter_unverified\)/],
+    [failure("hosted_challenge_failed"), /the hosted isolation check could not be verified \(hosted_challenge_failed\)/],
     [failure("hosted_egress_guard_unverified"), /the hosted service directory guards could not be verified \(hosted_egress_guard_unverified\)/],
     [failure("hosted_egress_unverified"), /the hosted networking service pair could not be verified \(hosted_egress_unverified\)/],
     [failure("trusted_executable_unavailable"), /required host commands could not be verified \(trusted_executable_unavailable\)/],
@@ -1694,7 +1699,7 @@ test("startup ownership reports only the first fixed hosted reason with a valid 
   const summary = "status=unavailable; attempts=1; unavailable=socket_ownership; bounds=none";
   const reasons = [
     "hosted_absence_unverified", "hosted_pair_appeared", "hosted_pair_unverified", "hosted_pair_missing",
-    "hosted_service_changed", "hosted_directory_guard_unverified", "hosted_listener_missing",
+    "hosted_service_changed", "hosted_directory_guard_unverified", "hosted_filter_unverified", "hosted_listener_missing",
     "hosted_listener_duplicate", "hosted_listener_changed", "hosted_listener_unverified",
   ];
   for (const reason of reasons) {

@@ -45,11 +45,13 @@ The local DNS listener can answer the runner's own short name with loopback so a
 
 ## Hosted Networking
 
-`allow_hosted_egress` is off by default. On Azure Ubuntu 26.04, it allows an existing hosted proxy and resolver to stay active together. Fence never starts, stops or reconfigures these services. Block still enforces the same firewall, sudo and container policy. Audit still observes traffic.
+`allow_hosted_egress` is off by default. On Azure Ubuntu 24.04 and 26.04, it allows an existing hosted proxy and resolver to stay active together. Fence never starts, stops or reconfigures these services. Block still enforces the same firewall, sudo and container policy. Audit still observes traffic.
 
-On the reviewed shared directory layout, Fence mounts each service directory onto itself. This prevents other users from replacing the directory through its writable parent. Fence verifies these mounts throughout the job and leaves permissions unchanged.
+Fence verifies each service's unit, direct command and view of the host filesystem. Any required environment file and explicit file arguments must stay inside the protected service directory. It mounts the service directories read-only and checks as the job user that every file and directory denies writes. Ambiguous startup settings, links to other files and unexpected changes fail verification. Fence leaves the original file contents and permissions alone.
 
-The job user may still be able to change files used by these privileged services. Fence checks for replacement throughout the job, but a change could take effect before the next check. Local services may also relay requests. If either risk is unacceptable, leave the option off. When the pair is active, Fence reports `hosted_egress_active=true` and `protection_available=false`.
+Block drops loopback traffic to the two service groups and drops TCP opens and UDP packets with no identified receiver. Audit counts those packets. Fence verifies the resolver's UDP sockets and requires a fresh check before accepting a later TCP listener on the same endpoint.
+
+The read-only mounts cannot revoke file handles opened before setup or prove what the service code might read elsewhere. The loopback checks also do not cover every way a service could relay traffic. When the pair is active, Fence reports `hosted_egress_active=true` and `protection_available=false`. Keep this option off if your workflow requires standard containment.
 
 ## GitHub Artifacts
 
