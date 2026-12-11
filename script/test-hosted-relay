@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import platform
 import pwd
+import re
 import runpy
 import secrets
 import signal
@@ -197,10 +198,55 @@ def counter_status(sample, expected):
     return "matched" if change == expected else "ambiguous"
 
 
+def audit_count(listing):
+    prefix = f'iifname "lo" socket cgroupv2 level 2 "system.slice/{PAIR[1]}" counter'
+    [row] = [line.strip() for line in listing.splitlines() if line.strip().startswith(prefix)]
+    match = re.fullmatch(re.escape(prefix) + r" packets ([0-9]+) bytes ([0-9]+)\s+# handle ([1-9][0-9]*)", row)
+    require(match)
+    return tuple(map(int, match.groups()))
+
+
+def read_audit_count():
+    # Audit preserves sudo. Only read the same rule the agent verifies, and
+    # keep the query itself unprivileged. Never install or change any rule.
+    result = subprocess.run([
+        "/usr/bin/sudo", "--non-interactive", "/usr/sbin/nft", "-a", "-y",
+        "list", "table", "inet", "fence_hosted",
+    ], capture_output=True, timeout=3, check=True)
+    require(not result.stderr and len(result.stdout) <= 16384)
+    return audit_count(result.stdout.decode("ascii"))
+
+
+def audit_datagrams(token, version):
+    # The resolver also handles other traffic between resident checks. Take
+    # adjacent readings around each question and reject any extra traffic.
+    expected_bytes = {4: 60, 6: 80}[version]
+    for _ in range(2):
+        before = read_audit_count()
+        if read_audit_count() != before:
+            print("resolver_counter=baseline_busy", flush=True)
+            raise ValueError
+        result = probe("audit", token)
+        after = read_audit_count()
+        if result != "answer":
+            require(result in BASELINE_RESULTS)
+            print("resolver_check=" + result, flush=True)
+            raise ValueError
+        if after != (before[0] + 1, before[1] + expected_bytes, before[2]):
+            reason = "unchanged" if after == before else "ambiguous"
+            print("resolver_counter=" + reason, flush=True)
+            raise ValueError
+    print("resolver_counter=matched", flush=True)
+    return "answer"
+
+
 def verified_datagrams(mode, token):
     # Bracket two independent queries with fresh observations of the exact
     # resolver rule. Busy, stale or missing evidence cannot establish a deny.
     _, (_, address, _, _, _) = exact(listeners(), token)
+    if mode == "audit":
+        return audit_datagrams(token, address.version)
+    require(mode == "block")
     marker = str(address.version).encode()
     path = "/run/fence-hosted-dns.check"
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb", buffering=0) as evidence:
@@ -236,14 +282,13 @@ def verified_datagrams(mode, token):
             except Exception:
                 print("resolver_check=probe_failed", flush=True)
                 raise
-            if result != ("timeout_unverified" if mode == "block" else "answer"):
-                require(result in BASELINE_RESULTS or result == "unexpected_reply")
-                print("resolver_check=" + result, flush=True)
+            if result != "timeout_unverified":
+                print("resolver_check=unexpected_reply", flush=True)
                 raise ValueError
             observe(marker)
         require(os.stat(path, follow_symlinks=False).st_ino == info.st_ino)
     print("resolver_counter=matched", flush=True)
-    return "denied" if mode == "block" else "answer"
+    return "denied"
 
 
 def verify(mode, runner):
@@ -283,6 +328,14 @@ def verify(mode, runner):
 
 def self_test():
     # Synthetic identities only. Never open a socket or read host state.
+    rule = f'iifname "lo" socket cgroupv2 level 2 "system.slice/{PAIR[1]}" counter packets 1 bytes 60 # handle 3'
+    require(audit_count(rule) == (1, 60, 3))
+    for bad in (rule.replace(" #", " drop #"), rule.replace(PAIR[1], PAIR[0]), rule + "\n" + rule):
+        try:
+            audit_count(bad)
+        except ValueError:
+            continue
+        raise ValueError
     require(counter_status(b".", b".") == "matched")
     require(counter_status(b"?", b".") == "baseline_wait")
     require(counter_status(b".4", b".") == "baseline_wait")
