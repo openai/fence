@@ -368,6 +368,7 @@ enum OwnershipDetail {
     HostedPairMissing,
     HostedServiceChanged,
     HostedDirectoryGuardUnverified,
+    HostedFilterUnverified,
     HostedListenerMissing,
     HostedListenerTimeout,
     HostedListenerLate,
@@ -1561,6 +1562,7 @@ impl PrivateSnapshot {
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 struct ParsedTcpListener {
+    address: IpAddr,
     cookie: u64,
     inode: u64,
     socket_uid: u32,
@@ -1598,6 +1600,7 @@ type HostedBindings = [Option<ParsedTcpListener>; 2];
 // these services to the trusted executable list or start either executable.
 pub(crate) struct HostedEgress {
     pair: Option<hosted_pair::HostedPair>,
+    relay: std::sync::OnceLock<hosted_pair::Relay>,
     guards: std::sync::Mutex<Vec<hosted_pair::Guard>>,
     committed: std::sync::OnceLock<()>,
     proxy: std::sync::OnceLock<ParsedTcpListener>,
@@ -1622,6 +1625,7 @@ impl HostedEgress {
             .hosted_egress
             .set(Self {
                 pair,
+                relay: Default::default(),
                 guards: Default::default(),
                 committed: Default::default(),
                 proxy: Default::default(),
@@ -1633,12 +1637,35 @@ impl HostedEgress {
             .map_err(|_| ())
     }
 
-    pub(crate) fn install_guards(&self, tools: &TrustedExecutableSet) -> Result<(), ()> {
+    pub(crate) fn install_guards(
+        &self,
+        tools: &TrustedExecutableSet,
+        audit: bool,
+    ) -> Result<(), &'static str> {
+        const FAILED: &str = "hosted_egress_guard_unverified";
         if let Some(pair) = &self.pair {
-            let mut guards = self.guards.lock().map_err(|_| ())?;
-            pair.install_guards(tools, &mut guards)?;
+            let mut guards = self.guards.lock().map_err(|_| FAILED)?;
+            pair.install_guards(tools, &mut guards)
+                .map_err(|_| FAILED)?;
+            self.relay
+                .set(hosted_pair::Relay::install(tools, audit)?)
+                .map_err(|_| FAILED)?;
         }
-        self.verify(tools).then_some(()).ok_or(())
+        self.verify(tools).then_some(()).ok_or(FAILED)
+    }
+
+    pub(crate) fn test_relay(&self, tools: &TrustedExecutableSet) -> Result<(), ()> {
+        if self.active() {
+            let relay = self.relay.get().ok_or(())?;
+            let check = |i, row: &ParsedTcpListener| {
+                relay.challenge(tools, i, (row.address, row.port).into())
+            };
+            check(0, self.proxy.get().ok_or(())?)?;
+            if let Some(resolver) = self.resolver.get().ok_or(())? {
+                check(1, resolver)?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn commit_no_restore(&self) {
@@ -1651,7 +1678,7 @@ impl HostedEgress {
         }
         let _ = self.drift.set(());
         let mut guards = self.guards.lock().map_err(|_| ())?;
-        let mut result = Ok(());
+        let mut result = self.relay.get().map_or(Ok(()), |rule| rule.rollback(tools));
         for guard in guards.iter_mut().rev() {
             if guard.rollback(tools).is_err() {
                 result = Err(());
@@ -1686,7 +1713,15 @@ impl HostedEgress {
                 .guards
                 .lock()
                 .map_err(|_| OwnershipDetail::HostedDirectoryGuardUnverified)
-                .and_then(|guards| pair.recheck(&guards, capture)),
+                .and_then(|guards| pair.recheck(&guards, capture))
+                .and_then(|()| {
+                    self.relay
+                        .get()
+                        .ok_or(())
+                        .and_then(|guard| guard.verify(tools, deadline))
+                        .map(|_| ())
+                        .map_err(|_| OwnershipDetail::HostedFilterUnverified)
+                }),
             None => hosted_pair::HostedPair::recheck_absence(capture()),
         }
     }
@@ -4274,6 +4309,7 @@ fn parse_diag_listener(
         }
     };
     Ok(ParsedTcpListener {
+        address,
         cookie: u64::from_ne_bytes(msg[44..52].try_into().unwrap()),
         family,
         bind_class: if address.is_unspecified() {
@@ -5468,6 +5504,7 @@ mod tests {
 
     fn hosted_proxy() -> ParsedTcpListener {
         ParsedTcpListener {
+            address: Ipv4Addr::LOCALHOST.into(),
             cookie: 31,
             inode: 42,
             socket_uid: 0,
@@ -5541,6 +5578,7 @@ mod tests {
     fn hosted_guard() -> HostedEgress {
         HostedEgress {
             pair: None,
+            relay: Default::default(),
             guards: Default::default(),
             committed: Default::default(),
             proxy: Default::default(),
@@ -5906,6 +5944,7 @@ mod tests {
             (HostedPairUnverified, "hosted_pair_unverified"),
             (HostedPairMissing, "hosted_pair_missing"),
             (HostedServiceChanged, "hosted_service_changed"),
+            (HostedFilterUnverified, "hosted_filter_unverified"),
             (
                 HostedDirectoryGuardUnverified,
                 "hosted_directory_guard_unverified",
@@ -7224,6 +7263,7 @@ mod tests {
             let matched = rows.iter().find(|row| row.inode == expected.ino()).unwrap();
             assert!(!matches!(matched.cookie, 0 | u64::MAX));
             assert!(rows.contains(&ParsedTcpListener {
+                address: address.ip(),
                 cookie: matched.cookie,
                 inode: expected.ino(),
                 socket_uid: expected.uid(),
@@ -8414,6 +8454,7 @@ mod tests {
             |family, _| {
                 Ok(if family == InternetAddressFamily::Ipv4 {
                     vec![ParsedTcpListener {
+                        address: Ipv4Addr::LOCALHOST.into(),
                         cookie: 33,
                         inode: 12345,
                         socket_uid: 0,

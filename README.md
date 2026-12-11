@@ -88,7 +88,7 @@ When Fence needs to verify which process requested a storage endpoint, it asks t
 
 ## Hosted Networking
 
-Some Azure Ubuntu 26.04 jobs start with an extra proxy and DNS resolver. In block or audit, `allow_hosted_egress: true` lets Fence keep that pair running after verifying its identity. When the parent directory is writable by everyone, Fence protects the service directories from being renamed without changing permissions. The default is off.
+This v0.16.0 prototype tests hosted proxy and DNS resolver isolation on Azure Ubuntu 24.04 and 26.04. With `allow_hosted_egress: true`, Fence makes the reviewed service directories read-only. It blocks local connections to the two services in block mode and counts them in audit mode. The default remains off during testing.
 
 If the proxy listener times out, setup fails. A [follow-up check](docs/troubleshooting.md#incomplete-socket-inventory) can show whether the listener appeared later on that runner.
 

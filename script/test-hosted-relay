@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""Disposable runner check. Only opaque comparisons survive between steps."""
+
+import hashlib
+import ipaddress
+import os
+from pathlib import Path
+import platform
+import pwd
+import signal
+import socket
+import stat
+import subprocess
+import sys
+
+
+PAIR = ("egress-outbound-proxy.service", "egress-dns-resolver.service")
+BASELINE = "/run/fence-hosted-relay.check"
+ABSENT = hashlib.sha256(b"absent").digest()
+
+
+def require(ok):
+    if not ok:
+        raise ValueError
+
+
+def listeners():
+    found = {}
+    for table in ("tcp", "tcp6"):
+        with open("/proc/net/" + table, "rb") as stream:
+            next(stream)
+            for index, row in enumerate(stream):
+                require(index < 16384)
+                fields = row.split()
+                if fields[3] != b"0A" or fields[7] != b"0":
+                    continue
+                host, port = fields[1].split(b":")
+                # Linux displays each address word in host byte order on x64.
+                address = ipaddress.ip_address(b"".join(
+                    int(host[i:i + 8], 16).to_bytes(4, "little") for i in range(0, len(host), 8)
+                ))
+                if address.is_loopback:
+                    inode = int(fields[9])
+                    require(inode > 0 and inode not in found and int(port, 16) > 0)
+                    token = hashlib.sha256(b"tcp/" + fields[1] + b"/" + fields[9]).digest()
+                    found[inode] = (token, address, int(port, 16))
+    return found
+
+
+def service(unit, rows):
+    result = subprocess.run([
+        "/usr/bin/systemctl", "show", "--no-pager", "--property=Id,ActiveState,SubState,MainPID",
+        "--", unit,
+    ], timeout=3, capture_output=True, check=True)
+    require(not result.stderr)
+    values = dict(line.split("=", 1) for line in result.stdout.decode().splitlines())
+    pid = int(values["MainPID"])
+    require(pid > 1 and values["Id"] == unit and values["ActiveState"] == "active" and values["SubState"] == "running")
+    root = Path("/proc") / str(pid)
+    require(root.stat().st_uid == 0 and (root / "cgroup").read_text() == f"0::/system.slice/{unit}\n")
+    handles = set()
+    for index, entry in enumerate((root / "fd").iterdir()):
+        require(index < 4096)
+        handles.add(os.readlink(entry))
+    owned = [row for inode, row in rows.items() if f"socket:[{inode}]" in handles]
+    require(len(owned) <= 1)
+    if owned:
+        require((owned[0][2] == 53) == (unit == PAIR[1]))
+    path = Path(os.readlink(root / "exe"))
+    require(path.is_relative_to("/opt") and len(path.parts) >= 4)
+    anchor = Path(*path.parts[:3])
+    return pid, owned[0][0] if owned else ABSENT, anchor_token(anchor)
+
+
+def anchor_token(path):
+    info = path.lstat()
+    require(stat.S_ISDIR(info.st_mode))
+    return hashlib.sha256(f"directory/{path}/{info.st_dev}/{info.st_ino}".encode()).digest()
+
+
+def prepare(runner):
+    require(os.geteuid() == 0 and os.environ["SUDO_USER"] == runner.pw_name)
+
+    def snapshot():
+        rows = listeners()
+        return [service(unit, rows) for unit in PAIR]
+
+    pair = snapshot()
+    require(pair[0][0] != pair[1][0] and snapshot() == pair)
+    with os.fdopen(os.open(BASELINE, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "wb") as state:
+        for _, token, anchor in pair:
+            state.write(token + anchor)
+        state.flush()
+        os.fchown(state.fileno(), 0, runner.pw_gid)
+        os.fchmod(state.fileno(), 0o440)
+    # Both the positive control and the later check run as the workflow user.
+    os.initgroups(runner.pw_name, runner.pw_gid)
+    os.setgid(runner.pw_gid)
+    os.setuid(runner.pw_uid)
+
+
+def verify(mode, runner):
+    require(os.geteuid() == runner.pw_uid and os.getegid() == runner.pw_gid)
+    with os.fdopen(os.open(BASELINE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as state:
+        info = os.fstat(state.fileno())
+        require(info.st_uid == 0 and info.st_gid == runner.pw_gid and info.st_nlink == 1)
+        require(stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o440)
+        raw = state.read(129)
+    require(len(raw) == 128)
+    for offset in (0, 64):
+        token, anchor = raw[offset:offset + 32], raw[offset + 32:offset + 64]
+        if mode != "prepare":
+            matches = [path for path in Path("/opt").iterdir()
+                       if not path.is_symlink() and path.is_dir() and anchor_token(path) == anchor]
+            require(len(matches) == 1 and os.statvfs(matches[0]).f_flag & os.ST_RDONLY)
+            require(not os.access(matches[0], os.W_OK))
+        if token == ABSENT:
+            continue
+        [(inode, identity)] = [(i, row) for i, row in listeners().items() if row[0] == token]
+        _, address, port = identity
+        family = socket.AF_INET if address.version == 4 else socket.AF_INET6
+        with socket.socket(family, socket.SOCK_STREAM) as client:
+            client.settimeout(1.5)
+            try:
+                client.connect((str(address), port))
+            except TimeoutError:
+                require(mode == "block")
+            else:
+                require(mode != "block")
+        require(listeners().get(inode) == identity)
+    return raw[:32] != ABSENT
+
+
+def main():
+    _, mode = sys.argv
+    require(mode in ("prepare", "block", "audit") and platform.system() == "Linux" and platform.machine() == "x86_64")
+    runner = pwd.getpwnam("runner")
+    require(runner.pw_uid > 0 and runner.pw_gid > 0)
+    if mode == "prepare":
+        prepare(runner)
+    else:
+        require(os.environ["GITHUB_ACTIONS"] == "true" and os.environ["RUNNER_ENVIRONMENT"] == "github-hosted")
+    if not verify(mode, runner):
+        print("hosted_relay=unverified")
+        return 0 if mode == "prepare" else 1
+    print("hosted_relay=" + {"prepare": "prepared", "block": "denied", "audit": "observed"}[mode])
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        signal.alarm(25)
+        sys.exit(main())
+    except Exception:
+        sys.exit("hosted_relay=failed")

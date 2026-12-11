@@ -3741,10 +3741,8 @@ impl<R: RuntimeDocumentStore> DnsMediatedBlockSession<R> {
 pub fn run_protected_service(config: &Path) -> Result<(), DnsMediationError> {
     require_production_root_process()
         .map_err(|error| DnsMediationError::new(error.code, error.message))?;
-    let executables = Arc::new(
-        TrustedExecutableSet::capture_reviewed_hosted()
-            .map_err(|error| DnsMediationError::new(error.code, error.message))?,
-    );
+    let mut executables = TrustedExecutableSet::capture_reviewed_hosted()
+        .map_err(|error| DnsMediationError::new(error.code, error.message))?;
     let runtime = ProductionRuntimeStore::open(config).map_err(runtime_error)?;
     validate_production_service_context(&runtime.invocation_id, &executables)
         .map_err(|error| DnsMediationError::new(error.code, error.message))?;
@@ -3774,7 +3772,11 @@ pub fn run_protected_service(config: &Path) -> Result<(), DnsMediationError> {
             "protected run accepts only reviewed block or audit modes with the hosted workflow-bootstrap profile",
         ));
     }
-    if plan.allow_hosted_egress && pin.cloud == Cloud::Azure && executables.uses_ubuntu26_layout() {
+    if plan.allow_hosted_egress && pin.cloud == Cloud::Azure && executables.supports_hosted_egress()
+    {
+        executables
+            .pin_hosted_acl_verifier()
+            .map_err(|error| DnsMediationError::new(error.code, error.message))?;
         crate::local_control::HostedEgress::capture(&executables).map_err(|()| {
             DnsMediationError::new(
                 "hosted_egress_unverified",
@@ -3782,6 +3784,7 @@ pub fn run_protected_service(config: &Path) -> Result<(), DnsMediationError> {
             )
         })?;
     }
+    let executables = Arc::new(executables);
     let result = run_verified_service(runtime, pin, plan, Arc::clone(&executables));
     if let Some(hosted) = executables.hosted_egress.get()
         && hosted.rollback_if_provisional(&executables).is_err()
@@ -3801,12 +3804,12 @@ fn run_verified_service(
     executables: Arc<TrustedExecutableSet>,
 ) -> Result<(), DnsMediationError> {
     if let Some(hosted) = executables.hosted_egress.get() {
-        hosted.install_guards(&executables).map_err(|()| {
-            DnsMediationError::new(
-                "hosted_egress_guard_unverified",
-                "could not verify the hosted service directories",
+        hosted
+            .install_guards(
+                &executables,
+                plan.assurance_status == AssuranceStatus::AuditObservationOnly,
             )
-        })?;
+            .map_err(|code| DnsMediationError::new(code, "could not verify hosted isolation"))?;
     }
     let hostname_policy = plan.runtime_hostname_policy.clone();
     let mut lockdown = SystemLockdownControl::new(Arc::clone(&executables));
@@ -3814,6 +3817,14 @@ fn run_verified_service(
         .verify_supported_host_at(StartupCheck::InitialHost)
         .map_err(startup_lockdown_error)?;
     let initial_local_control = verify_pre_activation_local_control(&executables, &mut lockdown)?;
+    if let Some(hosted) = executables.hosted_egress.get() {
+        hosted.test_relay(&executables).map_err(|()| {
+            DnsMediationError::new(
+                "hosted_challenge_failed",
+                "could not confirm the hosted listener policy",
+            )
+        })?;
+    }
 
     match (plan.assurance_status, plan.container_policy) {
         (AssuranceStatus::AuditObservationOnly, None) => {

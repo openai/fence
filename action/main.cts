@@ -76,7 +76,7 @@ function emitError(error: unknown, unit: string | undefined): void {
     return;
   }
   const message = error instanceof Error ? error.message : String(error);
-  log.error(`Fence setup failed: ${message}`);
+  log.error(log.PRIVATE_PROBE ? "Fence setup failed" : `Fence setup failed: ${message}`);
 }
 
 function run(
@@ -215,7 +215,7 @@ const OWNERSHIP_IDENTITY_DETAILS = new Set([
 ]);
 const HOSTED_OWNERSHIP_DETAILS = new Set([
   "hosted_absence_unverified", "hosted_pair_appeared", "hosted_pair_unverified", "hosted_pair_missing",
-  "hosted_service_changed", "hosted_directory_guard_unverified", "hosted_listener_missing",
+  "hosted_service_changed", "hosted_directory_guard_unverified", "hosted_filter_unverified", "hosted_listener_missing",
   "hosted_listener_duplicate", "hosted_listener_changed", "hosted_listener_timeout", "hosted_listener_late",
   "hosted_listener_unverified",
 ]);
@@ -438,7 +438,7 @@ function captureServiceDiagnostics(unit: string) {
 function emitServiceDiagnostics(unit: string, observation: string): void {
   const { status, journal } = captureServiceDiagnostics(unit);
   emitCapturedServiceDiagnostics(unit, status, journal);
-  log.info(observation);
+  if (!log.PRIVATE_PROBE) log.info(observation);
 }
 
 const FINGERPRINT_PHASES = new Set([
@@ -490,6 +490,12 @@ function reportedStartupFailure(output: string): { code: string; reason: string 
     case "unsupported_host_fingerprint":
       reason = "the runner did not meet the required host security checks";
       detail = fingerprintFromJournal(output);
+      break;
+    case "hosted_group_unverified":
+    case "hosted_filter_unavailable":
+    case "hosted_filter_unverified":
+    case "hosted_challenge_failed":
+      reason = "the hosted isolation check could not be verified";
       break;
     case "hosted_egress_guard_unverified":
       reason = "the hosted service directory guards could not be verified";
@@ -593,7 +599,7 @@ function emitCapturedServiceDiagnostics(
   const serviceStatus = !status.error && status.status === 0
     ? formatServiceProperties(parseServiceProperties(status.stdout))
     : "";
-  if (serviceStatus) log.info(`Fence service state for ${unit}: ${serviceStatus}`);
+  if (serviceStatus && !log.PRIVATE_PROBE) log.info(`Fence service state for ${unit}: ${serviceStatus}`);
   log.debugGroup("Fence debug: service diagnostics", [
     `service_status_exit=${status.status ?? "unavailable"}`,
     `journal_exit=${journal.status ?? "unavailable"}`,

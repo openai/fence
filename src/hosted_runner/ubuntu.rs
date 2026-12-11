@@ -25,6 +25,12 @@ static RELEASES: LazyLock<BTreeMap<&'static str, UbuntuLayout>> = LazyLock::new(
 });
 
 impl UbuntuRelease {
+    // New LTS releases can share a layout without sharing the service exception.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn supports_hosted_egress(self) -> bool {
+        matches!(self.version, "24.04" | "26.04")
+    }
+
     pub(crate) fn parse(contents: &[u8]) -> Option<Self> {
         if contents.len() > MAX_OS_RELEASE_BYTES {
             return None;
@@ -97,6 +103,15 @@ mod tests {
                 parsed.map(|r| r.version),
                 expected.map(|_| version.as_str())
             );
+        }
+    }
+
+    #[test]
+    fn hosted_egress_requires_a_reviewed_release_even_on_the_same_layout() {
+        for (version, supported) in [("24.04", true), ("26.04", true), ("28.04", false)] {
+            let contents = format!("ID=ubuntu\nVERSION_ID={version}\n");
+            let release = UbuntuRelease::parse(contents.as_bytes()).unwrap();
+            assert_eq!(release.supports_hosted_egress(), supported);
         }
     }
 

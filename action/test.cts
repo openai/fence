@@ -1694,7 +1694,7 @@ test("startup ownership reports only the first fixed hosted reason with a valid 
   const summary = "status=unavailable; attempts=1; unavailable=socket_ownership; bounds=none";
   const reasons = [
     "hosted_absence_unverified", "hosted_pair_appeared", "hosted_pair_unverified", "hosted_pair_missing",
-    "hosted_service_changed", "hosted_directory_guard_unverified", "hosted_listener_missing",
+    "hosted_service_changed", "hosted_directory_guard_unverified", "hosted_filter_unverified", "hosted_listener_missing",
     "hosted_listener_duplicate", "hosted_listener_changed", "hosted_listener_unverified",
   ];
   for (const reason of reasons) {

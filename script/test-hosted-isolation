@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""Disposable hosted prototype checks. Never print service, packet or process data."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import socket
+import subprocess
+import sys
+import time
+
+
+def require(condition):
+    if not condition:
+        raise ValueError
+
+
+def preflight(runner):
+    require(os.environ["GITHUB_REF"] == "refs/heads/prototype/hosted-isolation-v016" and os.environ["GITHUB_JOB"] == "stress")
+    release = platform.freedesktop_os_release()
+    require(runner in ("ubuntu-24.04", "ubuntu-26.04"))
+    require(release["ID"] == "ubuntu" and runner == "ubuntu-" + release["VERSION_ID"])
+    manifest = json.loads(Path("action/bundle-manifest.json").read_bytes())
+    require(manifest["source_commit"] == os.environ["GITHUB_SHA"])
+
+    states = []
+    for service in ("egress-outbound-proxy.service", "egress-dns-resolver.service"):
+        result = subprocess.run(
+            ["/usr/bin/systemctl", "show", "--no-pager", "--property=LoadState,ActiveState,SubState", "--", service],
+            capture_output=True, timeout=5, check=True,
+        )
+        require(not result.stderr)
+        states.append(sorted(result.stdout.splitlines()))
+    if all(state == [b"ActiveState=active", b"LoadState=loaded", b"SubState=running"] for state in states):
+        pair = "active"
+    elif all(state == [b"ActiveState=inactive", b"LoadState=not-found", b"SubState=dead"] for state in states):
+        pair = "absent"
+    else:
+        raise ValueError
+    print("pair=" + pair)
+    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+        print("pair=" + pair, file=output)
+
+
+def access(mode, routing):
+    audit = mode == "audit"
+    for provider in ("/usr/bin/sudo", "/usr/bin/sudo.ws"):
+        if provider.endswith(".ws") and not Path(provider).exists():
+            continue
+        probe = subprocess.run(
+            [provider, "--non-interactive", "--reset-timestamp", "/usr/bin/true"],
+            capture_output=True, timeout=5,
+        )
+        require(probe.returncode == (0 if audit else 1))
+    if audit and routing == "not_present":
+        return
+    require(routing == ("local_root_resident_mediator" if audit else "not_configured_standard_block"))
+    if not audit and not Path("/run/docker.sock").exists():
+        return
+    probe = subprocess.run(["docker", "ps", "--quiet"], capture_output=True, timeout=8)
+    require(probe.returncode >= 0 and (probe.returncode == 0) == audit)
+
+
+def localhost():
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        server.settimeout(3)
+        with socket.create_connection(server.getsockname(), timeout=3) as client:
+            with server.accept()[0] as peer:
+                client.sendall(b"x")
+                peer.settimeout(3)
+                require(peer.recv(1) == b"x")
+
+
+def verify(mode):
+    require(mode in ("block", "audit") and os.environ["PAIR"] in ("active", "absent"))
+    active = os.environ["PAIR"] == "active"
+    directory = Path("/run/fence/hosted-isolation")
+
+    def read(name):
+        evidence = json.loads((directory / name).read_bytes())
+        require(evidence["cloud"] in ("azure", "aws") and evidence["mode"] == mode)
+        require(not active or evidence["cloud"] == "azure")
+        require(evidence["hosted_egress_active"] is active)
+        return evidence
+
+    ready = read("ready.json")
+    dns = read("dns-report.json")
+    require(ready["allow_hosted_egress"] is True and ready["cloud"] == dns["cloud"])
+    require(dns["routing_status"] == "active")
+    require(dns["host_dns_routing"] == "direct_client_to_root_resident_mediator")
+    require(os.statvfs("action").f_flag & os.ST_RDONLY)
+    manifest = json.loads(Path("action/bundle-manifest.json").read_bytes())
+    require(manifest["source_commit"] == os.environ["GITHUB_SHA"])
+    require(hashlib.sha256(Path("action/bin/fence").read_bytes()).hexdigest() == manifest["artifact_sha256"])
+    print("bundle=verified")
+    access(mode, dns["docker_dns_routing"])
+    print("access=verified")
+    localhost()
+    print("localhost=verified")
+    subprocess.run(
+        ["curl", "--disable", "--noproxy", "*", "--head", "--silent", "--fail", "--max-time", "10", "https://github.com"],
+        capture_output=True, check=True, timeout=12,
+    )
+    before = read("report.json")
+    offset = len(before["findings"])
+    sequence = before["resident_health"]["verification_sequence"]
+    if mode == "block":
+        address, protocol, verdict = "192.0.2.1", "tcp", "rejected"
+        with socket.socket() as client:
+            client.settimeout(5)
+            require(client.connect_ex((address, 443)) != 0)
+    else:
+        address, protocol, verdict = "192.0.2.10", "udp", "would_block"
+        with socket.socket(type=socket.SOCK_DGRAM) as client:
+            client.sendto(b"audit", (address, 443))
+
+    deadline = time.monotonic() + 25
+    while time.monotonic() < deadline:
+        report = read("report.json")
+        health = report["resident_health"]
+        require(report["allow_hosted_egress"] is True and report["cloud"] == ready["cloud"])
+        require(report["protection_available"] is (mode == "block" and not active))
+        require(health["status"] == "healthy" and not report["critical_findings"])
+        require(report["network_verification_status"] == "verified")
+        if health["verification_sequence"] >= sequence + 2 and any(
+            (event.get("remote_address"), event.get("remote_port"), event.get("protocol"), event.get("classification"))
+            == (address, 443, protocol, verdict) for event in report["findings"][offset:]
+        ):
+            print("egress=" + verdict)
+            print("sample=azure_pair_verified" if active else "sample=absent_control")
+            return
+        time.sleep(1)
+    raise ValueError
+
+
+if __name__ == "__main__":
+    try:
+        require(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted")
+        require(platform.system() == "Linux" and platform.machine() == "x86_64" and os.geteuid() != 0)
+        _, operation, value = sys.argv
+        {"preflight": preflight, "verify": verify}[operation](value)
+    except Exception:
+        sys.exit("hosted_isolation_check=unverified")

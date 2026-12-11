@@ -5,6 +5,10 @@ const { MAX_STRUCTURED_REPORT_BYTES } = require("./lib.cts");
 const MAX_LOG_LINE_BYTES = 2048;
 const MAX_DEBUG_LINE_BYTES = 4096;
 const STRUCTURED_REPORT_PREFIX = "FENCE_REPORT_JSON=";
+// The disposable prototype measures a private service boundary. Keep validation
+// intact and omit the detailed network report and process diagnostics.
+const PRIVATE_PROBE = process.env.GITHUB_REF === "refs/heads/prototype/hosted-isolation-v016" &&
+  process.env.GITHUB_JOB === "stress";
 
 type LogEnvironment = Record<string, string | undefined>;
 type ColorName = "highlight" | "info" | "success" | "warning" | "error";
@@ -63,6 +67,7 @@ function colorize(value: string, color: ColorName, environment: LogEnvironment =
 }
 
 function debugEnabled(environment: LogEnvironment = process.env): boolean {
+  if (PRIVATE_PROBE) return false;
   return environment.RUNNER_DEBUG === "1" || environment.ACTIONS_STEP_DEBUG === "true";
 }
 
@@ -97,7 +102,7 @@ function structuredRecord(line: unknown): void {
     throw new Error("Fence structured report must contain canonical schema-version-1 JSON");
   }
 
-  process.stdout.write(`${line}\n`);
+  if (!PRIVATE_PROBE) process.stdout.write(`${line}\n`);
 }
 
 function success(message: string, environment: LogEnvironment = process.env): void {
@@ -202,6 +207,7 @@ function postEvidenceLine(report: any): string | undefined {
 }
 
 module.exports = {
+  PRIVATE_PROBE,
   HOSTED_EGRESS_WARNING: "Fence hosted egress compatibility is enabled with reduced assurance. When active, Fence trusts existing hosted networking services and cannot guarantee containment.",
   colorize,
   configLogDetails,

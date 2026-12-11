@@ -1,0 +1,98 @@
+name: Hosted isolation prototype
+
+on:
+  push:
+    branches: [prototype/hosted-isolation-v016]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      artifact: ${{ steps.bundle.outputs.artifact }}
+      manifest: ${{ steps.bundle.outputs.manifest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pin@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - run: script/validate-locks --ci
+      - run: script/prepare-rust
+      - run: script/bootstrap
+      - run: cargo test --frozen --lib hosted
+      - name: Build and validate disposable candidate
+        id: bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(python3 -I -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          export BUILD_VERSION="v$version"
+          export SOURCE_DATE_EPOCH="$(git show -s --format=%ct "$GITHUB_SHA")"
+          script/build --release --targets x86_64-unknown-linux-gnu --dist-dir "$RUNNER_TEMP/dist"
+          script/assemble-action-bundle \
+            --artifact "$RUNNER_TEMP/dist/fence_v${version}_linux-amd64" \
+            --version "$version" --source-commit "$GITHUB_SHA" --output-root "$RUNNER_TEMP/candidate"
+          script/validate-action-bundle --root "$RUNNER_TEMP/candidate"
+          echo "manifest=$(sha256sum "$RUNNER_TEMP/candidate/action/bundle-manifest.json" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "artifact=prototype-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # pin@v7.0.2
+        with:
+          name: ${{ steps.bundle.outputs.artifact }}
+          path: |
+            ${{ runner.temp }}/candidate/action/bin/fence
+            ${{ runner.temp }}/candidate/action/bundle-manifest.json
+          if-no-files-found: error
+          retention-days: 1
+
+  stress:
+    name: ${{ matrix.runner }} ${{ matrix.mode }} sample ${{ matrix.sample }}
+    needs: build
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 6
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-26.04]
+        mode: [block, audit]
+        sample: [1, 2, 3, 4, 5, 6]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pin@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # pin@8.0.2
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: action
+      - name: Check source, bundle and hosted services
+        id: preflight
+        env:
+          MANIFEST_SHA256: ${{ needs.build.outputs.manifest }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(sha256sum action/bundle-manifest.json | cut -d' ' -f1)" = "$MANIFEST_SHA256"
+          script/validate-action-bundle
+          /usr/bin/python3 -I -B script/test-hosted-isolation preflight "${{ matrix.runner }}"
+      - name: Establish private service baseline
+        if: steps.preflight.outputs.pair == 'active'
+        run: sudo -n /usr/bin/python3 -I -B script/test-hosted-relay prepare
+      - name: Activate candidate
+        uses: ./
+        with:
+          invocation_id: hosted-isolation
+          allow_hosted_egress: true
+          mode: ${{ matrix.mode }}
+      - name: Check service isolation
+        if: steps.preflight.outputs.pair == 'active'
+        run: /usr/bin/python3 -I -B script/test-hosted-relay "${{ matrix.mode }}"
+      - name: Check direct DNS policy
+        run: /usr/bin/python3 -I -S -B script/test-cloud-dns --policy hosted-isolation "${{ matrix.mode }}"
+      - name: Verify controls and fresh resident evidence
+        env:
+          PAIR: ${{ steps.preflight.outputs.pair }}
+        run: /usr/bin/python3 -I -B script/test-hosted-isolation verify "${{ matrix.mode }}"

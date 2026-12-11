@@ -1,4 +1,5 @@
-//! Anchor an existing directory entry without changing permissions or hiding a subtree.
+//! Make the service directory read-only at its verified host path. A bind does
+//! not revoke descriptors opened before setup or establish code provenance.
 use super::{Identity, TrustedExecutable, TrustedExecutableSet, fixed_command, read_bounded};
 use std::fs::{self, File, OpenOptions};
 use std::os::fd::AsRawFd;
@@ -13,7 +14,14 @@ pub(in crate::local_control) struct Guard {
     original: File,
     expected: Directory,
     original_mount: u64,
-    owned: Option<(File, u64)>,
+    owned: Option<Mount>,
+}
+
+struct Mount {
+    file: File,
+    id: u64,
+    parent_flags: String,
+    read_only: bool,
 }
 
 impl Guard {
@@ -48,7 +56,8 @@ impl Guard {
             ),
             owned: None,
         };
-        guard.visible(false)?;
+        let baseline = guard.visible(false)?;
+        let options = remount_options(&baseline.parent_flags)?;
         // Neither operand is resolved through the shared directory by the helper.
         let anchor = format!(
             "/proc/{}/fd/{}",
@@ -60,18 +69,32 @@ impl Guard {
             TrustedExecutable::Mount,
             &["--no-canonicalize", "--bind", "--", &anchor, &anchor],
         );
-        guard.owned = Some(guard.visible(true)?);
+        let bound = guard.visible(true)?;
+        let target = format!("/proc/{}/fd/{}", std::process::id(), bound.file.as_raw_fd());
+        let unchanged =
+            bound.parent_flags == baseline.parent_flags && bound.read_only == baseline.read_only;
+        guard.owned = Some(bound);
         if !outcome.is_ok_and(|out| out.status.success() && out.stderr.is_empty())
+            || !unchanged
+            // Remount only the new, pinned bind. The original descriptor
+            // still points at the underlying mount and must never be the target.
+            || (!baseline.read_only
+                && !fixed_command(
+                    tools,
+                    TrustedExecutable::Mount,
+                    &["--no-canonicalize", "--internal-only", "-o", &options, "--", &anchor, &target],
+                ).is_ok_and(|out| out.status.success() && out.stderr.is_empty()))
             || !guard.verify()
         {
-            // A failed helper can leave a completed bind. Roll back only a proven mount.
-            let _ = guard.rollback(tools);
+            // Either helper can fail after changing the mount. The exact
+            // original flags are acceptable only during this unwind.
+            let _ = guard.unmount(tools, false);
             return Err(());
         }
         Ok(guard)
     }
 
-    fn visible(&self, mounted: bool) -> Result<(File, u64), ()> {
+    fn visible(&self, mounted: bool) -> Result<Mount, ()> {
         let host = fs::metadata("/proc/1/ns/mnt").map_err(|_| ())?;
         let current = fs::metadata("/proc/self/ns/mnt").map_err(|_| ())?;
         if (host.dev(), host.ino()) != (current.dev(), current.ino()) {
@@ -98,20 +121,33 @@ impl Guard {
             }
         }
         let info = read_bounded(Path::new("/proc/self/mountinfo"), 1024 * 1024).map_err(|_| ())?;
-        check_mounts(
+        let (flags, read_only) = check_mounts(
             std::str::from_utf8(&info).map_err(|_| ())?,
             &self.path,
             self.original_mount,
             id,
         )?;
-        Ok((visible, id))
+        Ok(Mount {
+            file: visible,
+            id,
+            parent_flags: flags.to_owned(),
+            read_only,
+        })
     }
 
     pub(in crate::local_control) fn verify(&self) -> bool {
-        self.owned.as_ref().is_some_and(|(held, id)| {
-            mount_id(held) == Ok(*id)
-                && directory(held) == Ok(self.expected)
-                && self.visible(true).is_ok_and(|(_, current)| current == *id)
+        self.matches(true)
+    }
+
+    fn matches(&self, require_read_only: bool) -> bool {
+        self.owned.as_ref().is_some_and(|held| {
+            mount_id(&held.file) == Ok(held.id)
+                && directory(&held.file) == Ok(self.expected)
+                && self.visible(true).is_ok_and(|current| {
+                    current.id == held.id
+                        && current.parent_flags == held.parent_flags
+                        && (current.read_only || !require_read_only)
+                })
         })
     }
 
@@ -119,7 +155,11 @@ impl Guard {
         &mut self,
         tools: &TrustedExecutableSet,
     ) -> Result<(), ()> {
-        if !self.verify() {
+        self.unmount(tools, true)
+    }
+
+    fn unmount(&mut self, tools: &TrustedExecutableSet, require_read_only: bool) -> Result<(), ()> {
+        if !self.matches(require_read_only) {
             return Err(());
         }
         // A normal unmount requires releasing the visible pin. Never detach or force it.
@@ -160,7 +200,33 @@ fn mount_id(file: &File) -> Result<u64, ()> {
     (id != 0 && ids.next().is_none()).then_some(id).ok_or(())
 }
 
-fn check_mounts(info: &str, path: &str, original: u64, visible: u64) -> Result<(), ()> {
+// A bind remount may clear omitted restrictions. Forward only reviewed VFS
+// flags, never arbitrary fields from mountinfo or filesystem-specific options.
+fn remount_options(flags: &str) -> Result<String, ()> {
+    let mut parts = flags.split(',');
+    if !matches!(parts.next(), Some("rw" | "ro")) {
+        return Err(());
+    }
+    let mut options = String::from("remount,bind,ro");
+    for part in parts {
+        if !matches!(
+            part,
+            "nosuid" | "nodev" | "noexec" | "noatime" | "nodiratime" | "relatime" | "nosymfollow"
+        ) {
+            return Err(());
+        }
+        options.push(',');
+        options.push_str(part);
+    }
+    Ok(options)
+}
+
+fn check_mounts<'a>(
+    info: &'a str,
+    path: &str,
+    original: u64,
+    visible: u64,
+) -> Result<(&'a str, bool), ()> {
     let mut parent = None;
     let mut bind = None;
     for line in info.lines() {
@@ -207,10 +273,36 @@ fn check_mounts(info: &str, path: &str, original: u64, visible: u64) -> Result<(
             return Err(());
         }
     }
-    if parent.is_none() || (visible != original && bind != parent) {
+    let (device, root, flags) = parent.ok_or(())?;
+    // Another bind of the same tree (including an ancestor or descendant)
+    // would leave a second path outside the guard. The source mount need
+    // not be the first record, so check aliases after resolving its root.
+    for line in info.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        let id = fields.next().ok_or(())?.parse::<u64>().map_err(|_| ())?;
+        if id != original && id != visible && fields.nth(1) == Some(device) {
+            let other = Path::new(fields.next().ok_or(())?);
+            if root.starts_with(other) || other.starts_with(&root) {
+                return Err(());
+            }
+        }
+    }
+    let bound_flags = if visible == original {
+        flags
+    } else {
+        let (bound_device, bound_root, bound_flags) = bind.ok_or(())?;
+        if bound_device != device || bound_root != root {
+            return Err(());
+        }
+        bound_flags
+    };
+    let read_only = bound_flags.split(',').next() == Some("ro");
+    if bound_flags != flags
+        && !(read_only && flags.strip_prefix("rw") == bound_flags.strip_prefix("ro"))
+    {
         return Err(());
     }
-    Ok(())
+    Ok((flags, read_only))
 }
 
 #[cfg(test)]
@@ -218,10 +310,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn remount_keeps_restrictions_and_refuses_unknown_options() {
+        assert_eq!(
+            remount_options("rw,nosuid,nodev,noexec,relatime,nosymfollow").unwrap(),
+            "remount,bind,ro,nosuid,nodev,noexec,relatime,nosymfollow"
+        );
+        for flags in [
+            "",
+            "ro,rw",
+            "rw,",
+            "rw,noexec,exec",
+            "rw,move",
+            "rw,unknown",
+        ] {
+            assert!(remount_options(flags).is_err());
+        }
+    }
+
+    #[test]
+    fn only_the_read_only_transition_can_change_the_bind_flags() {
+        let parent = "7 1 8:1 / / rw,nosuid,nodev,noexec,relatime - ext4 example rw\n";
+        let bind =
+            "8 7 8:1 /opt/example /opt/example ro,nosuid,nodev,noexec,relatime - ext4 example rw\n";
+        let verify = |line: &str| {
+            check_mounts(&format!("{parent}{line}"), "/opt/example", 7, 8).map(|(_, ro)| ro)
+        };
+        assert_eq!(verify(bind), Ok(true));
+        // The intermediate writable bind is identifiable for rollback only.
+        assert_eq!(verify(&bind.replace("ro,", "rw,")), Ok(false));
+        for flag in ["nosuid,", "nodev,", "noexec,", ",relatime"] {
+            assert!(verify(&bind.replace(flag, "")).is_err());
+        }
+        assert!(verify(&bind.replace("ro,", "ro,rw,")).is_err());
+    }
+
+    #[test]
+    fn reject_overlapping_aliases_before_setup_and_while_guarded() {
+        let parent = "7 1 8:1 / / rw - ext4 example rw\n";
+        let bind = "8 7 8:1 /opt/example /opt/example ro - ext4 example rw\n";
+        for root in ["/", "/opt", "/opt/example", "/opt/example/files"] {
+            let alias = format!("9 7 8:1 {root} /elsewhere rw - ext4 example rw\n");
+            assert!(check_mounts(&format!("{alias}{parent}"), "/opt/example", 7, 7).is_err());
+            assert!(check_mounts(&format!("{parent}{bind}{alias}"), "/opt/example", 7, 8).is_err());
+        }
+    }
+
+    #[test]
     fn require_one_exact_bind_without_nested_mounts_or_changed_permissions() {
         let parent = "7 1 8:1 / / rw,nodev - ext4 example rw\n";
         let bind = "8 7 8:1 /opt/example /opt/example rw,nodev - ext4 example rw\n";
-        let verify = |info: &str, id| check_mounts(info, "/opt/example", 7, id);
+        let verify = |info: &str, id| check_mounts(info, "/opt/example", 7, id).map(|(_, ro)| ro);
         let mounted = format!("{parent}{bind}");
         assert!(verify(parent, 7).is_ok());
         assert!(verify(&mounted, 8).is_ok());

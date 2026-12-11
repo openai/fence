@@ -16,7 +16,9 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 mod guard;
+mod relay;
 pub(super) use guard::Guard;
+pub(super) use relay::Relay;
 
 const UNITS: [&str; 2] = [
     "egress-outbound-proxy.service",
@@ -73,7 +75,7 @@ impl HostedPair {
         tools: &TrustedExecutableSet,
         deadline: Option<Instant>,
     ) -> Result<Option<Self>, ()> {
-        if !tools.uses_ubuntu26_layout() {
+        if !tools.supports_hosted_egress() {
             return Err(());
         }
         let [proxy, resolver] = UNITS.map(|name| {
@@ -253,7 +255,7 @@ impl Unit<'_> {
     fn pin(&self, tools: &TrustedExecutableSet, deadline: Option<Instant>) -> Result<Service, ()> {
         let root = Path::new("/proc").join(self.pid.to_string());
         let observe = || {
-            observe_process(&root, true, self.pid)
+            observe_process(&root, tools.uses_ubuntu26_layout(), self.pid)
                 .map(|p| p.0)
                 .map_err(|_| ())
         };
@@ -344,8 +346,11 @@ fn chain(
 // Only this one ancestor can require an anchor. Never extend the exception
 // to a unit, a leaf, or a directory below the mount.
 fn guard_path(path: &Path, chain: &[Identity], runner: u32) -> Result<Option<PathBuf>, ()> {
-    let parent = chain.get(1).ok_or(())?;
-    if parent.mode & 0o002 == 0 {
+    chain.get(1).ok_or(())?;
+    if chain
+        .iter()
+        .all(|item| item.uid == 0 && item.mode & 0o022 == 0)
+    {
         return Ok(None);
     }
     let child = chain.get(2).ok_or(())?;
@@ -673,7 +678,16 @@ mod tests {
         chain[2].file = Some((0, 0, 0));
         assert!(guard_path(path, &chain, runner.0).is_err());
         chain[1].mode = 0o755;
+        assert!(guard_path(path, &chain, runner.0).is_err());
+        chain[2].file = None;
+        assert_eq!(
+            guard_path(path, &chain, runner.0).unwrap().as_deref(),
+            Some(Path::new("/opt/example"))
+        );
+        chain[2].uid = 0;
         assert_eq!(guard_path(path, &chain, runner.0), Ok(None));
+        chain.push(dir(runner.0, 0o755));
+        assert!(guard_path(path, &chain, runner.0).is_err());
     }
 
     #[test]

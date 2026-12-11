@@ -159,7 +159,7 @@ function validatePostEvidence(evidence: any, source: EvidenceSource, validate: (
 
 function emitError(error: unknown): void {
   const message = error instanceof Error ? error.message : String(error);
-  log.error(`Fence post-job evidence failed: ${message}`);
+  log.error(log.PRIVATE_PROBE ? "Fence post-job evidence failed" : `Fence post-job evidence failed: ${message}`);
 }
 
 function validateResidentService(unit: string, expectedPid: unknown): void {
@@ -441,11 +441,11 @@ function publishPostEvidence(report: any, dnsEvidence: any, paths: PostEvidenceP
     `resident_last_verified_unix_milliseconds=${report.resident_health?.last_successful_verification_unix_milliseconds ?? "not_available"}`,
     ...findingAttributionDebugLines(report),
   ]);
-  for (const line of networkReport.lines) {
-    log.info(line);
+  if (!log.PRIVATE_PROBE) {
+    for (const line of networkReport.lines) log.info(line);
   }
   log.structuredRecord(networkReport.record);
-  if (process.env.GITHUB_STEP_SUMMARY) {
+  if (process.env.GITHUB_STEP_SUMMARY && !log.PRIVATE_PROBE) {
     writeJobSummary(process.env.GITHUB_STEP_SUMMARY, report, dnsEvidence);
   }
   if (report.allow_hosted_egress) {
@@ -474,7 +474,7 @@ function publishPostEvidence(report: any, dnsEvidence: any, paths: PostEvidenceP
   }
   rejectCriticalFindings(report.critical_findings);
   const evidenceLine = log.postEvidenceLine(report);
-  if (evidenceLine) {
+  if (evidenceLine && !log.PRIVATE_PROBE) {
     log.info(evidenceLine);
   }
   log.success("✅ Fence evidence verified");
