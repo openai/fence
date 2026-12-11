@@ -10,10 +10,12 @@ use std::time::{Duration, Instant};
 
 const TABLE: &str = "fence_hosted";
 const CHAIN: &str = "type filter hook input priority -10; policy accept;";
+const OUTPUT: &str = "type filter hook output priority -10; policy accept;";
+const HANDLE_COUNT: usize = 12;
 
 pub(in crate::local_control) struct Relay {
     groups: [File; 2],
-    handles: [u64; 9],
+    handles: [u64; HANDLE_COUNT],
     chain: String,
     audit: bool,
 }
@@ -47,13 +49,11 @@ fn nft(
 
 // A UDP packet must never count toward a TCP listener challenge.
 fn tcp_rule(unit: &str) -> String {
-    format!(
-        "iifname \"lo\" meta l4proto tcp socket cgroupv2 level 2 \"system.slice/{unit}\" counter"
-    )
+    format!("meta l4proto tcp socket cgroupv2 level 2 \"system.slice/{unit}\" counter")
 }
 
 fn rule(unit: &str) -> String {
-    format!("iifname \"lo\" socket cgroupv2 level 2 \"system.slice/{unit}\" counter")
+    format!("socket cgroupv2 level 2 \"system.slice/{unit}\" counter")
 }
 
 // Failed socket lookups skip the current rule. Require a positive match
@@ -68,15 +68,17 @@ fn other_groups() -> String {
 
 const OPEN: &str = "iifname \"lo\" tcp flags & syn == syn counter";
 const DATAGRAM: &str = "iifname \"lo\" meta l4proto udp counter";
-type Listing = ([u64; 9], [(u64, u64); 4]);
+type Listing = ([u64; HANDLE_COUNT], [(u64, u64); 4]);
 
 fn render(audit: bool, chain: &str) -> String {
     let verdict = if audit { "" } else { " drop" };
     let [tcp_proxy, tcp_dns] = UNITS.map(tcp_rule);
     let [proxy, dns] = UNITS.map(rule);
     let others = other_groups();
+    // Independently filter service-originated packets, including replies
+    // and existing flows, before the main policy can accept a destination.
     format!(
-        "create table inet {TABLE}\nadd chain inet {TABLE} {chain} {{ {CHAIN} }}\nadd rule inet {TABLE} {chain} {tcp_proxy}{verdict}\nadd rule inet {TABLE} {chain} {tcp_dns}{verdict}\nadd rule inet {TABLE} {chain} {proxy}{verdict}\nadd rule inet {TABLE} {chain} {dns}{verdict}\nadd rule inet {TABLE} {chain} {others}\nadd rule inet {TABLE} {chain} {OPEN}{verdict}\nadd rule inet {TABLE} {chain} {DATAGRAM}{verdict}\n"
+        "create table inet {TABLE}\nadd chain inet {TABLE} {chain} {{ {CHAIN} }}\nadd rule inet {TABLE} {chain} {tcp_proxy}{verdict}\nadd rule inet {TABLE} {chain} {tcp_dns}{verdict}\nadd rule inet {TABLE} {chain} {proxy}{verdict}\nadd rule inet {TABLE} {chain} {dns}{verdict}\nadd rule inet {TABLE} {chain} {others}\nadd rule inet {TABLE} {chain} {OPEN}{verdict}\nadd rule inet {TABLE} {chain} {DATAGRAM}{verdict}\nadd chain inet {TABLE} {chain}_out {{ {OUTPUT} }}\nadd rule inet {TABLE} {chain}_out {proxy}{verdict}\nadd rule inet {TABLE} {chain}_out {dns}{verdict}\n"
     )
 }
 
@@ -84,7 +86,7 @@ fn render(audit: bool, chain: &str) -> String {
 // the complete numeric-priority listing, allowing only live counter changes.
 fn parse(text: &str, audit: bool, chain: &str) -> Result<Listing, ()> {
     let mut rows = text.lines().map(str::trim).filter(|s| !s.is_empty());
-    let mut handles = [0; 9];
+    let mut handles = [0; HANDLE_COUNT];
     let mut packets = [(0, 0); 4];
     let mut owned = |line: &str, index: usize, expected: &str| {
         let (body, id) = line.rsplit_once("# handle ").ok_or(())?;
@@ -92,7 +94,7 @@ fn parse(text: &str, audit: bool, chain: &str) -> Result<Listing, ()> {
         if handles[index] == 0 {
             return Err(());
         }
-        if index < 2 || index == 6 {
+        if matches!(index, 0 | 1 | 6 | 9) {
             return (body.trim_end() == expected).then_some(()).ok_or(());
         }
         let suffix = body.strip_prefix(expected).ok_or(())?;
@@ -131,6 +133,16 @@ fn parse(text: &str, audit: bool, chain: &str) -> Result<Listing, ()> {
     let normalized = syn.replace("tcp flags syn / syn ", "tcp flags & syn == syn ");
     owned(&normalized, 7, OPEN)?;
     owned(rows.next().ok_or(())?, 8, DATAGRAM)?;
+    if rows.next() != Some("}") {
+        return Err(());
+    }
+    owned(rows.next().ok_or(())?, 9, &format!("chain {chain}_out {{"))?;
+    if rows.next() != Some(OUTPUT) {
+        return Err(());
+    }
+    for (i, body) in UNITS.map(rule).iter().enumerate() {
+        owned(rows.next().ok_or(())?, i + 10, body)?;
+    }
     if !rows.eq(["}", "}"]) {
         return Err(());
     }
@@ -290,13 +302,13 @@ mod tests {
             let [ta, tb] = UNITS.map(tcp_rule);
             let [a, b] = UNITS.map(rule);
             let text = format!(
-                "table inet {TABLE} {{ # handle 4\nchain isolated {{ # handle 1\n{CHAIN}\n{ta} packets 1 bytes 60{verdict} # handle 8\n{tb} packets 0 bytes 0{verdict} # handle 9\n{a} packets 3 bytes 84{verdict} # handle 2\n{b} packets 13 bytes 780{verdict} # handle 3\n{} # handle 5\n{OPEN} packets 0 bytes 0{verdict} # handle 6\n{DATAGRAM} packets 0 bytes 0{verdict} # handle 7\n}}\n}}",
+                "table inet {TABLE} {{ # handle 4\nchain isolated {{ # handle 1\n{CHAIN}\n{ta} packets 1 bytes 60{verdict} # handle 8\n{tb} packets 0 bytes 0{verdict} # handle 9\n{a} packets 3 bytes 84{verdict} # handle 2\n{b} packets 13 bytes 780{verdict} # handle 3\n{} # handle 5\n{OPEN} packets 0 bytes 0{verdict} # handle 6\n{DATAGRAM} packets 0 bytes 0{verdict} # handle 7\n}}\nchain isolated_out {{ # handle 10\n{OUTPUT}\n{a} packets 2 bytes 120{verdict} # handle 11\n{b} packets 1 bytes 60{verdict} # handle 12\n}}\n}}",
                 other_groups()
             );
             assert_eq!(
                 parse(&text, audit, chain),
                 Ok((
-                    [4, 1, 8, 9, 2, 3, 5, 6, 7],
+                    [4, 1, 8, 9, 2, 3, 5, 6, 7, 10, 11, 12],
                     [(1, 60), (0, 0), (3, 84), (13, 780)]
                 ))
             );
@@ -312,6 +324,10 @@ mod tests {
                 text.replace("level 2", "level 1"),
                 text.replace(&a, &b),
                 text.replace("input", "output"),
+                text.replace(OUTPUT, CHAIN),
+                text.replace("isolated_out", "other"),
+                text.replace(&format!("{b} packets 1 bytes 60{verdict} # handle 12"), ""),
+                text.replace("packets 2 bytes 120", "packets 2 bytes 120 accept"),
                 text.replace("packets 3", "packets -1"),
                 text.replace("lo\"", "lo*\""),
                 format!("{text}\naccept"),

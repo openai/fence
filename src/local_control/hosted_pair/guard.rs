@@ -1,8 +1,14 @@
-//! Make the service directory read-only at its verified host path. A bind does
-//! not revoke descriptors opened before setup or establish code provenance.
-use super::{Identity, TrustedExecutable, TrustedExecutableSet, fixed_command, read_bounded};
-use std::collections::BTreeMap;
+//! Protect the verified startup paths and check for references to the original tree.
+use super::{
+    Identity, TrustedExecutable, TrustedExecutableSet, fixed_command, read_bounded, same_object,
+};
+use crate::local_control::{
+    AcquisitionError, MAX_FILE_DESCRIPTORS_PER_PROCESS, MAX_PROCESSES, MAX_TOTAL_FILE_DESCRIPTORS,
+    ProcessScan, acquisition_io, numeric_process_entries,
+};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
+use std::io::ErrorKind;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -198,6 +204,142 @@ impl Guard {
 type StartupTree = BTreeMap<PathBuf, Identity>;
 const MAX_ENTRIES: usize = 256;
 
+// A read-only bind does not revoke an older handle. Inspect the original
+// objects by identity, including directories and read-only descriptors that
+// could be reopened. This is a startup check on a trusted, fresh runner. A
+// snapshot cannot defend against malicious code already running at launch.
+type Objects = BTreeSet<(u64, u64)>;
+
+pub(super) fn check_prior_references(guards: &[Guard], runner: u32) -> Result<(), ()> {
+    let objects: Objects = guards
+        .iter()
+        .flat_map(|guard| guard.startup.values().map(|id| (id.device, id.inode)))
+        .collect();
+    if objects.is_empty() || runner == 0 {
+        return Err(());
+    }
+    let end = Instant::now() + Duration::from_secs(2);
+    let mut scan = ProcessScan::default();
+    let processes = numeric_process_entries(Path::new("/proc"), &mut scan).ok_or(())?;
+    if !scan.bounds_exceeded.is_empty() || !scan.unavailable_inputs.is_empty() {
+        return Err(());
+    }
+    let mut remaining = MAX_PROCESSES;
+    // Threads can have independent working directories and descriptor tables.
+    // Allow repeated views of the same table within one bounded scan.
+    let mut descriptors = MAX_TOTAL_FILE_DESCRIPTORS * 8;
+    for (_, process) in processes {
+        let tasks = match fs::read_dir(process.join("task")) {
+            Ok(tasks) => tasks,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(_) => return Err(()),
+        };
+        let mut mapped = false;
+        for entry in tasks {
+            remaining = remaining.checked_sub(1).ok_or(())?;
+            if Instant::now() >= end {
+                return Err(());
+            }
+            let task = entry.map_err(|_| ())?.path();
+            let Ok(pin) = pin(&task) else {
+                if !matches!(task.try_exists(), Ok(false)) {
+                    return Err(());
+                }
+                continue;
+            };
+            let root = PathBuf::from(format!("/proc/self/fd/{}", pin.as_raw_fd()));
+            match check_task(&root, runner, &objects, &mut mapped, &mut descriptors) {
+                Ok(()) => (),
+                Err(AcquisitionError::Missing) if matches!(task.try_exists(), Ok(false)) => (),
+                Err(_) => return Err(()),
+            }
+        }
+    }
+    (Instant::now() < end).then_some(()).ok_or(())
+}
+
+fn check_task(
+    root: &Path,
+    runner: u32,
+    objects: &Objects,
+    mapped: &mut bool,
+    descriptors: &mut usize,
+) -> Result<(), AcquisitionError> {
+    use AcquisitionError::{Malformed, TooLarge, Unavailable};
+    let status = read_bounded(&root.join("status"), 16384)?;
+    let mut rows = status
+        .split(|b| *b == b'\n')
+        .filter_map(|line| line.strip_prefix(b"Uid:"));
+    let ids = std::str::from_utf8(rows.next().ok_or(Malformed)?)
+        .map_err(|_| Malformed)?
+        .split_ascii_whitespace()
+        .map(str::parse::<u32>)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| Malformed)?;
+    if ids.len() != 4 || rows.next().is_some() {
+        return Err(Malformed);
+    }
+    if ids.iter().all(|id| *id == 0) {
+        return Ok(());
+    }
+    if ids.contains(&runner)
+        && (!same_object(&root.join("ns/mnt"), Path::new("/proc/self/ns/mnt"))
+            .map_err(|_| Unavailable)?
+            || !same_object(&root.join("root"), Path::new("/")).map_err(|_| Unavailable)?)
+    {
+        return Err(Unavailable);
+    }
+    for name in ["root", "cwd"] {
+        let m = fs::metadata(root.join(name)).map_err(acquisition_io)?;
+        if objects.contains(&(m.dev(), m.ino())) {
+            return Err(Unavailable);
+        }
+    }
+    for (index, entry) in fs::read_dir(root.join("fd"))
+        .map_err(acquisition_io)?
+        .enumerate()
+    {
+        if index >= MAX_FILE_DESCRIPTORS_PER_PROCESS {
+            return Err(TooLarge);
+        }
+        *descriptors = descriptors.checked_sub(1).ok_or(TooLarge)?;
+        match fs::metadata(entry.map_err(acquisition_io)?.path()) {
+            Ok(m) if !objects.contains(&(m.dev(), m.ino())) => (),
+            Err(e) if e.kind() == ErrorKind::NotFound => (),
+            _ => return Err(Unavailable),
+        }
+    }
+    // Threads share memory. A mapping can survive closing its descriptor.
+    if !*mapped {
+        let maps = read_bounded(&root.join("maps"), 4 * 1024 * 1024)?;
+        check_maps(&maps, objects).map_err(|_| Malformed)?;
+        *mapped = true;
+    }
+    Ok(())
+}
+
+fn check_maps(maps: &[u8], objects: &Objects) -> Result<(), ()> {
+    for line in maps.strip_suffix(b"\n").ok_or(())?.split(|b| *b == b'\n') {
+        let mut fields = line
+            .split(u8::is_ascii_whitespace)
+            .filter(|field| !field.is_empty());
+        let dev = std::str::from_utf8(fields.nth(3).ok_or(())?).map_err(|_| ())?;
+        let (major, minor) = dev.split_once(':').ok_or(())?;
+        let device = libc::makedev(
+            u32::from_str_radix(major, 16).map_err(|_| ())?,
+            u32::from_str_radix(minor, 16).map_err(|_| ())?,
+        );
+        let inode = std::str::from_utf8(fields.next().ok_or(())?)
+            .map_err(|_| ())?
+            .parse::<u64>()
+            .map_err(|_| ())?;
+        if objects.contains(&(device, inode)) {
+            return Err(());
+        }
+    }
+    Ok(())
+}
+
 fn startup_tree(root: &File, path: &Path) -> Result<StartupTree, ()> {
     fn visit(file: &File, path: &Path, mount: u64, tree: &mut StartupTree) -> Result<(), ()> {
         if tree.len() >= MAX_ENTRIES
@@ -376,6 +518,60 @@ fn check_mounts<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reject_mappings_of_guarded_objects_even_without_a_live_descriptor() {
+        let objects = Objects::from([(libc::makedev(8, 513), 13)]);
+        let check = |line: &[u8]| check_maps(line, &objects);
+        assert!(check(b"0-1 rw-s 0 08:201 13\n").is_err());
+        assert!(check(b"0-1 r--p 0 08:201 13 /other\n").is_err());
+        assert!(check(b"0-1 rw-s 0 08:202 13\n0-1 r--p 0 08:201 14 /\xff\n").is_ok());
+        for row in [
+            "",
+            "0-1 r--p 0 08:201 14",
+            "0-1 r--p 0 08:201\n",
+            "0-1 r--p 0 ? 13\n",
+        ] {
+            assert!(check(row.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn reject_original_startup_references_by_identity_including_directory_handles() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!("fence-startup-ref-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let file = root.join("startup");
+        let dir = root.join("tree");
+        let fd = root.join("fd");
+        fs::create_dir(&fd).unwrap();
+        fs::create_dir(&dir).unwrap();
+        fs::write(&file, b"data").unwrap();
+        fs::write(root.join("status"), b"Uid:\t1\t1\t1\t1\n").unwrap();
+        fs::write(root.join("maps"), b"0-1 r--p 0 00:00 0\n").unwrap();
+        symlink("/", root.join("root")).unwrap();
+        symlink("/", root.join("cwd")).unwrap();
+        let objects = Objects::from([&file, &dir].map(|path| {
+            let m = fs::metadata(path).unwrap();
+            (m.dev(), m.ino())
+        }));
+        let check = |runner, mut limit| check_task(&root, runner, &objects, &mut false, &mut limit);
+        assert!(check(2, 1).is_ok());
+        assert!(check(1, 1).is_err()); // runner namespace unknown
+        for path in [&file, &dir] {
+            symlink(path, fd.join("1")).unwrap();
+            assert!(check(2, 1).is_err());
+            fs::remove_file(fd.join("1")).unwrap();
+        }
+        symlink("/", fd.join("1")).unwrap();
+        assert!(check(2, 1).is_ok());
+        assert!(check(2, 0).is_err());
+        fs::remove_file(root.join("cwd")).unwrap();
+        symlink(&dir, root.join("cwd")).unwrap();
+        assert!(check(2, 1).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn startup_tree_refuses_aliases_and_rechecks_all_siblings() {

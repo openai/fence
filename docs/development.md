@@ -18,7 +18,7 @@ script/lint
 script/build
 ```
 
-The hosted service checks in `src/local_control/hosted_pair.rs`, its `guard.rs` and `relay.rs` modules and `src/local_control/hosted_udp.rs` require a live system manager, privileged socket and firewall queries, and host mount privileges. Like `src/local_control.rs`, these files are excluded from the percentage gate in `script/test`. Their unit tests still run. The rollback jobs exercise existing and late listeners in a private network namespace. Verify the opt-in separately on fresh Azure Ubuntu 24.04 and 26.04 runners in block and audit. Check for `hosted_egress_active=true` and successful resident checks in each job. An inactive pair only exercises the ordinary path.
+The hosted service checks in `src/local_control/hosted_pair.rs`, its `guard.rs` and `relay.rs` modules and `src/local_control/hosted_udp.rs` require a live system manager, privileged socket and firewall queries, and host mount privileges. Like `src/local_control.rs`, these files are excluded from the percentage gate in `script/test`. Their unit tests still run. The rollback jobs exercise existing and late listeners in a private network namespace. Test the default Action with no inputs and with only `mode: audit` on fresh Azure Ubuntu 24.04 and 26.04 runners. Check for `hosted_egress_active=true` and successful resident checks in each job. An inactive pair only exercises the ordinary path.
 
 ## Update Dependencies
 

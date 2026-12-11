@@ -45,13 +45,13 @@ The local DNS listener can answer the runner's own short name with loopback so a
 
 ## Hosted Networking
 
-`allow_hosted_egress` is off by default. On Azure Ubuntu 24.04 and 26.04, it allows an existing hosted proxy and resolver to stay active together. Fence never starts, stops or reconfigures these services. Block still enforces the same firewall, sudo and container policy. Audit still observes traffic.
+On verified Azure Ubuntu 24.04 and 26.04 hosts, Fence checks for both hosted services automatically. Both must be absent or both must pass verification. Fence never starts, stops or reconfigures them.
 
 Fence verifies each service's unit, direct command and view of the host filesystem. Any required environment file and explicit file arguments must stay inside the protected service directory. It mounts the service directories read-only and checks as the job user that every file and directory denies writes. Ambiguous startup settings, links to other files and unexpected changes fail verification. Fence leaves the original file contents and permissions alone.
 
-Block drops loopback traffic to the two service groups and drops TCP opens and UDP packets with no identified receiver. Audit counts those packets. Fence verifies the resolver's UDP sockets and requires a fresh check before accepting a later TCP listener on the same endpoint.
+In block mode, separate input and output rules drop traffic matching either service group across interfaces, including established flows. The main outbound and DNS policies remain in force. Block also drops new loopback TCP connections and UDP packets when it cannot identify the receiver. Audit counts matches and preserves access. Fence verifies the resolver's UDP sockets and requires a fresh check before accepting a later TCP listener on the same endpoint.
 
-The read-only mounts cannot revoke file handles opened before setup or prove what the service code might read elsewhere. The loopback checks also do not cover every way a service could relay traffic. When the pair is active, Fence reports `hosted_egress_active=true` and `protection_available=false`. Keep this option off if your workflow requires standard containment.
+Run Fence first. Before accepting the guarded paths, Fence checks for existing non-root references to the original files and directories, including open descriptors and memory mappings. This check depends on a trusted initial runner. It cannot undo work performed before setup. Fence binds the observed service state to its startup, DNS and resident reports and rechecks service identities, files and rules after startup.
 
 ## GitHub Artifacts
 

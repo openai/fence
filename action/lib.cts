@@ -31,7 +31,6 @@ type InlineConfig = {
   invocationId: string;
   raw: string;
   usingDefault: boolean;
-  allowHostedEgress: boolean;
 };
 type NativeConfigInputs = {
   mode?: unknown;
@@ -40,7 +39,6 @@ type NativeConfigInputs = {
   platformProfile?: unknown;
   disableBroadGithubDomains?: unknown;
   allowGithubArtifacts?: unknown;
-  allowHostedEgress?: unknown;
   allowlist?: unknown;
 };
 type DefaultMode = "block" | "audit";
@@ -187,6 +185,12 @@ const RESIDENT_EVIDENCE_MAX_FUTURE_SKEW_MILLISECONDS = 5 * 1000;
 const RESIDENT_VERIFICATION_INTERVAL_SECONDS = 5;
 // Match the native local-control scan budget and closed diagnostic enums.
 const LOCAL_CONTROL_SCAN_ATTEMPTS = 3;
+const HOSTED_GUARD_FAILURES = new Set([
+  "hosted_absence_unverified", "hosted_pair_appeared", "hosted_pair_unverified", "hosted_pair_missing",
+  "hosted_service_changed", "hosted_directory_guard_unverified", "hosted_filter_unverified", "hosted_listener_missing",
+  "hosted_listener_duplicate", "hosted_listener_changed",
+  "hosted_listener_unverified",
+]);
 const SOCKET_PROBE_FAILURES = new Set([
   "probe_timeout", "scan_deadline", "launch", "invalid_result", "identity_unavailable", "identity_changed",
 ]);
@@ -651,7 +655,6 @@ function nativeInputsFromEnvironment(environment: Environment): NativeConfigInpu
     platformProfile: environment.INPUT_PLATFORM_PROFILE,
     disableBroadGithubDomains: environment.INPUT_DISABLE_BROAD_GITHUB_DOMAINS,
     allowGithubArtifacts: environment.INPUT_ALLOW_GITHUB_ARTIFACTS,
-    allowHostedEgress: environment.INPUT_ALLOW_HOSTED_EGRESS,
     allowlist: environment.INPUT_ALLOWLIST,
   };
 }
@@ -683,9 +686,6 @@ function defaultInlineConfig(environment: Environment, nativeInput: unknown = un
     }
     document.allow_github_artifacts = true;
   }
-  if (normalizeBooleanInput(inputs.allowHostedEgress, "allow_hosted_egress")) {
-    document.allow_hosted_egress = true;
-  }
 
   return JSON.stringify(document);
 }
@@ -700,15 +700,17 @@ function readJsonBounded(file: string, maximumBytes: number, description: string
   }
   const raw = fs.readFileSync(file, "utf8");
   const document = JSON.parse(raw);
+  const scan = document?.first_failed_local_control_scan;
   if (description === "Fence report" && document?.resident_health?.status === "critical" &&
-    (document.first_socket_failure || document.first_failed_local_control_scan?.socket_probe_failure)) {
+    (document.first_socket_failure || scan?.socket_probe_failure || scan?.hosted_guard_failure)) {
     // JSON.parse keeps the last duplicate key. Suppress ambiguous optional details only.
     try {
       validateStrictJsonTokens(raw);
     } catch {
       document.first_socket_failure = null;
-      if (document.first_failed_local_control_scan?.socket_probe_failure) {
-        delete document.first_failed_local_control_scan.socket_probe_failure;
+      if (scan && typeof scan === "object") {
+        delete scan.socket_probe_failure;
+        delete scan.hosted_guard_failure;
       }
     }
   }
@@ -813,7 +815,6 @@ function validateParsedInlineConfig(parsed: Record<string, unknown>): string {
     "container_policy",
     "disable_broad_github_domains",
     "allow_github_artifacts",
-    "allow_hosted_egress",
     "allowlist",
   ]);
   if (Object.keys(parsed).some((field) => !fields.has(field))) {
@@ -857,7 +858,7 @@ function validateParsedInlineConfig(parsed: Record<string, unknown>): string {
     }
   }
 
-  for (const field of ["disable_broad_github_domains", "allow_github_artifacts", "allow_hosted_egress"]) {
+  for (const field of ["disable_broad_github_domains", "allow_github_artifacts"]) {
     if (
       Object.prototype.hasOwnProperty.call(parsed, field) &&
       typeof parsed[field] !== "boolean"
@@ -935,7 +936,6 @@ function validateInlineConfig(raw: unknown, environment: Environment = process.e
       ["platform_profile", inputs.platformProfile],
       ["disable_broad_github_domains", inputs.disableBroadGithubDomains],
       ["allow_github_artifacts", inputs.allowGithubArtifacts],
-      ["allow_hosted_egress", inputs.allowHostedEgress],
       ["allowlist", inputs.allowlist],
     ] as [string, unknown][]) {
       if (normalizeOptionalInput(value, name) !== undefined) {
@@ -953,7 +953,7 @@ function validateInlineConfig(raw: unknown, environment: Environment = process.e
   }
   validateStrictJsonTokens(normalizedRaw);
   const invocationId = validateParsedInlineConfig(parsed as Record<string, unknown>);
-  return { invocationId, raw: normalizedRaw, usingDefault, allowHostedEgress: parsed.allow_hosted_egress === true };
+  return { invocationId, raw: normalizedRaw, usingDefault };
 }
 
 function runtimePaths(invocationId: unknown): RuntimePaths {
@@ -1527,21 +1527,18 @@ function validatedActionRuntimeSnapshot(
   return { manifest, files: after };
 }
 
-function validateHostedEgressRequest(report: any, requested: string | undefined): void {
-  if (typeof report.allow_hosted_egress !== "boolean" || requested !== String(report.allow_hosted_egress)) {
-    fail("Fence hosted egress policy does not match the requested configuration");
+function validateHostedEgressState(report: any, active: string | undefined): void {
+  if (typeof report.hosted_egress_active !== "boolean" || active !== String(report.hosted_egress_active)) {
+    fail("Fence hosted egress activity changed after setup");
   }
 }
 
 function validateHostedEgressEvidence(evidence: any): void {
-  const warnings = Array.isArray(evidence.limitations)
-    ? evidence.limitations.filter((value: unknown) => value === "hosted_egress_compatibility_reduces_assurance").length
-    : 0;
   if (
-    typeof evidence.allow_hosted_egress !== "boolean" ||
     typeof evidence.hosted_egress_active !== "boolean" ||
-    (evidence.hosted_egress_active && (!evidence.allow_hosted_egress || evidence.cloud !== "azure")) ||
-    warnings !== (evidence.allow_hosted_egress ? 1 : 0)
+    (evidence.hosted_egress_active && evidence.cloud !== "azure") ||
+    Object.hasOwn(evidence, "allow_hosted_egress") ||
+    (Array.isArray(evidence.limitations) && evidence.limitations.includes("hosted_egress_compatibility_reduces_assurance"))
   ) {
     fail("Fence hosted egress evidence is inconsistent");
   }
@@ -1570,7 +1567,7 @@ function validateGithubArtifactCompatibilityEvidence(evidence: any, description:
   }
 }
 
-function localControlScanDiagnostic(value: any) {
+function localControlScanDiagnostic(value: any, resident?: any) {
   const validReasons = (values: unknown, allowed: Set<string>): values is string[] =>
     Array.isArray(values) && values.length <= allowed.size &&
     values.every((reason) => typeof reason === "string" && allowed.has(reason)) &&
@@ -1583,12 +1580,17 @@ function localControlScanDiagnostic(value: any) {
   // An unstable pair keeps the final sample's reasons. A matching pair has one fixed status.
   const pairedStatus = value.unavailable_inputs.length ? "unavailable" : value.bounds_exceeded.length ? "bounds_exceeded" : "stable";
   if (value.status !== "unstable" && value.status !== pairedStatus) return undefined;
-  const probeFailed = value.unavailable_inputs.includes("unix_reachability") &&
-    value.unavailable_inputs.includes("socket_ownership") && SOCKET_PROBE_FAILURES.has(value.socket_probe_failure);
+  const ownershipFailed = value.unavailable_inputs.includes("socket_ownership");
+  const probeFailed = ownershipFailed && value.unavailable_inputs.includes("unix_reachability") &&
+    SOCKET_PROBE_FAILURES.has(value.socket_probe_failure);
+  const hosted = value.hosted_guard_failure;
+  const guardFailed = ownershipFailed && resident?.cloud === "azure" && HOSTED_GUARD_FAILURES.has(hosted) &&
+    resident.hosted_egress_active === !["hosted_absence_unverified", "hosted_pair_appeared"].includes(hosted);
   return {
     status: value.status, attempts: value.attempts,
     unavailable_inputs: [...value.unavailable_inputs], bounds_exceeded: [...value.bounds_exceeded],
     ...(probeFailed ? { socket_probe_failure: value.socket_probe_failure } : {}),
+    ...(guardFailed ? { hosted_guard_failure: hosted } : {}),
   };
 }
 
@@ -1637,8 +1639,11 @@ function validateDnsCloud(dnsEvidence: any, report: any): void {
   if (!reviewedCloud(dnsEvidence?.cloud) || dnsEvidence.cloud !== report.cloud) {
     fail("Fence DNS cloud does not match the resident report");
   }
-  if (typeof dnsEvidence.hosted_egress_active !== "boolean" ||
-      dnsEvidence.hosted_egress_active !== report.hosted_egress_active) {
+  if (dnsEvidence.protection_available !== report.protection_available) {
+    fail("Fence DNS evidence does not match the resident report");
+  }
+  validateHostedEgressEvidence(dnsEvidence);
+  if (dnsEvidence.hosted_egress_active !== report.hosted_egress_active) {
     fail("Fence DNS hosted egress evidence does not match the resident report");
   }
 }
@@ -1737,7 +1742,7 @@ function validateReport(report: any, failOnCritical = true): any {
     report.mode !== expected.mode ||
     report.readiness_status !== expected.readiness ||
     report.setup_status !== expected.setup ||
-    report.protection_available !== (expected.protection && !report.hosted_egress_active) ||
+    report.protection_available !== expected.protection ||
     (
       report.sudo_status !== expected.sudo &&
       !(reportOnlyCritical && report.sudo_status === "critical_drift")
@@ -1771,7 +1776,6 @@ function validateReady(ready: any, report: any, phase: "setup" | "post" = "setup
     ready.mode === report.mode &&
     typeof ready.allow_github_artifacts === "boolean" &&
     ready.allow_github_artifacts === report.allow_github_artifacts &&
-    ready.allow_hosted_egress === report.allow_hosted_egress &&
     ready.hosted_egress_active === report.hosted_egress_active &&
     ready.policy_hash_schema_version === report.policy_hash_schema_version &&
     ready.policy_hash === report.policy_hash &&
@@ -1812,7 +1816,6 @@ function validateDnsEvidence(dnsEvidence: any, report: any): any {
     dnsEvidence.allow_github_artifacts !== report.allow_github_artifacts ||
     dnsEvidence.platform_profile_id !== report.platform_profile_id ||
     dnsEvidence.profile_realization_id !== report.profile_realization_id ||
-    dnsEvidence.protection_available !== report.protection_available ||
     dnsEvidence.routing_status !== "active"
   ) {
     fail("Fence DNS evidence does not match the resident report");
@@ -2355,7 +2358,6 @@ function summaryHeading(summaryState: { healthy: boolean; critical: boolean }): 
 function summaryHasWarnings(report: any, auditSummary: AuditSummary, dnsEvidence: any): boolean {
   return (
     report.status === "protected_host_block_degraded" ||
-    report.hosted_egress_active === true ||
     report.allow_github_artifacts === true ||
     report.network_verification_status !== "verified" ||
     (Array.isArray(report.critical_findings) && report.critical_findings.length > 0) ||
@@ -2535,6 +2537,9 @@ function controlsSummary(report: any): string[] {
   const audit = report.mode === "audit";
   const degraded = report.status === "protected_host_block_degraded";
   const mode = audit ? "👀 Audit" : degraded ? "⚠️ Block with Docker available" : "🔒 Block";
+  const hosted = report.resident_health?.status !== "healthy"
+    ? "❌ Unverified"
+    : audit ? "Observed" : "Isolated";
   const network = report.network_verification_status !== "verified"
     ? "❌ Verification failed"
     : audit
@@ -2563,8 +2568,8 @@ function controlsSummary(report: any): string[] {
     `| Outbound network | ${network} |`,
     `| Passwordless sudo | ${sudo} |`,
     `| Docker/container access | ${containers} |`,
-    ...(report.allow_hosted_egress === true
-      ? [`| Hosted egress compatibility | ⚠️ Reduced assurance (${report.hosted_egress_active ? "active" : "enabled but inactive"}) |`]
+    ...(report.hosted_egress_active === true
+      ? [`| Hosted networking | ${hosted} |`]
       : []),
     ...(report.allow_github_artifacts === true
       ? ["| GitHub artifact uploads | ⚠️ Enabled; artifacts can send data outside the job |"]
@@ -3232,6 +3237,7 @@ function summaryLines(report: any, dnsEvidence: any = undefined): string[] {
 
 module.exports = {
   ACTION_RUNTIME_FILES,
+  HOSTED_GUARD_FAILURES,
   LOCAL_CONTROL_SCAN_ATTEMPTS,
   MAX_CRITICAL_FINDINGS,
   MAX_STRUCTURED_CRITICAL_CODES,
@@ -3270,7 +3276,7 @@ module.exports = {
   summaryLines,
   validateBundle,
   validatedActionRuntimeSnapshot,
-  validateHostedEgressRequest,
+  validateHostedEgressState,
   validateInlineConfig,
   validateLauncherIntegrity,
   validateLauncherParent,

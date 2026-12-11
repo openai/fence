@@ -53,7 +53,15 @@ print("bound", flush=True)
 while True:
     for sock in select.select([sys.stdin, *sockets], [], [])[0]:
         if sock is sys.stdin:
-            sys.exit(0)
+            operation = sys.stdin.readline()
+            if not operation:
+                sys.exit(0)
+            require(operation in ("block\n", "audit\n"))
+            for host in LOOPBACK:
+                for udp in (False, True):
+                    exchange(host, CONTROL_PORT, udp, operation == "block")
+            print("sent", flush=True)
+            continue
         if sock.type == socket.SOCK_DGRAM:
             data, peer = sock.recvfrom(512)
             require(data == QUESTION)
@@ -69,8 +77,8 @@ while True:
 
 def server_source():
     import inspect
-    return (f"LOOPBACK={LOOPBACK!r}\nQUESTION={QUESTION!r}\nANSWER={ANSWER!r}\n"
-            + inspect.getsource(require) + "\n" + inspect.getsource(wire) + SERVER)
+    return (f"CONTROL_PORT={PORTS[2]!r}\nUNBOUND={UNBOUND!r}\nLOOPBACK={LOOPBACK!r}\nQUESTION={QUESTION!r}\nANSWER={ANSWER!r}\n"
+            + inspect.getsource(require) + "\n" + inspect.getsource(wire) + inspect.getsource(exchange) + SERVER)
 
 
 def service(role, port, body):
@@ -98,8 +106,23 @@ def command(args, data=b""):
 def counters():
     rules = command([*NFT, "-y", "list", "table", "inet", "fence_hosted"])
     result = re.findall(rb"\bcounter packets ([0-9]+) bytes [0-9]+", rules)
-    require(len(result) == 6)
+    require(len(result) == 8)
     return tuple(map(int, result))
+
+
+def exchange(host, port, udp, deny):
+    with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET,
+                       socket.SOCK_DGRAM if udp else socket.SOCK_STREAM) as client:
+        client.settimeout(0.5)
+        try:
+            client.connect((host, port))
+            require(udp or (not deny and port != UNBOUND))
+            client.sendall(wire(QUESTION, udp))
+            require(client.recv(512) == wire(ANSWER, udp) and not deny and port != UNBOUND)
+        except TimeoutError:
+            require(deny)
+        except ConnectionRefusedError:
+            require(port == UNBOUND and not deny)
 
 
 def request(host, port, udp, deny):
@@ -112,18 +135,7 @@ def request(host, port, udp, deny):
             os.setgid(account.pw_gid)
             os.setuid(account.pw_uid)
             require(os.geteuid() != 0)
-            with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET,
-                               socket.SOCK_DGRAM if udp else socket.SOCK_STREAM) as client:
-                client.settimeout(0.5)
-                try:
-                    client.connect((host, port))
-                    require(udp or (not deny and port != UNBOUND))
-                    client.sendall(wire(QUESTION, udp))
-                    require(client.recv(512) == wire(ANSWER, udp) and not deny and port != UNBOUND)
-                except TimeoutError:
-                    require(deny)
-                except ConnectionRefusedError:
-                    require(port == UNBOUND and not deny)
+            exchange(host, port, udp, deny)
             os._exit(0)
         except BaseException:
             os._exit(1)
@@ -153,7 +165,7 @@ def isolated(mode, phase, rules, server):
         if phase == "existing":
             bind()
         command([*NFT, "-f", "-"], rules.encode())
-        require(counters() == (0,) * 6)
+        require(counters() == (0,) * 8)
         print("filter=installed", flush=True)
         if phase == "late":
             bind()
@@ -174,9 +186,19 @@ def isolated(mode, phase, rules, server):
                     request(host, port, udp, (index < 2 or port == UNBOUND) and mode == "block")
                     after = counters()
                     require(all((y > x if i in hits else y == x)
-                                for i, (x, y) in enumerate(zip(before, after))))
+                                for i, (x, y) in enumerate(zip(before[:6], after[:6]))))
             if port != UNBOUND:
                 print(ROLES[index] + "=checked", flush=True)
+        # The service initiates these exchanges with an unrelated listener.
+        # Require a verdict and fresh origin-chain evidence for each service.
+        for index, child in enumerate(children[:2]):
+            before = counters()
+            child.stdin.write((mode + "\n").encode())
+            child.stdin.flush()
+            require(child.stdout.readline() == b"sent\n")
+            after = counters()
+            require(after[6 + index] >= before[6 + index] + 4)
+        print("outbound=verified", flush=True)
         # Verify all three services answer, and the miss gets a refusal.
         command([*NFT, "delete", "table", "inet", "fence_hosted"])
         for port in (*PORTS, UNBOUND):
@@ -213,7 +235,7 @@ def exercise(mode):
         for line in result.stdout.splitlines():
             require(line in (b"fixtures=idle", b"fixtures=bound", b"filter=installed",
                              b"proxy=checked", b"resolver=checked", b"control=checked",
-                             b"lookup_miss=verified", b"control=confirmed"))
+                             b"outbound=verified", b"lookup_miss=verified", b"control=confirmed"))
             print(line.decode(), flush=True)
         require(result.returncode == 0 and result.stdout.endswith(b"lookup_miss=verified\ncontrol=confirmed\n"))
         print(f"fixture={phase} ipv4=pass ipv6=pass tcp=pass udp=pass localhost=pass", flush=True)

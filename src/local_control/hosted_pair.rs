@@ -1,4 +1,4 @@
-//! Private continuity checks for the reduced-assurance hosted profile.
+//! Private continuity checks for the hosted service pair.
 //! Matching an existing process does not establish the provenance of its code.
 use super::{
     MAX_PROCESS_FILE_BYTES, OwnershipDetail, ProcessPin, TrustedExecutableSet, domain_hash,
@@ -130,7 +130,7 @@ impl HostedPair {
         for (path, expected) in anchors {
             guards.push(Guard::install(tools, path, expected)?);
         }
-        Ok(())
+        guard::check_prior_references(guards, tools.reviewed_runner().map_err(|_| ())?.0)
     }
 
     pub(super) fn guards_match(&self, guards: &[Guard]) -> bool {

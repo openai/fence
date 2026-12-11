@@ -1,9 +1,12 @@
 create table inet fence_hosted
 add chain inet fence_hosted isolated { type filter hook input priority -10; policy accept; }
-add rule inet fence_hosted isolated iifname "lo" meta l4proto tcp socket cgroupv2 level 2 "system.slice/fence-fixture-proxy.service" counter drop
-add rule inet fence_hosted isolated iifname "lo" meta l4proto tcp socket cgroupv2 level 2 "system.slice/fence-fixture-resolver.service" counter drop
-add rule inet fence_hosted isolated iifname "lo" socket cgroupv2 level 2 "system.slice/fence-fixture-proxy.service" counter drop
-add rule inet fence_hosted isolated iifname "lo" socket cgroupv2 level 2 "system.slice/fence-fixture-resolver.service" counter drop
+add rule inet fence_hosted isolated meta l4proto tcp socket cgroupv2 level 2 "system.slice/fence-fixture-proxy.service" counter drop
+add rule inet fence_hosted isolated meta l4proto tcp socket cgroupv2 level 2 "system.slice/fence-fixture-resolver.service" counter drop
+add rule inet fence_hosted isolated socket cgroupv2 level 2 "system.slice/fence-fixture-proxy.service" counter drop
+add rule inet fence_hosted isolated socket cgroupv2 level 2 "system.slice/fence-fixture-resolver.service" counter drop
 add rule inet fence_hosted isolated iifname "lo" socket cgroupv2 level 2 != "system.slice/fence-fixture-proxy.service" socket cgroupv2 level 2 != "system.slice/fence-fixture-resolver.service" return
 add rule inet fence_hosted isolated iifname "lo" tcp flags & syn == syn counter drop
 add rule inet fence_hosted isolated iifname "lo" meta l4proto udp counter drop
+add chain inet fence_hosted isolated_out { type filter hook output priority -10; policy accept; }
+add rule inet fence_hosted isolated_out socket cgroupv2 level 2 "system.slice/fence-fixture-proxy.service" counter drop
+add rule inet fence_hosted isolated_out socket cgroupv2 level 2 "system.slice/fence-fixture-resolver.service" counter drop

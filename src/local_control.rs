@@ -313,6 +313,8 @@ pub struct LocalControlObservation {
     socket_probe_failure: Option<SocketProbeFailure>,
     #[serde(skip)]
     tcp_mismatch: Option<TcpMismatch>,
+    #[serde(skip)]
+    hosted_guard_failure: Option<OwnershipDetail>,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
@@ -334,6 +336,8 @@ pub(crate) struct LocalControlScanDiagnostic {
     bounds_exceeded: Vec<BoundReason>,
     #[serde(skip_serializing_if = "Option::is_none")]
     socket_probe_failure: Option<SocketProbeFailure>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hosted_guard_failure: Option<OwnershipDetail>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -392,18 +396,19 @@ impl LocalControlObservation {
 
     pub(crate) fn diagnostic(&self) -> LocalControlScanDiagnostic {
         let inputs = &self.snapshot.unavailable_inputs;
+        let ownership_failed = matches!(
+            self.status,
+            ObservationStatus::Unavailable | ObservationStatus::Unstable
+        ) && inputs.contains(&UnavailableReason::SocketOwnership);
         LocalControlScanDiagnostic {
             status: self.status,
             attempts: self.attempts,
             unavailable_inputs: inputs.clone(),
             bounds_exceeded: self.snapshot.bounds_exceeded.clone(),
             socket_probe_failure: self.socket_probe_failure.filter(|_| {
-                matches!(
-                    self.status,
-                    ObservationStatus::Unavailable | ObservationStatus::Unstable
-                ) && inputs.contains(&UnavailableReason::UnixReachability)
-                    && inputs.contains(&UnavailableReason::SocketOwnership)
+                ownership_failed && inputs.contains(&UnavailableReason::UnixReachability)
             }),
+            hosted_guard_failure: self.hosted_guard_failure.filter(|_| ownership_failed),
         }
     }
 
@@ -1598,8 +1603,8 @@ enum AcquisitionError {
 
 type HostedBindings = [Option<ParsedTcpListener>; 2];
 
-// This is a separate, explicitly reduced-assurance observation. Never add
-// these services to the trusted executable list or start either executable.
+// Isolate the verified pair without adding the services to the trusted
+// executable list or launching either binary.
 pub(crate) struct HostedEgress {
     pair: Option<hosted_pair::HostedPair>,
     relay: std::sync::OnceLock<hosted_pair::Relay>,
@@ -2131,6 +2136,13 @@ pub(crate) fn observe_local_control_inventory(
         }
         let _ = writeln!(std::io::stderr().lock(), "{diagnostic}");
     }
+    // Keep the first rejected guard check in resident evidence only.
+    if startup_check.is_none()
+        && let Some(guard) = tools.hosted_egress.get()
+        && guard.committed.get().is_some()
+    {
+        observed.hosted_guard_failure = hosted_failure;
+    }
     observed
 }
 
@@ -2587,6 +2599,7 @@ where
                 snapshot,
                 tcp_mismatch,
                 socket_probe_failure: socket_access.first_probe_failure(),
+                hosted_guard_failure: None,
             };
         }
     }
@@ -2599,6 +2612,7 @@ where
         snapshot: public_snapshot(last),
         tcp_mismatch: None,
         socket_probe_failure: socket_access.first_probe_failure(),
+        hosted_guard_failure: None,
     }
 }
 
@@ -5578,6 +5592,7 @@ mod tests {
             interval_milliseconds: 50,
             limits: LocalControlLimits::reviewed(),
             socket_probe_failure: None,
+            hosted_guard_failure: None,
             tcp_mismatch: None,
             snapshot: LocalControlSnapshot {
                 ubuntu26: false,
@@ -6259,6 +6274,40 @@ mod tests {
                 assert_eq!(check(&late, &late), HostedBinding::Rejected);
             }
         }
+    }
+
+    #[test]
+    fn resident_scan_preserves_only_the_first_failed_hosted_guard() {
+        let guard = hosted_guard();
+        guard.commit_no_restore();
+        guard.reject_binding(OwnershipDetail::HostedFilterUnverified);
+        guard.reject_binding(OwnershipDetail::HostedServiceChanged);
+        let mut observed = accepted_observation();
+        let mut baseline = observed.snapshot.clone();
+        observed.hosted_guard_failure = guard.first_failure.get().copied();
+        assert!(observed.diagnostic().hosted_guard_failure.is_none());
+        observed.status = ObservationStatus::Unavailable;
+        observed.snapshot.scan_status = ScanStatus::Unavailable;
+        observed.snapshot.ownership_complete = false;
+        observed.snapshot.unavailable_inputs = vec![UnavailableReason::ProcessFdScan];
+        assert!(observed.diagnostic().hosted_guard_failure.is_none());
+        observed.snapshot.unavailable_inputs = vec![UnavailableReason::SocketOwnership];
+        let mut first = None;
+        for detail in [observed.hosted_guard_failure, None] {
+            observed.hosted_guard_failure = detail;
+            let error = observed
+                .verify_resident_baseline(&mut baseline, &mut first)
+                .unwrap_err();
+            assert_eq!(error.code, "local_control_inventory_unavailable");
+        }
+        assert_eq!(
+            serde_json::json!(first),
+            serde_json::json!({
+                "status": "unavailable", "attempts": 1, "bounds_exceeded": [],
+                "unavailable_inputs": ["socket_ownership"],
+                "hosted_guard_failure": "hosted_filter_unverified",
+            })
+        );
     }
 
     #[test]
