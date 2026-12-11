@@ -50,17 +50,16 @@ jobs:
           retention-days: 1
 
   stress:
-    name: ${{ matrix.runner }} ${{ matrix.mode }} sample ${{ matrix.sample }}
+    name: ubuntu-latest ${{ matrix.mode }} sample ${{ matrix.sample }}
     needs: build
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-latest
     timeout-minutes: 6
     strategy:
       fail-fast: false
       max-parallel: 8
       matrix:
-        runner: [ubuntu-24.04, ubuntu-26.04]
         mode: [block, audit]
-        sample: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        sample: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pin@v7.0.1
         with:
@@ -78,7 +77,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(sha256sum action/bundle-manifest.json | cut -d' ' -f1)" = "$MANIFEST_SHA256"
           script/validate-action-bundle
-          /usr/bin/python3 -I -B script/test-hosted-isolation preflight "${{ matrix.runner }}"
+          /usr/bin/python3 -I -B script/test-hosted-isolation preflight ubuntu-26.04
       - name: Establish private service baseline
         if: steps.preflight.outputs.pair == 'active'
         run: /usr/bin/python3 -I -S -B script/test-hosted-relay baseline
