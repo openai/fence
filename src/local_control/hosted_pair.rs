@@ -139,12 +139,12 @@ impl HostedPair {
         (scope.writers == after.writers).then_some(()).ok_or(())
     }
 
-    pub(super) fn guards_match(&self, guards: &[Guard]) -> bool {
+    pub(super) fn guards_match(&self, guards: &mut [Guard]) -> bool {
         let [a, b] = &self.0;
         let count = usize::from(a.anchor.is_some())
             + usize::from(b.anchor.is_some() && a.anchor != b.anchor);
         guards.len() == count
-            && guards.iter().all(Guard::verify)
+            && guards.iter_mut().all(Guard::verify)
             && self.0.iter().all(|service| {
                 service
                     .startup_files
@@ -165,7 +165,7 @@ impl HostedPair {
 
     pub(super) fn recheck(
         &self,
-        guards: &[Guard],
+        guards: &mut [Guard],
         capture: impl FnOnce() -> Result<Option<Self>, ()>,
     ) -> Result<(), OwnershipDetail> {
         if !self.guards_match(guards) {
@@ -178,7 +178,7 @@ impl HostedPair {
                 // original pin, retaining every other service identity check.
                 for service in &mut pair.0 {
                     if let Some(exe) = service.executable.last_mut() {
-                        for guard in guards {
+                        for guard in guards.iter() {
                             guard.compare_original(exe);
                         }
                     }
@@ -829,20 +829,26 @@ mod tests {
             HostedPair::recheck_absence(Ok(Some(pair()))),
             Err(HostedPairAppeared)
         );
-        assert_eq!(baseline.recheck(&[], || Ok(Some(pair()))), Ok(()));
-        assert_eq!(baseline.recheck(&[], || Err(())), Err(HostedPairUnverified));
-        assert_eq!(baseline.recheck(&[], || Ok(None)), Err(HostedPairMissing));
+        assert_eq!(baseline.recheck(&mut [], || Ok(Some(pair()))), Ok(()));
+        assert_eq!(
+            baseline.recheck(&mut [], || Err(())),
+            Err(HostedPairUnverified)
+        );
+        assert_eq!(
+            baseline.recheck(&mut [], || Ok(None)),
+            Err(HostedPairMissing)
+        );
         for index in 0..2 {
             let mut changed = pair();
             changed.0[index].invocation = "private_fixture".into();
             assert_eq!(
-                baseline.recheck(&[], || Ok(Some(changed))),
+                baseline.recheck(&mut [], || Ok(Some(changed))),
                 Err(HostedServiceChanged)
             );
         }
         baseline.0[0].anchor = Some("/opt/example".into());
         assert_eq!(
-            baseline.recheck(&[], || panic!("guard must fail first")),
+            baseline.recheck(&mut [], || panic!("guard must fail first")),
             Err(HostedDirectoryGuardUnverified)
         );
     }
@@ -929,9 +935,9 @@ mod tests {
         let anchor = guard_path(path, &chain, runner.0).unwrap();
         assert_eq!(anchor.as_deref(), Some(Path::new("/opt/example")));
         let mut pair = HostedPair([fixture(2), fixture(3)]);
-        assert!(pair.guards_match(&[]));
+        assert!(pair.guards_match(&mut []));
         pair.0[0].anchor = anchor;
-        assert!(!pair.guards_match(&[]));
+        assert!(!pair.guards_match(&mut []));
         chain[2].file = Some((0, 0, 0));
         assert!(guard_path(path, &chain, runner.0).is_err());
         chain[1].mode = 0o755;

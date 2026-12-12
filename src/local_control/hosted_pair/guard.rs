@@ -157,17 +157,32 @@ impl Guard {
     }
 
     pub(super) fn protects_file(&self, path: &Path) -> bool {
-        self.startup
-            .get(path)
-            .is_some_and(|id| id.mode & libc::S_IFMT == libc::S_IFREG)
+        self.startup.get(path).is_some_and(|id| {
+            id.mode & libc::S_IFMT == libc::S_IFREG
+                && self.protection.as_ref().is_some_and(|p| p.sealed(id))
+        })
     }
 
-    pub(in crate::local_control) fn verify(&self) -> bool {
-        self.matches(true)
-            && self.owned.as_ref().is_some_and(|held| {
-                startup_tree(&held.file, Path::new(&self.path))
-                    .is_ok_and(|tree| tree == self.startup)
-            })
+    pub(in crate::local_control) fn verify(&mut self) -> bool {
+        if !self.matches(true) {
+            return false;
+        }
+        let Some(held) = &self.owned else {
+            return false;
+        };
+        let Ok(tree) = startup_tree(&held.file, Path::new(&self.path)) else {
+            return false;
+        };
+        if self.startup != tree {
+            let Some(protection) = &mut self.protection else {
+                return false;
+            };
+            if !protection.check_growth(&self.startup, &tree) {
+                return false;
+            }
+            self.startup = tree;
+        }
+        true
     }
 
     fn matches(&self, require_read_only: bool) -> bool {

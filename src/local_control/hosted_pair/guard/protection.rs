@@ -2,10 +2,11 @@
 use super::{Guard, Identity, Key, Scope, TrustedExecutableSet, mount_id, startup_tree};
 use crate::nft_backend::run_process_bounded;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -62,6 +63,7 @@ struct Pin {
 pub(super) struct Protection {
     pins: Vec<Pin>,
     changed: Option<usize>,
+    outputs: BTreeMap<Key, Output>,
 }
 
 // A partial operation can be undone only for its confirmed prefix. No
@@ -74,7 +76,94 @@ fn confirmation(reply: &[u8], total: usize) -> Option<(usize, bool)> {
     (changed <= total && (ok == 0 || (ok == 1 && changed == total))).then_some((changed, ok == 1))
 }
 
+// A separate program may still be writing its own log. Keep a digest
+// of its bytes, never the contents. Bound the total read across all logs.
+const OUTPUT_LIMIT: u64 = 8 * 1024 * 1024;
+struct Output {
+    file: File,
+    digest: [u8; 32],
+}
+
+fn output_digest(
+    file: &File,
+    id: &Identity,
+    prior: Option<(u64, [u8; 32])>,
+    left: &mut u64,
+) -> Result<[u8; 32], ()> {
+    let size = id.file.ok_or(())?.2;
+    *left = left.checked_sub(size).ok_or(())?;
+    let matches = || {
+        file.metadata().is_ok_and(|m| {
+            m.is_file()
+                && m.nlink() == 1
+                && (m.dev(), m.ino()) == key(id)
+                && (m.uid(), m.gid(), m.mode()) == (id.uid, id.gid, id.mode)
+                && Some((m.ctime(), m.ctime_nsec(), m.len())) == id.file
+        })
+    };
+    if !matches() {
+        return Err(());
+    }
+    let mut bytes = vec![0; size as usize];
+    file.read_exact_at(&mut bytes, 0).map_err(|_| ())?;
+    if !matches() {
+        return Err(());
+    }
+    if let Some((n, digest)) = prior
+        && (n >= size || <[u8; 32]>::from(Sha256::digest(&bytes[..n as usize])) != digest)
+    {
+        return Err(());
+    }
+    Ok(Sha256::digest(&bytes).into())
+}
+
 impl Protection {
+    pub(super) fn sealed(&self, id: &Identity) -> bool {
+        self.pins.iter().any(|p| key(&p.original) == key(id))
+    }
+
+    pub(super) fn check_growth(
+        &mut self,
+        old: &super::StartupTree,
+        new: &super::StartupTree,
+    ) -> bool {
+        if old.len() != new.len() {
+            return false;
+        }
+        let mut left = OUTPUT_LIMIT;
+        let mut updates = Vec::new();
+        for (path, id) in new {
+            let Some(prev) = old.get(path) else {
+                return false;
+            };
+            if prev == id {
+                continue;
+            }
+            let Some(log) = self.outputs.get(&key(prev)) else {
+                return false;
+            };
+            let Some((_, _, size)) = prev.file else {
+                return false;
+            };
+            if key(prev) != key(id) || (prev.uid, prev.gid, prev.mode) != (id.uid, id.gid, id.mode)
+            {
+                return false;
+            }
+            let Ok(digest) = output_digest(&log.file, id, Some((size, log.digest)), &mut left)
+            else {
+                return false;
+            };
+            updates.push((key(id), digest));
+        }
+        for (key, digest) in updates {
+            let Some(output) = self.outputs.get_mut(&key) else {
+                return false;
+            };
+            output.digest = digest;
+        }
+        true
+    }
+
     fn command(
         &self,
         tools: &TrustedExecutableSet,
@@ -122,8 +211,11 @@ impl Protection {
             return Err(());
         }
         Ok(bytes
-            .chunks_exact(4)
-            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
             .collect())
     }
 
@@ -200,11 +292,10 @@ impl Guard {
         let mut pins = Protection {
             pins: Vec::new(),
             changed: None,
+            outputs: BTreeMap::new(),
         };
+        let mut left = OUTPUT_LIMIT;
         for (path, id) in &self.startup {
-            if scope.writers.contains_key(&key(id)) {
-                continue;
-            }
             let rel = path.strip_prefix(&self.path).map_err(|_| ())?;
             let file = if rel.as_os_str().is_empty() {
                 self.original.try_clone().map_err(|_| ())?
@@ -219,6 +310,16 @@ impl Guard {
             let m = file.metadata().map_err(|_| ())?;
             if (m.dev(), m.ino()) != key(id) || mount_id(&file)? != self.original_mount {
                 return Err(());
+            }
+            if scope.writers.contains_key(&key(id)) {
+                if !m.is_file() || scope.required.contains(&key(id)) {
+                    return Err(());
+                }
+                let file =
+                    File::open(format!("/proc/self/fd/{}", file.as_raw_fd())).map_err(|_| ())?;
+                let digest = output_digest(&file, id, None, &mut left)?;
+                pins.outputs.insert(key(id), Output { file, digest });
+                continue;
             }
             pins.pins.push(Pin {
                 file,
@@ -290,6 +391,58 @@ impl Guard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_existing_output_can_grow_and_previous_bytes_must_match() {
+        use std::io::Write;
+        let root = std::env::temp_dir().join(format!("fence-growth-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("sample.log");
+        let other = root.join("other.log");
+        std::fs::write(&path, b"one").unwrap();
+        std::fs::write(&other, b"two").unwrap();
+        let file = File::open(&path).unwrap();
+        let tree = || startup_tree(&File::open(&root).unwrap(), &root).unwrap();
+        let original = tree();
+        let id = &original[&path];
+        assert!(output_digest(&file, id, None, &mut 2).is_err());
+        let digest = output_digest(&file, id, None, &mut 3).unwrap();
+        let mut pins = Protection {
+            pins: Vec::new(),
+            outputs: BTreeMap::from([(key(id), Output { file, digest })]),
+            changed: None,
+        };
+        assert!(!pins.sealed(id));
+        let append = |bytes: &[u8]| {
+            OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .write_all(bytes)
+                .unwrap()
+        };
+        append(b"two");
+        let first = tree();
+        let mut tampered = first.clone();
+        tampered.get_mut(&path).unwrap().mode ^= 1;
+        assert!(!pins.check_growth(&original, &tampered));
+        tampered = first.clone();
+        tampered.remove(&other);
+        assert!(!pins.check_growth(&original, &tampered));
+        assert!(pins.check_growth(&original, &first));
+        append(b"three");
+        let second = tree();
+        assert!(pins.check_growth(&first, &second));
+        std::fs::write(&other, b"twomore").unwrap();
+        assert!(!pins.check_growth(&second, &tree()));
+        for bytes in [b"one".as_slice(), b"onetwoTHREE", b"onetwoTHREEmore"] {
+            std::fs::write(&path, bytes).unwrap();
+            let mut current = tree();
+            current.insert(other.clone(), second[&other].clone());
+            assert!(!pins.check_growth(&second, &current));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn require_a_precise_rollback_boundary() {

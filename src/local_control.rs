@@ -1727,13 +1727,13 @@ impl HostedEgress {
                 .guards
                 .lock()
                 .map_err(|_| OwnershipDetail::HostedDirectoryGuardUnverified)
-                .and_then(|guards| {
+                .and_then(|mut guards| {
                     for guard in guards.iter() {
                         guard
                             .verify_protection(tools, deadline)
                             .map_err(|_| OwnershipDetail::HostedDirectoryGuardUnverified)?;
                     }
-                    pair.recheck(&guards, capture)
+                    pair.recheck(&mut guards, capture)
                 })
                 .and_then(|()| {
                     self.relay
