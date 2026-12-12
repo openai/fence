@@ -689,6 +689,23 @@ fn remount_options(flags: &str) -> Result<String, ()> {
     Ok(options)
 }
 
+// A running container may pin its network namespace as a mount. Linux
+// reports a namespace identifier instead of an absolute filesystem root.
+fn network_namespace(device: &str, root: &str, source: &str) -> bool {
+    let number = |s: &str| {
+        s.as_bytes()
+            .first()
+            .is_some_and(|b| matches!(b, b'1'..=b'9'))
+            && s.parse::<u32>().is_ok()
+    };
+    source.split_ascii_whitespace().next() == Some("nsfs")
+        && device.strip_prefix("0:").is_some_and(number)
+        && root
+            .strip_prefix("net:[")
+            .and_then(|s| s.strip_suffix(']'))
+            .is_some_and(number)
+}
+
 fn check_mounts<'a>(
     info: &'a str,
     path: &str,
@@ -711,7 +728,11 @@ fn check_mounts<'a>(
         let flags = fields.next().ok_or(())?;
         if id == 0
             || above == 0
-            || !root.starts_with('/')
+            || (!root.starts_with('/')
+                && (id == original
+                    || id == visible
+                    || Path::new(path).starts_with(target)
+                    || !network_namespace(device, root, source)))
             || !target.starts_with('/')
             || (visible != original && above == visible)
             || target
@@ -750,7 +771,7 @@ fn check_mounts<'a>(
         let id = fields.next().ok_or(())?.parse::<u64>().map_err(|_| ())?;
         if id != original && id != visible && fields.nth(1) == Some(device) {
             let other = Path::new(fields.next().ok_or(())?);
-            if root.starts_with(other) || other.starts_with(&root) {
+            if !other.is_absolute() || root.starts_with(other) || other.starts_with(&root) {
                 return Err(());
             }
         }
@@ -1047,6 +1068,51 @@ mod tests {
             assert!(verify(&bind.replace(flag, "")).is_err());
         }
         assert!(verify(&bind.replace("ro,", "ro,rw,")).is_err());
+    }
+
+    #[test]
+    fn only_unrelated_network_namespace_mounts_can_have_non_path_roots() {
+        let parent = "7 1 8:1 / / rw - ext4 example rw\n";
+        let bind = "8 7 8:1 /opt/example /opt/example ro - ext4 example rw\n";
+        let ns = "9 7 0:4 net:[123] /run/example rw - nsfs nsfs rw\n";
+        for (visible, mounts) in [(7, parent.to_owned()), (8, format!("{parent}{bind}"))] {
+            let verify = |extra: &str| {
+                check_mounts(&format!("{extra}{mounts}"), "/opt/example", 7, visible).is_ok()
+            };
+            assert!(verify(ns));
+            assert!(check_mounts(&format!("{mounts}{ns}"), "/opt/example", 7, visible).is_ok());
+            for (from, to) in [
+                ("net:[123]", "relative"),
+                ("net:[123]", "net:[0]"),
+                ("net:[123]", "net:[+1]"),
+                ("net:[123]", "net:[12x]"),
+                ("net:[123]", "net:[123]/child"),
+                ("nsfs nsfs", "ext4 nsfs"),
+                ("0:4", "8:1"),
+                ("0:4", "0:x"),
+                ("9 7", "7 7"),
+                ("/run/example", "/opt"),
+                ("/run/example", "/opt/example"),
+                ("/run/example", "/opt/example/child"),
+            ] {
+                assert!(!verify(&ns.replace(from, to)));
+            }
+            assert!(!verify(&format!(
+                "{ns}10 7 8:1 /opt /elsewhere rw - ext4 example rw\n"
+            )));
+            assert!(
+                check_mounts(
+                    &format!("{ns}{mounts}").replace("8:1", "0:4"),
+                    "/opt/example",
+                    7,
+                    visible
+                )
+                .is_err()
+            );
+        }
+        for row in [ns.replace("9 7", "9 8"), ns.replace("9 7", "8 7")] {
+            assert!(check_mounts(&format!("{parent}{bind}{row}"), "/opt/example", 7, 8).is_err());
+        }
     }
 
     #[test]
