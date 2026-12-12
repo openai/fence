@@ -88,14 +88,12 @@ When Fence needs to verify which process requested a storage endpoint, it asks t
 
 ## Hosted Networking
 
-Some Azure Ubuntu 26.04 jobs start with an extra proxy and DNS resolver. In block or audit, `allow_hosted_egress: true` lets Fence keep that pair running after verifying its identity. When the parent directory is writable by everyone, Fence protects the service directories from being renamed without changing permissions. The default is off.
-
-If the proxy listener times out, setup fails. A [follow-up check](docs/troubleshooting.md#incomplete-socket-inventory) can show whether the listener appeared later on that runner.
+On Azure Ubuntu 24.04 and 26.04, Fence automatically checks for the [hosted proxy and DNS resolver](docs/security.md#hosted-networking). When both are present, Fence protects the original startup files as well as the paths used to open them. An independent log can grow during setup and later checks if its previous contents still match. When Docker access is preserved, Fence allows unrelated Docker network mounts outside the protected directories. Block mode drops traffic to and from the two services. Audit mode counts it. No extra input is needed.
 
 > [!WARNING]
-> When the pair is active, Fence still checks network rules but cannot guarantee containment. Use this option only if you trust the [hosted services and their startup files](docs/security.md#hosted-networking).
+> If only one service is present or Fence can't verify isolation, setup fails. With both services present, block mode also drops new loopback TCP connections and UDP packets when it can't identify the receiver. A closed port can time out instead of immediately refusing the connection.
 
-If the proxy starts listening late, Fence can use the remaining startup checks to verify it. If setup stops during a socket ownership check, look for the [hosted reason](docs/troubleshooting.md#incomplete-socket-inventory) in `ownership_detail`.
+Fence checks for a late proxy during startup. If it can't verify the listener in time, setup fails. The [hosted diagnostics](docs/troubleshooting.md#incomplete-socket-inventory) describe what Fence could verify.
 
 ## Docker 🐳
 

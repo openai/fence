@@ -53,7 +53,8 @@ import json
 import sys
 
 sys.path.insert(0, "script/lib")
-from host_observation import MAX_SCHEMA4_OUTPUT_BYTES, _bounded_read, inventory_diagnostic, validate_schema4_observation
+from host_observation import (MAX_SCHEMA4_OUTPUT_BYTES, _bounded_read, can_defer_hosted_ownership,
+                              inventory_diagnostic, validate_schema4_observation)
 
 try:
     encoded = _bounded_read(sys.argv[1], MAX_SCHEMA4_OUTPUT_BYTES)
@@ -62,7 +63,9 @@ except (OSError, TypeError, ValueError, KeyError, RecursionError):
     raise SystemExit("saved runner observation was invalid") from None
 inventory = observation["local_control_inventory"]
 snapshot = inventory["snapshot"]
-if inventory["stable"] is not True or snapshot["ownership_complete"] is not True:
+# Only the saved Snap owners are tested here. The required bundle classifier
+# checks support for deferred TCP verification before activation.
+if inventory["status"] != "stable" and not can_defer_hosted_ownership(observation):
     detail = inventory_diagnostic(inventory, observation["host"]["os_version_id"] == "26.04")
     raise SystemExit("saved ownership observation was incomplete: " + detail)
 owners = [(0, "systemd", "/usr/lib/systemd/systemd", "/init.scope", 1)]

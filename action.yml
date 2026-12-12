@@ -22,9 +22,6 @@ inputs:
   allow_github_artifacts:
     description: Set true to allow bounded GitHub artifact uploads in block mode; artifacts become an intentional data-egress channel
     required: false
-  allow_hosted_egress:
-    description: Set true to allow hosted egress compatibility with reduced assurance in block or audit mode. Disabled by default.
-    required: false
   allowlist:
     description: Optional multiline allowlist entries such as example.com, exact-depth *.example.com or *.*.example.com patterns, example.com:8443, or cidr 192.0.2.0/24 udp 123
     required: false

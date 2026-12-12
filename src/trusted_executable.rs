@@ -519,6 +519,30 @@ impl TrustedExecutableSet {
         UbuntuRelease::parse(contents) == Some(self.ubuntu_release)
     }
 
+    pub(crate) fn supports_hosted_egress(&self) -> bool {
+        self.ubuntu_release.supports_hosted_egress()
+    }
+
+    // A base layout without ACPI does not otherwise require the ACL helper.
+    // Keep absence possible when neither service exists. An actual ACL check
+    // always requires a retained descriptor and cannot use a later installation.
+    pub(crate) fn pin_hosted_acl_verifier(&mut self) -> Result<(), TrustedExecutableError> {
+        let tool = TrustedExecutable::Getfacl;
+        if !self.contains(tool)
+            && !matches!(
+                fs::symlink_metadata(tool.path()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            )
+        {
+            let _reservations = reserve_standard_descriptors()?;
+            self.executables.insert(
+                tool,
+                PinnedExecutable::capture(Path::new(tool.path()), ROOT_UID, ROOT_GID, 0o755)?,
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn uses_ubuntu26_layout(&self) -> bool {
         self.ubuntu26.is_some()
     }
@@ -595,6 +619,17 @@ impl TrustedExecutableSet {
         if !self.uses_ubuntu26_layout() {
             return Err(TrustedExecutableError::unavailable());
         }
+        self.pinned_perl()
+    }
+
+    pub(crate) fn hosted_file_command(&self) -> Result<Command, TrustedExecutableError> {
+        if !self.supports_hosted_egress() {
+            return Err(TrustedExecutableError::unavailable());
+        }
+        self.pinned_perl()
+    }
+
+    fn pinned_perl(&self) -> Result<Command, TrustedExecutableError> {
         // The Ubuntu layout pins /, /usr and /usr/bin before the optional capture.
         self.verify_layout()?;
         let helper = match self.manager_helper.get() {

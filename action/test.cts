@@ -37,7 +37,7 @@ const {
   validateBundle,
   validatedActionRuntimeSnapshot,
   validateActionPathGuardMount,
-  validateHostedEgressRequest,
+  validateHostedEgressState,
   validateInlineConfig,
   validateLauncherIntegrity,
   validateProtectedActionRuntime,
@@ -102,7 +102,6 @@ const report = {
   status: "protected_host_block",
   mode: "block",
   allow_github_artifacts: false,
-  allow_hosted_egress: false,
   hosted_egress_active: false,
   readiness_status: "ready",
   platform_profile_id: "github_hosted_workflow_bootstrap_v5",
@@ -219,7 +218,6 @@ function readinessFor(currentReport: any): Record<string, unknown> {
     status: currentReport.readiness_status,
     mode: currentReport.mode,
     allow_github_artifacts: currentReport.allow_github_artifacts,
-    allow_hosted_egress: currentReport.allow_hosted_egress,
     hosted_egress_active: currentReport.hosted_egress_active,
     platform_profile_id: currentReport.platform_profile_id,
     profile_realization_id: currentReport.profile_realization_id,
@@ -325,13 +323,11 @@ test("validates explicit and zero-input inline configurations", () => {
     invocationId: "fence-12345-2",
     raw: defaultConfig,
     usingDefault: true,
-    allowHostedEgress: false,
   });
   assert.deepEqual(validateInlineConfig("", { GITHUB_RUN_ID: "12345", GITHUB_RUN_ATTEMPT: "2" }, "audit"), {
     invocationId: "fence-12345-2",
     raw: '{"schema_version":1,"mode":"audit","invocation_id":"fence-12345-2","allowlist":[]}',
     usingDefault: true,
-    allowHostedEgress: false,
   });
   assert.equal(
     defaultInlineConfig({ GITHUB_RUN_ID: "12345", GITHUB_RUN_ATTEMPT: "2" }, "block"),
@@ -514,28 +510,16 @@ test("validates explicit and zero-input inline configurations", () => {
   );
 });
 
-test("hosted egress requires an explicit boolean in block and audit", () => {
+test("hosted isolation has no configuration switch", () => {
   const environment = { GITHUB_RUN_ID: "123", GITHUB_RUN_ATTEMPT: "1" };
   for (const mode of ["block", "audit"]) {
-    const native = nativeInputsFromEnvironment({ INPUT_MODE: mode, INPUT_ALLOW_HOSTED_EGRESS: "true" });
-    const optedIn = validateInlineConfig("", environment, native);
-    assert.equal(optedIn.allowHostedEgress, true);
-    assert.equal(JSON.parse(optedIn.raw).allow_hosted_egress, true);
-    assert.equal(validateInlineConfig(optedIn.raw).allowHostedEgress, true);
-    assert.equal(defaultInlineConfig(environment, { mode, allowHostedEgress: "false" }),
-      defaultInlineConfig(environment, { mode }));
-    for (const value of ["true", "false"]) {
-      assert.throws(() => validateInlineConfig(optedIn.raw, environment, { allowHostedEgress: value }),
-        /allow_hosted_egress input cannot be combined/);
-    }
-    for (const value of ["yes", "1", true]) {
-      assert.throws(() => defaultInlineConfig(environment, { mode, allowHostedEgress: value }),
-        /allow_hosted_egress input must be/);
-    }
-    for (const value of ["true", 1, null]) {
+    const config = defaultInlineConfig(environment, { mode });
+    for (const value of [true, false]) {
+      const inputs = nativeInputsFromEnvironment({ INPUT_MODE: mode, INPUT_ALLOW_HOSTED_EGRESS: String(value) });
+      assert.equal(defaultInlineConfig(environment, inputs), config);
       assert.throws(() => validateInlineConfig(JSON.stringify({
-        ...JSON.parse(optedIn.raw), allow_hosted_egress: value,
-      })), /allow_hosted_egress must be a boolean/);
+        ...JSON.parse(config), allow_hosted_egress: value,
+      })), /only recognized fields/);
     }
   }
 });
@@ -1310,6 +1294,11 @@ test("setup explains recognized failures without guessing at missing or unrelate
     schema_version: 1, command: "run", status: "error", error: { code, message: "private_fixture_value\n::error::injected" },
   });
   const cases = [
+    [failure("hosted_filter_cleanup_unverified"), /the hosted filter installation and cleanup could not be confirmed \(hosted_filter_cleanup_unverified\)/],
+    [failure("hosted_filter_unavailable"), /the hosted isolation check could not be verified \(hosted_filter_unavailable\)/],
+    [failure("hosted_group_unverified"), /the hosted isolation check could not be verified \(hosted_group_unverified\)/],
+    [failure("hosted_filter_unverified"), /the hosted isolation check could not be verified \(hosted_filter_unverified\)/],
+    [failure("hosted_challenge_failed"), /the hosted isolation check could not be verified \(hosted_challenge_failed\)/],
     [failure("hosted_egress_guard_unverified"), /the hosted service directory guards could not be verified \(hosted_egress_guard_unverified\)/],
     [failure("hosted_egress_unverified"), /the hosted networking service pair could not be verified \(hosted_egress_unverified\)/],
     [failure("trusted_executable_unavailable"), /required host commands could not be verified \(trusted_executable_unavailable\)/],
@@ -1694,7 +1683,7 @@ test("startup ownership reports only the first fixed hosted reason with a valid 
   const summary = "status=unavailable; attempts=1; unavailable=socket_ownership; bounds=none";
   const reasons = [
     "hosted_absence_unverified", "hosted_pair_appeared", "hosted_pair_unverified", "hosted_pair_missing",
-    "hosted_service_changed", "hosted_directory_guard_unverified", "hosted_listener_missing",
+    "hosted_service_changed", "hosted_directory_guard_unverified", "hosted_filter_unverified", "hosted_listener_missing",
     "hosted_listener_duplicate", "hosted_listener_changed", "hosted_listener_unverified",
   ];
   for (const reason of reasons) {
@@ -1742,10 +1731,10 @@ test("startup ownership reports only the first fixed hosted reason with a valid 
 });
 
 test("listener recovery is diagnostic only and requires the active Azure pair", () => {
-  const report = { cloud: "azure", allow_hosted_egress: true, hosted_egress_active: true, hosted_listener_retried: true };
+  const report = { cloud: "azure", hosted_egress_active: true, hosted_listener_retried: true };
   assert.equal(hostedListenerRecovered(report), true);
   for (const change of [
-    { cloud: "aws" }, { allow_hosted_egress: false }, { hosted_egress_active: false },
+    { cloud: "aws" }, { hosted_egress_active: false },
     { hosted_listener_retried: false }, { hosted_listener_retried: undefined }, { hosted_listener_retried: "private_fixture_value" },
   ]) assert.equal(hostedListenerRecovered({ ...report, ...change }), false);
 });
@@ -2847,7 +2836,6 @@ test("validates stable runtime evidence", () => {
     status: "ready",
     mode: report.mode,
     allow_github_artifacts: false,
-    allow_hosted_egress: false,
     hosted_egress_active: false,
     platform_profile_id: "github_hosted_workflow_bootstrap_v5",
     profile_realization_id: "github_hosted_workflow_bootstrap_dns_provenance_v5",
@@ -2864,7 +2852,6 @@ test("validates stable runtime evidence", () => {
     status: "ready",
     mode: report.mode,
     allow_github_artifacts: false,
-    allow_hosted_egress: false,
     hosted_egress_active: false,
     platform_profile_id: "github_hosted_workflow_bootstrap_v5",
     profile_realization_id: "github_hosted_workflow_bootstrap_dns_provenance_v5",
@@ -3107,91 +3094,70 @@ test("validates bounded GitHub artifact authorizations against the opted-in poli
   );
 });
 
-test("hosted egress requires consistent intent, cloud, activity and disclosure", () => {
-  const limitation = "hosted_egress_compatibility_reduces_assurance";
+test("automatic isolation preserves the mode and binds activation across setup, DNS and post", () => {
   for (const baseline of [report, auditReport]) {
-    validateHostedEgressRequest(baseline, "false");
-    assert.throws(() => validateHostedEgressRequest(baseline, "true"), /requested configuration/);
-    const enabled = { ...baseline, allow_hosted_egress: true, limitations: [limitation] };
-    const active = { ...enabled, hosted_egress_active: true, protection_available: false };
-    validateDnsEvidence(dnsEvidenceFor(active), active);
-    assert.equal(parsedStructuredNetworkReport(active, dnsEvidenceFor(active)).result, "warning");
-    assert.match(summaryLines(active, dnsEvidenceFor(active))[0], /🟡/);
-    assert.throws(() => validateDnsCloud(dnsEvidenceFor(enabled), active), /DNS hosted egress evidence/);
-    assert.throws(() => validateReport({ ...active, protection_available: true }), /mode and control status/);
-    for (const candidate of [enabled, active, { ...enabled, cloud: "aws" }]) {
+    const active = { ...baseline, hosted_egress_active: true };
+    for (const candidate of [baseline, active, { ...baseline, cloud: "aws" }]) {
       validateReport(candidate);
-      validateHostedEgressRequest(candidate, "true");
+      validateHostedEgressState(candidate, String(candidate.hosted_egress_active));
       validateReady(readinessFor(candidate), candidate);
-      assert.match(summaryLines(candidate).join("\n"), /Hosted egress compatibility.*Reduced assurance/);
-      for (const state of [undefined, "false", "TRUE"]) {
-        assert.throws(() => validateHostedEgressRequest(candidate, state), /requested configuration/);
+      validateDnsEvidence(dnsEvidenceFor(candidate), candidate);
+      for (const state of [undefined, String(!candidate.hosted_egress_active), "TRUE"]) {
+        assert.throws(() => validateHostedEgressState(candidate, state), /activity changed/);
       }
     }
-    for (const invalid of [
-      { ...baseline, hosted_egress_active: true },
-      { ...baseline, limitations: [limitation] },
-      { ...active, cloud: "aws" },
-      { ...active, limitations: [] },
-      { ...active, limitations: [limitation, limitation] },
-      ...[undefined, "true", null].flatMap((value) => [
-        { ...active, allow_hosted_egress: value },
-        { ...active, hosted_egress_active: value },
-      ]),
+    const wrongProtection = { protection_available: !active.protection_available };
+    assert.throws(() => validateReport({ ...active, ...wrongProtection }), /mode and control status/);
+    assert.throws(() => validateDnsCloud(dnsEvidenceFor(active, wrongProtection), active), /DNS evidence does not match/);
+    assert.throws(() => validateDnsCloud(dnsEvidenceFor(baseline), active), /DNS hosted egress evidence/);
+    assert.equal(parsedStructuredNetworkReport(active, dnsEvidenceFor(active)).result, "healthy");
+    assert.match(summaryLines(active, dnsEvidenceFor(active)).join("\n"),
+      active.mode === "audit" ? /Hosted networking .*Observed/ : /Hosted networking .*Isolated/);
+    const critical = { ...active, resident_health: { ...active.resident_health, status: "critical" } };
+    assert.match(summaryLines(critical, dnsEvidenceFor(critical)).join("\n"), /Hosted networking .*Unverified/);
+    for (const change of [
+      { cloud: "aws" },
+      { allow_hosted_egress: true },
+      { limitations: ["hosted_egress_compatibility_reduces_assurance"] },
+      ...[undefined, "true", null].map(value => ({ hosted_egress_active: value })),
     ]) {
-      assert.throws(() => validateReport(invalid), /hosted egress evidence/);
-      assert.throws(() => validateReady(readinessFor(invalid), active), /hosted egress evidence/);
+      assert.throws(() => validateReport({ ...active, ...change }), /hosted egress evidence/);
+      assert.throws(() => validateReady({ ...readinessFor(active), ...change }, active), /hosted egress evidence/);
+      assert.throws(() => validateDnsEvidence(dnsEvidenceFor(active, change), active), /hosted egress evidence|DNS cloud/);
     }
     for (const phase of ["setup", "post"]) {
-      assert.throws(() => validateReady(readinessFor(enabled), active, phase), /readiness identity/);
-      assert.throws(() => validateReady(readinessFor(baseline), enabled, phase), /readiness identity/);
+      assert.throws(() => validateReady(readinessFor(baseline), active, phase), /readiness identity/);
+      assert.throws(() => validateReady(readinessFor(active), baseline, phase), /readiness identity/);
     }
   }
 });
 
-test("opted-in audit requires DNS evidence even when the pair was absent", (t: any) => {
+test("audit requires DNS evidence even when the pair was absent", (t: any) => {
   t.mock.method(fs, "existsSync", () => false);
   const paths = runtimePaths("action-test");
   for (const active of [false, true]) {
-    const audit = {
-      ...auditReport,
-      allow_hosted_egress: true,
-      hosted_egress_active: active,
-      limitations: ["hosted_egress_compatibility_reduces_assurance"],
-    };
+    const audit = { ...auditReport, hosted_egress_active: active };
     const output = captureStdout(() => assert.throws(
-      () => verifyFinalEvidence(audit, paths), /hosted egress DNS evidence is missing/,
+      () => verifyFinalEvidence(audit, paths), /audit-mode DNS evidence is missing/,
     ));
     assert.doesNotMatch(output, /Fence evidence verified|FENCE_REPORT_JSON/);
   }
 });
 
-test("post warns about hosted egress and rejects a change during settlement", (t: any) => {
-  const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "fence-hosted-egress-"));
-  const paths = { ...runtimePaths("action-test"), ready: path.join(temporary, "ready.json") };
-  const previousSummary = process.env.GITHUB_STEP_SUMMARY;
-  delete process.env.GITHUB_STEP_SUMMARY;
-  try {
-    const optedIn = {
+test("post rejects a hosted isolation change during settlement", () => {
+  const paths = runtimePaths("action-test");
+  for (const active of [false, true]) {
+    const initial = {
       ...report,
-      allow_hosted_egress: true,
-      limitations: ["hosted_egress_compatibility_reduces_assurance"],
+      hosted_egress_active: active,
       counters: { total_violations: 0, sampled_violations: 0 },
     };
-    writeRootOwnedTestReadiness(t, paths.ready, optedIn);
-    const output = captureStdout(() => publishPostEvidence(optedIn, dnsEvidenceFor(optedIn), paths));
-    assert.match(output, /::warning::Fence hosted egress compatibility is enabled with reduced assurance/);
-    for (const next of [report, { ...optedIn, hosted_egress_active: true, protection_available: false }]) {
-      assert.throws(() => settleResidentReport(paths.report, paths.unit, optedIn, {
-        now: () => 0n,
-        pause: () => {},
-        read: () => next,
-        verifyService: () => {},
-      }), /identity changed/);
-    }
-  } finally {
-    if (previousSummary !== undefined) process.env.GITHUB_STEP_SUMMARY = previousSummary;
-    fs.rmSync(temporary, { recursive: true, force: true });
+    assert.throws(() => settleResidentReport(paths.report, paths.unit, initial, {
+      now: () => 0n,
+      pause: () => {},
+      read: () => ({ ...initial, hosted_egress_active: !active }),
+      verifyService: () => {},
+    }), /identity changed/);
   }
 });
 
@@ -5560,6 +5526,12 @@ for (const base of [report, auditReport]) {
     const suppressed = captureStdout(() => assert.throws(() => verifyFinalEvidence(settle(ambiguous), paths), criticalError));
     assert.match(suppressed, /first_failed_local_control_scan/);
     assert.doesNotMatch(suppressed, /socket_probe_failure|fixture_binary_sentinel/);
+    const hostedScan = { ...scan, hosted_guard_failure: "hosted_filter_unverified" };
+    const duplicate = JSON.stringify({ ...critical, hosted_egress_active: true, first_failed_local_control_scan: hostedScan })
+      .replace('"hosted_guard_failure"', '"hosted_guard_failure":"fixture_binary_sentinel","hosted_guard_failure"');
+    fs.writeFileSync(paths.report, duplicate);
+    const parsed = readJsonBounded(paths.report, MAX_REPORT_BYTES, "Fence report");
+    assert.equal(parsed.first_failed_local_control_scan.hosted_guard_failure, undefined);
     const socketOnly = JSON.stringify({ ...critical, first_socket_failure: socket });
     for (const raw of [
       socketOnly, socketOnly.replace('"socket_detail"', '"socket_detail":"fixture_binary_sentinel","socket_detail"'),
@@ -5638,6 +5610,36 @@ test("projects only bounded scan fields from a matching or truncated critical re
     ].map((first_failed_local_control_scan) => ({ ...evidence, first_failed_local_control_scan })),
   ]) assert.equal(detail(value), undefined);
   assert.equal(detail(evidence, "dns"), undefined);
+});
+
+test("post shows only matching Azure guard failures on rejected ownership scans", () => {
+  const scan = { status: "unavailable", attempts: 1, unavailable_inputs: ["socket_ownership"], bounds_exceeded: [] };
+  const evidence = {
+    cloud: "azure", hosted_egress_active: true,
+    resident_health: { status: "critical" },
+    critical_findings: [{ code: "local_control_inventory_unavailable" }],
+  };
+  const detail = (hosted_guard_failure: unknown, overrides = {}, fields = {}, source = "resident") => {
+    const value = { ...evidence, ...overrides, first_failed_local_control_scan: { ...scan, hosted_guard_failure, ...fields } };
+    return JSON.parse(postFailureDiagnostic(value, source).split(": ")[1]).first_failed_local_control_scan?.hosted_guard_failure;
+  };
+  for (const reason of ["hosted_listener_changed", "hosted_service_changed", "hosted_filter_unverified",
+    "hosted_directory_guard_unverified", "hosted_pair_unverified", "hosted_pair_missing", "hosted_listener_duplicate",
+    "hosted_listener_missing", "hosted_listener_unverified"]) {
+    assert.equal(detail(reason), reason);
+    assert.equal(detail(reason, { hosted_egress_active: false }), undefined);
+    assert.equal(detail(reason, { cloud: "aws" }), undefined);
+    assert.equal(detail(reason, {}, { unavailable_inputs: ["proc_scan"] }), undefined);
+    assert.equal(detail(reason, {}, {}, "dns"), undefined);
+    assert.equal(detail(reason, { critical_findings: [{ code: "dns_block_sudo_drift" }] }), undefined);
+    assert.equal(detail(reason, { resident_health: { status: "healthy" } }), undefined);
+  }
+  for (const reason of ["hosted_pair_appeared", "hosted_absence_unverified"]) {
+    assert.equal(detail(reason, { hosted_egress_active: false }), reason);
+    assert.equal(detail(reason), undefined);
+  }
+  for (const reason of [null, 1, ["hosted_listener_missing"], "hosted_listener_timeout", "hosted_listener_late",
+    "private_fixture_value", "hosted_filter_unverified\n::error::injected"]) assert.equal(detail(reason), undefined);
 });
 
 test("post socket details require a fixed pair and a related critical resident finding", () => {

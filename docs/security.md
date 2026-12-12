@@ -45,11 +45,13 @@ The local DNS listener can answer the runner's own short name with loopback so a
 
 ## Hosted Networking
 
-`allow_hosted_egress` is off by default. On Azure Ubuntu 26.04, it allows an existing hosted proxy and resolver to stay active together. Fence never starts, stops or reconfigures these services. Block still enforces the same firewall, sudo and container policy. Audit still observes traffic.
+On verified Azure Ubuntu 24.04 and 26.04 hosts, Fence checks for both hosted services automatically. Both must be absent or both must pass verification. Fence never starts, stops or reconfigures them.
 
-On the reviewed shared directory layout, Fence mounts each service directory onto itself. This prevents other users from replacing the directory through its writable parent. Fence verifies these mounts throughout the job and leaves permissions unchanged.
+Fence verifies each service's unit, direct command, host root, mount namespace and network namespace. Any required environment file and explicit file arguments must stay inside the protected service directory. It mounts the service directories read-only and checks that the job user cannot write through those paths. A separate Docker network namespace may be mounted elsewhere. A mount over or inside a protected directory still fails verification. A program can already have a folder open when Fence starts. Fence also sets [Linux's immutable flag](https://man7.org/linux/man-pages/man2/ioctl_iflags.2.html) on the original directories and startup files so that older references cannot replace them. Ambiguous startup settings, links to other files and unexpected changes fail verification. Fence leaves the original file contents and permissions alone.
 
-The job user may still be able to change files used by these privileged services. Fence checks for replacement throughout the job, but a change could take effect before the next check. Local services may also relay requests. If either risk is unacceptable, leave the option off. When the pair is active, Fence reports `hosted_egress_active=true` and `protection_available=false`.
+In block mode, separate input and output rules drop traffic matching either service group across interfaces, including established flows. The main outbound and DNS policies remain in force. Block also drops new loopback TCP connections and UDP packets when it cannot identify the receiver. Audit counts matches and preserves access. Fence verifies the resolver's UDP sockets and requires a fresh check before accepting a later TCP listener on the same endpoint.
+
+Run Fence first. Fence checks existing handles and memory mappings before and after setting the flags. It rejects existing writers to startup files. A separate runner program can keep an existing write-only handle to a verified log outside the service inputs. Once Fence has recorded the log's contents, it accepts growth during setup and later checks only if the file, ownership and permissions stay the same and every previously observed byte still matches. Other changes fail verification. This check depends on a trusted initial runner. It cannot undo work performed before setup. Fence binds the observed service state to its startup, DNS and resident reports and rechecks service identities, files and rules after startup.
 
 ## GitHub Artifacts
 

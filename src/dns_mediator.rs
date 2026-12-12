@@ -37,10 +37,7 @@ use crate::nft::{
     render_dns_mediated_replacement_ruleset_for_cloud, render_dns_mediated_ruleset_for_cloud,
 };
 use crate::nft_backend::{NativeNftBackend, SystemNftExecutor};
-use crate::plan::{
-    AssuranceStatus, EffectiveAllowance, PlanData, build_activation_plan_for_cloud,
-    hosted_egress_limitation,
-};
+use crate::plan::{AssuranceStatus, EffectiveAllowance, PlanData, build_activation_plan_for_cloud};
 use crate::platform_profile::{
     AZURE_INSTANCE_METADATA_ADDRESS, AZURE_INSTANCE_METADATA_TCP_PORT, AZURE_WIRESERVER_ADDRESS,
     AZURE_WIRESERVER_TCP_PORTS, GITHUB_HOSTED_WORKFLOW_BOOTSTRAP_ACTIONS_SUFFIX_PATTERN,
@@ -406,8 +403,8 @@ impl DnsEvidenceScope {
         }
     }
 
-    fn protection_available(self, hosted_egress_active: bool) -> bool {
-        self == Self::ProtectedHostBlock && !hosted_egress_active
+    fn protection_available(self) -> bool {
+        self == Self::ProtectedHostBlock
     }
 
     fn lockdown_posture(self) -> LockdownPosture {
@@ -701,7 +698,6 @@ pub struct DnsMediatedBlockEvidence {
     pub status: &'static str,
     pub mode: Mode,
     pub allow_github_artifacts: bool,
-    pub allow_hosted_egress: bool,
     pub hosted_egress_active: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     hosted_listener_retried: bool,
@@ -747,7 +743,6 @@ struct DnsMediatedBlockState<'a> {
     status: &'static str,
     mode: Mode,
     allow_github_artifacts: bool,
-    allow_hosted_egress: bool,
     hosted_egress_active: bool,
     profile_realization_id: &'static str,
     platform_profile_id: &'static str,
@@ -767,7 +762,6 @@ struct DnsMediatedBlockReady<'a> {
     status: &'static str,
     mode: Mode,
     allow_github_artifacts: bool,
-    allow_hosted_egress: bool,
     hosted_egress_active: bool,
     profile_realization_id: &'static str,
     platform_profile_id: &'static str,
@@ -787,7 +781,6 @@ pub struct DnsMediatedAuditEvidence {
     pub status: &'static str,
     pub mode: Mode,
     pub allow_github_artifacts: bool,
-    pub allow_hosted_egress: bool,
     pub hosted_egress_active: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     hosted_listener_retried: bool,
@@ -825,7 +818,6 @@ struct DnsMediatedAuditState<'a> {
     status: &'static str,
     mode: Mode,
     allow_github_artifacts: bool,
-    allow_hosted_egress: bool,
     hosted_egress_active: bool,
     profile_realization_id: &'static str,
     platform_profile_id: &'static str,
@@ -845,7 +837,6 @@ struct DnsMediatedAuditReady<'a> {
     status: &'static str,
     mode: Mode,
     allow_github_artifacts: bool,
-    allow_hosted_egress: bool,
     hosted_egress_active: bool,
     profile_realization_id: &'static str,
     platform_profile_id: &'static str,
@@ -2740,7 +2731,6 @@ impl<R: RuntimeDocumentStore> DnsMediatedAuditSession<R> {
             status: PROTECTED_AUDIT_STATUS,
             mode: Mode::Audit,
             allow_github_artifacts: plan.allow_github_artifacts,
-            allow_hosted_egress: plan.allow_hosted_egress,
             hosted_egress_active: evidence.hosted_egress_active,
             profile_realization_id: DNS_MEDIATED_PROFILE_REALIZATION_ID,
             platform_profile_id: GITHUB_HOSTED_WORKFLOW_BOOTSTRAP_PROFILE_ID,
@@ -2860,7 +2850,6 @@ impl<R: RuntimeDocumentStore> DnsMediatedAuditSession<R> {
             status: PROTECTED_AUDIT_READY_STATUS,
             mode: Mode::Audit,
             allow_github_artifacts: plan.allow_github_artifacts,
-            allow_hosted_egress: plan.allow_hosted_egress,
             hosted_egress_active: evidence.hosted_egress_active,
             profile_realization_id: DNS_MEDIATED_PROFILE_REALIZATION_ID,
             platform_profile_id: GITHUB_HOSTED_WORKFLOW_BOOTSTRAP_PROFILE_ID,
@@ -3175,7 +3164,6 @@ impl<R: RuntimeDocumentStore> DnsMediatedBlockSession<R> {
             status: scope.evidence_status(),
             mode: Mode::Block,
             allow_github_artifacts: plan.allow_github_artifacts,
-            allow_hosted_egress: plan.allow_hosted_egress,
             hosted_egress_active: evidence.hosted_egress_active,
             profile_realization_id: DNS_MEDIATED_PROFILE_REALIZATION_ID,
             platform_profile_id: GITHUB_HOSTED_WORKFLOW_BOOTSTRAP_PROFILE_ID,
@@ -3314,7 +3302,6 @@ impl<R: RuntimeDocumentStore> DnsMediatedBlockSession<R> {
             status: scope.ready_status(),
             mode: Mode::Block,
             allow_github_artifacts: plan.allow_github_artifacts,
-            allow_hosted_egress: plan.allow_hosted_egress,
             hosted_egress_active: evidence.hosted_egress_active,
             profile_realization_id: DNS_MEDIATED_PROFILE_REALIZATION_ID,
             platform_profile_id: GITHUB_HOSTED_WORKFLOW_BOOTSTRAP_PROFILE_ID,
@@ -3741,10 +3728,8 @@ impl<R: RuntimeDocumentStore> DnsMediatedBlockSession<R> {
 pub fn run_protected_service(config: &Path) -> Result<(), DnsMediationError> {
     require_production_root_process()
         .map_err(|error| DnsMediationError::new(error.code, error.message))?;
-    let executables = Arc::new(
-        TrustedExecutableSet::capture_reviewed_hosted()
-            .map_err(|error| DnsMediationError::new(error.code, error.message))?,
-    );
+    let executables = TrustedExecutableSet::capture_reviewed_hosted()
+        .map_err(|error| DnsMediationError::new(error.code, error.message))?;
     let runtime = ProductionRuntimeStore::open(config).map_err(runtime_error)?;
     validate_production_service_context(&runtime.invocation_id, &executables)
         .map_err(|error| DnsMediationError::new(error.code, error.message))?;
@@ -3774,7 +3759,33 @@ pub fn run_protected_service(config: &Path) -> Result<(), DnsMediationError> {
             "protected run accepts only reviewed block or audit modes with the hosted workflow-bootstrap profile",
         ));
     }
-    if plan.allow_hosted_egress && pin.cloud == Cloud::Azure && executables.uses_ubuntu26_layout() {
+    with_verified_host(
+        executables,
+        pin,
+        plan.assurance_status == AssuranceStatus::AuditObservationOnly,
+        |host| run_verified_service(runtime, plan, host),
+    )
+}
+
+struct VerifiedHost {
+    pin: CloudPin,
+    executables: Arc<TrustedExecutableSet>,
+    lockdown: SystemLockdownControl,
+    initial_local_control: LocalControlSnapshot,
+}
+
+// All callers have validated their service context. Retain the original
+// executable pins for cleanup even if a provisional guard fails to install.
+fn with_verified_host<T>(
+    mut executables: TrustedExecutableSet,
+    pin: CloudPin,
+    audit: bool,
+    run: impl FnOnce(VerifiedHost) -> Result<T, DnsMediationError>,
+) -> Result<T, DnsMediationError> {
+    if pin.cloud == Cloud::Azure && executables.supports_hosted_egress() {
+        executables
+            .pin_hosted_acl_verifier()
+            .map_err(|error| DnsMediationError::new(error.code, error.message))?;
         crate::local_control::HostedEgress::capture(&executables).map_err(|()| {
             DnsMediationError::new(
                 "hosted_egress_unverified",
@@ -3782,7 +3793,8 @@ pub fn run_protected_service(config: &Path) -> Result<(), DnsMediationError> {
             )
         })?;
     }
-    let result = run_verified_service(runtime, pin, plan, Arc::clone(&executables));
+    let executables = Arc::new(executables);
+    let result = verify_host(Arc::clone(&executables), pin, audit).and_then(run);
     if let Some(hosted) = executables.hosted_egress.get()
         && hosted.rollback_if_provisional(&executables).is_err()
     {
@@ -3794,27 +3806,50 @@ pub fn run_protected_service(config: &Path) -> Result<(), DnsMediationError> {
     result
 }
 
-fn run_verified_service(
-    runtime: ProductionRuntimeStore,
-    pin: CloudPin,
-    plan: PlanData,
+fn verify_host(
     executables: Arc<TrustedExecutableSet>,
-) -> Result<(), DnsMediationError> {
+    pin: CloudPin,
+    audit: bool,
+) -> Result<VerifiedHost, DnsMediationError> {
     if let Some(hosted) = executables.hosted_egress.get() {
-        hosted.install_guards(&executables).map_err(|()| {
-            DnsMediationError::new(
-                "hosted_egress_guard_unverified",
-                "could not verify the hosted service directories",
-            )
-        })?;
+        hosted
+            .install_guards(&executables, audit)
+            .map_err(|code| DnsMediationError::new(code, "could not verify hosted isolation"))?;
     }
-    let hostname_policy = plan.runtime_hostname_policy.clone();
     let mut lockdown = SystemLockdownControl::new(Arc::clone(&executables));
     lockdown
         .verify_supported_host_at(StartupCheck::InitialHost)
         .map_err(startup_lockdown_error)?;
     let initial_local_control = verify_pre_activation_local_control(&executables, &mut lockdown)?;
+    if let Some(hosted) = executables.hosted_egress.get() {
+        hosted.test_relay(&executables).map_err(|()| {
+            DnsMediationError::new(
+                "hosted_challenge_failed",
+                "could not confirm the hosted listener policy",
+            )
+        })?;
+    }
 
+    Ok(VerifiedHost {
+        pin,
+        executables,
+        lockdown,
+        initial_local_control,
+    })
+}
+
+fn run_verified_service(
+    runtime: ProductionRuntimeStore,
+    plan: PlanData,
+    host: VerifiedHost,
+) -> Result<(), DnsMediationError> {
+    let VerifiedHost {
+        pin,
+        executables,
+        lockdown,
+        initial_local_control,
+    } = host;
+    let hostname_policy = plan.runtime_hostname_policy.clone();
     match (plan.assurance_status, plan.container_policy) {
         (AssuranceStatus::AuditObservationOnly, None) => {
             let mediation = DnsMediationSession::establish(
@@ -3888,16 +3923,56 @@ fn run_verified_service(
     }
 }
 
+pub(crate) fn establish_lockdown_test(
+    executables: TrustedExecutableSet,
+    runtime_root: &Path,
+    invocation_id: &str,
+    posture: LockdownPosture,
+    inject_pre_ready_failure: bool,
+) -> Result<crate::lockdown::LockdownEvidence, DnsMediationError> {
+    use crate::lockdown::{LockdownError, LockdownSession};
+
+    with_verified_host(
+        executables,
+        CloudPin::capture()?,
+        posture == LockdownPosture::Audit,
+        |host| {
+            let runtime =
+                TestRuntimeStore::create(runtime_root, invocation_id).map_err(runtime_error)?;
+            LockdownSession::establish_checked_test_only(
+                runtime,
+                posture,
+                host.lockdown,
+                inject_pre_ready_failure,
+                || {
+                    host.pin
+                        .verify()
+                        .map_err(|error| LockdownError::new(error.code, error.message))?;
+                    if let Some(guard) = host.executables.hosted_egress.get()
+                        && !guard.verify(&host.executables)
+                    {
+                        return Err(LockdownError::new(
+                            "hosted_egress_guard_unverified",
+                            "could not reverify hosted isolation",
+                        ));
+                    }
+                    Ok(())
+                },
+            )
+            .map(|session| session.evidence)
+            .map_err(startup_lockdown_error)
+        },
+    )
+}
+
 pub fn run_selected_profile_runtime_test_service(
     unit_name: &str,
     runtime_root: &Path,
     config: crate::config::NormalizedConfig,
     inject_worker_failure: bool,
 ) -> Result<(), DnsMediationError> {
-    let executables = Arc::new(
-        TrustedExecutableSet::capture_reviewed_hosted()
-            .map_err(|error| DnsMediationError::new(error.code, error.message))?,
-    );
+    let executables = TrustedExecutableSet::capture_reviewed_hosted()
+        .map_err(|error| DnsMediationError::new(error.code, error.message))?;
     validate_test_service_context(unit_name, &executables)
         .map_err(|error| DnsMediationError::new(error.code, error.message))?;
     let pin = CloudPin::capture()?;
@@ -3921,32 +3996,36 @@ pub fn run_selected_profile_runtime_test_service(
             "DNS-mediated block evidence accepts only standard block with the reviewed hosted workflow-bootstrap profile and no user allowlist entries",
         ));
     }
-    let mut lockdown = SystemLockdownControl::new(Arc::clone(&executables));
-    lockdown
-        .verify_supported_host_at(StartupCheck::InitialHost)
-        .map_err(startup_lockdown_error)?;
-    let initial_local_control = verify_pre_activation_local_control(&executables, &mut lockdown)?;
-    let runtime =
-        TestRuntimeStore::create(runtime_root, &plan.invocation_id).map_err(runtime_error)?;
-    let (materialization_submitter, materialization_requests) = materialization_request_channel();
-    let mediation = DnsMediationSession::establish(
-        &runtime.directory,
-        pin,
-        executables,
-        &lockdown,
-        DnsBlockRuntimeScope::TestEvidence.dns_scope(),
-        plan.runtime_hostname_policy.clone(),
-        Some(materialization_submitter),
-    )?;
-    let mut session = DnsMediatedBlockSession::establish(
-        runtime,
-        mediation,
-        lockdown,
-        materialization_requests,
-        plan,
-        DnsBlockRuntimeScope::TestEvidence,
-        &initial_local_control,
-    )?;
+    let mut session = with_verified_host(executables, pin, false, |host| {
+        let VerifiedHost {
+            pin,
+            executables,
+            lockdown,
+            initial_local_control,
+        } = host;
+        let runtime =
+            TestRuntimeStore::create(runtime_root, &plan.invocation_id).map_err(runtime_error)?;
+        let (materialization_submitter, materialization_requests) =
+            materialization_request_channel();
+        let mediation = DnsMediationSession::establish(
+            &runtime.directory,
+            pin,
+            executables,
+            &lockdown,
+            DnsBlockRuntimeScope::TestEvidence.dns_scope(),
+            plan.runtime_hostname_policy.clone(),
+            Some(materialization_submitter),
+        )?;
+        DnsMediatedBlockSession::establish(
+            runtime,
+            mediation,
+            lockdown,
+            materialization_requests,
+            plan,
+            DnsBlockRuntimeScope::TestEvidence,
+            &initial_local_control,
+        )
+    })?;
     if inject_worker_failure {
         let failure = session._mediation.inject_test_worker_failure();
         session.record_critical(failure.code, failure.message);
@@ -3988,20 +4067,18 @@ fn initial_dns_block_evidence(
     resident_health: ResidentHealth,
     hosted: HostedStartup,
 ) -> DnsMediatedBlockEvidence {
-    let mut limitations = scope.limitations(
+    let limitations = scope.limitations(
         plan.cloud,
         plan.runtime_hostname_policy.allow_dynamic_githubapp_suffix,
         plan.runtime_hostname_policy.has_user_wildcards(),
         plan.allow_github_artifacts,
     );
-    limitations.extend(hosted_egress_limitation(plan.allow_hosted_egress));
     DnsMediatedBlockEvidence {
         cloud: plan.cloud,
         runtime_evidence_schema_version: RUNTIME_EVIDENCE_SCHEMA_VERSION,
         status: scope.evidence_status(),
         mode: Mode::Block,
         allow_github_artifacts: plan.allow_github_artifacts,
-        allow_hosted_egress: plan.allow_hosted_egress,
         hosted_egress_active: hosted.active,
         hosted_listener_retried: hosted.listener_retried,
         profile_realization_id: DNS_MEDIATED_PROFILE_REALIZATION_ID,
@@ -4036,7 +4113,7 @@ fn initial_dns_block_evidence(
         first_failed_local_control_scan: None,
         first_socket_failure: None,
         resident_health,
-        protection_available: scope.dns_scope().protection_available(hosted.active),
+        protection_available: scope.dns_scope().protection_available(),
         limitations,
     }
 }
@@ -4047,16 +4124,14 @@ fn initial_dns_audit_evidence(
     resident_health: ResidentHealth,
     hosted: HostedStartup,
 ) -> DnsMediatedAuditEvidence {
-    let mut limitations =
+    let limitations =
         protected_audit_limitations(plan.runtime_hostname_policy.has_user_wildcards());
-    limitations.extend(hosted_egress_limitation(plan.allow_hosted_egress));
     DnsMediatedAuditEvidence {
         cloud: plan.cloud,
         runtime_evidence_schema_version: RUNTIME_EVIDENCE_SCHEMA_VERSION,
         status: PROTECTED_AUDIT_STATUS,
         mode: Mode::Audit,
         allow_github_artifacts: plan.allow_github_artifacts,
-        allow_hosted_egress: plan.allow_hosted_egress,
         hosted_egress_active: hosted.active,
         hosted_listener_retried: hosted.listener_retried,
         profile_realization_id: DNS_MEDIATED_PROFILE_REALIZATION_ID,
@@ -7486,7 +7561,7 @@ fn evidence_from_state_and_authorizations(
         mode: scope.mode(),
         allow_github_artifacts: hostname_policy.allow_github_artifacts,
         hosted_egress_active,
-        protection_available: scope.protection_available(hosted_egress_active),
+        protection_available: scope.protection_available(),
         resident_health: resident_health.clone(),
         routing_status,
         host_dns_routing: match scope {
@@ -7648,7 +7723,6 @@ fn evidence_from_state_and_authorizations(
                     hostname_policy.allow_github_artifacts,
                 ),
             };
-            values.extend(hosted_egress_limitation(hosted_egress_active));
             if scope.is_block() && cloud == Cloud::Azure {
                 values.push("azure_instance_metadata_tcp_80_remains_an_egress_channel");
             }
@@ -15620,16 +15694,11 @@ mod tests {
     }
 
     #[test]
-    fn hosted_egress_reports_opt_in_separately_from_observed_activation() {
+    fn automatic_hosted_isolation_preserves_mode_and_evidence() {
         for mode in ["block", "audit"] {
-            for (enabled, active, listener_retried) in [
-                (false, false, false),
-                (true, false, false),
-                (true, true, false),
-                (true, true, true),
-            ] {
+            for (active, listener_retried) in [(false, false), (true, false), (true, true)] {
                 let config = format!(
-                    r#"{{"schema_version":1,"mode":"{mode}","invocation_id":"hosted-egress","allow_hosted_egress":{enabled},"allowlist":[]}}"#
+                    r#"{{"schema_version":1,"mode":"{mode}","invocation_id":"hosted-egress","allowlist":[]}}"#
                 );
                 let plan = build_activation_plan_for_cloud(
                     parse_and_normalize(config.as_bytes()).unwrap(),
@@ -15661,7 +15730,7 @@ mod tests {
                     )),
                 }
                 .unwrap();
-                assert_eq!(report["allow_hosted_egress"], enabled);
+                assert!(report.get("allow_hosted_egress").is_none());
                 assert_eq!(report["hosted_egress_active"], active);
                 assert_eq!(
                     report
@@ -15669,7 +15738,7 @@ mod tests {
                         .and_then(serde_json::Value::as_bool),
                     listener_retried.then_some(true)
                 );
-                let protected = plan.selected_mode == Mode::Block && !active;
+                let protected = plan.selected_mode == Mode::Block;
                 assert_eq!(report["protection_available"], protected);
                 let scope = match plan.selected_mode {
                     Mode::Block => DnsEvidenceScope::ProtectedHostBlock,
@@ -15680,13 +15749,12 @@ mod tests {
                 let dns = recorder.evidence_from_state(&ObservationState::default(), "active");
                 assert_eq!(dns.hosted_egress_active, active);
                 assert_eq!(dns.protection_available, protected);
-                assert_eq!(
-                    report["limitations"]
+                assert!(
+                    !report["limitations"]
                         .as_array()
                         .unwrap()
                         .iter()
-                        .any(|entry| { entry == "hosted_egress_compatibility_reduces_assurance" }),
-                    enabled
+                        .any(|entry| entry == "hosted_egress_compatibility_reduces_assurance")
                 );
             }
         }
@@ -15702,7 +15770,7 @@ mod tests {
         assert_eq!(scope.ready_status(), PROTECTED_DEGRADED_BLOCK_READY_STATUS);
         assert_eq!(scope.resident_status(), "resident_degraded");
         assert_eq!(scope.lockdown_posture(), LockdownPosture::UnsafePreserve);
-        assert!(!scope.dns_scope().protection_available(false));
+        assert!(!scope.dns_scope().protection_available());
         assert_eq!(evidence.status, PROTECTED_DEGRADED_BLOCK_STATUS);
         assert!(!evidence.protection_available);
         assert!(

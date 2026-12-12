@@ -53,7 +53,7 @@ In Fence's own CI, `Hosted runner inventory diagnostic` describes the preflight 
 
 If the native service already started, check `service_diagnostic` in the integration log. These tests use the Action's checks for recognized failure labels. Missing or ambiguous details leave the cause unverified and the job failed.
 
-`hosted_egress_unverified` means Fence couldn't confirm the optional hosted service pair. `hosted_egress_guard_unverified` means Fence couldn't verify the directory mounts or their cleanup. A TCP rejection alone doesn't identify the pair. Check the [security tradeoff](security.md#hosted-networking) before opting in. A successful setup logs `hosted_egress_active=true` only when Fence actually recognized the pair. `hosted_listener_startup=verified_after_retry` means the proxy was missing from an early scan and later passed two consecutive checks.
+`hosted_egress_unverified` means Fence couldn't confirm the hosted service pair or its startup settings. `hosted_egress_guard_unverified` means Fence couldn't verify the startup files, existing references, immutable flags, read-only mounts or their cleanup. The hosted filter and challenge errors mean Fence couldn't verify isolation or clean up a provisional rule. A TCP rejection alone doesn't identify the pair. See [automatic isolation](security.md#hosted-networking). A successful setup logs `hosted_egress_active=true` only when Fence actually recognized the pair. `hosted_listener_startup=verified_after_retry` means the proxy was missing from an early scan and later passed two consecutive checks.
 
 `local_control_inventory_unavailable` means Fence could not fully inspect local services and their socket owners. Fence retries read failures within a fixed limit. At startup, it can also retry if the only missing detail is who owns a known socket. It won't accept an unexpected owner or start with incomplete checks, even in audit mode. The setup error can include the scan status, attempt count, and fixed reason codes, without process names or paths. An allowlist change will not fix this error.
 
@@ -75,7 +75,7 @@ When the samples match, socket ownership is the only unavailable input, and the 
 - `executable_unverified` and `cgroup_unverified` mean Fence could not verify an owner's executable or control group.
 - `retry_inventory_mismatch` means that even after allowing for the missing owner, the inventory did not match what that startup check permits.
 
-With `allow_hosted_egress: true`, the same list can include the first hosted check that failed. A failed read alone doesn't prove a service appeared, disappeared or changed.
+On Azure, the same list can include the first hosted check that failed. After readiness, `first_failed_local_control_scan.hosted_guard_failure` can identify the first failed hosted recheck when ownership is unavailable. A failed read alone doesn't prove a service appeared, disappeared or changed.
 
 | Hosted reason | What Fence observed |
 | --- | --- |
@@ -84,7 +84,8 @@ With `allow_hosted_egress: true`, the same list can include the first hosted che
 | `hosted_pair_unverified` | Fence couldn't reverify a previously active pair. |
 | `hosted_pair_missing` | Both previously active services were absent. |
 | `hosted_service_changed` | A service identity differed from the one Fence recorded at startup. |
-| `hosted_directory_guard_unverified` | Fence couldn't verify the directory mounts still protected the original directories. |
+| `hosted_directory_guard_unverified` | Fence couldn't verify the original file protections and read-only mounts. |
+| `hosted_filter_unverified` | Fence couldn't verify the service groups, isolation rules or listener check. |
 | `hosted_listener_missing` | A previously verified proxy listener disappeared. |
 | `hosted_listener_timeout` | Fence never observed the required proxy listener within the startup scan budget. |
 | `hosted_listener_late` | The proxy first matched on the final sample. Fence needed another complete pair to verify it. |

@@ -15,6 +15,7 @@ from host_observation import (
     MAX_SCHEMA4_OUTPUT_BYTES,
     UBUNTU_LAYOUTS,
     _bounded_read,
+    can_defer_hosted_ownership,
     read_ubuntu_version,
     validate_schema4_observation,
 )
@@ -26,7 +27,7 @@ UBUNTU26_SENTINELS = (
 )
 
 
-def observed_acpi(version):
+def observed_acpi(version, mode, report):
     try:
         path = os.path.join(os.environ["RUNNER_TEMP"], "fence-hosted-runner-observation.json")
         observation = json.loads(_bounded_read(path, MAX_SCHEMA4_OUTPUT_BYTES))
@@ -35,8 +36,14 @@ def observed_acpi(version):
             raise SystemExit("Ubuntu release changed since socket observation")
         inventory = observation["local_control_inventory"]
         snapshot = inventory["snapshot"]
-        if inventory["status"] != "stable" or snapshot["ownership_complete"] is not True:
-            raise SystemExit("incomplete original socket observation")
+        if inventory["status"] != "stable":
+            if not can_defer_hosted_ownership(observation):
+                raise SystemExit("incomplete original socket observation")
+            # Rollback compares Unix state outside the guard lifetime. A live
+            # Action must have resolved the deferred check in the resident.
+            if mode != "rollback" and (not isinstance(report, dict)
+                    or report.get("cloud") != "azure" or report.get("hosted_egress_active") is not True):
+                raise SystemExit("native hosted isolation was not verified")
         rows = [row for row in snapshot["unix_listeners"] if row["name_sha256"] == ACPID_SOCKET_NAME]
         if len(rows) > 1 or (rows and rows[0]["instances"] != 1):
             raise SystemExit("ambiguous original ACPI observation")
@@ -63,14 +70,14 @@ def original_socket_identity(path):
         os.close(fd)
 
 
-def check_sockets(mode):
+def check_sockets(mode, report=None):
     version = read_ubuntu_version()
     layout = UBUNTU_LAYOUTS[version]
     runner_uid = pwd.getpwnam("runner").pw_uid
     if os.geteuid() != runner_uid or runner_uid == 0:
         raise SystemExit("socket checks must run as the workflow user")
     sentinels = UBUNTU26_SENTINELS if layout == "ubuntu26" else ()
-    acpi = observed_acpi(version)
+    acpi = observed_acpi(version, mode, report)
     if acpi:
         sentinels += (("ACPI", ACPID_SOCKET_PATH),)
     digest = hashlib.sha256()

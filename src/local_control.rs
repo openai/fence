@@ -23,6 +23,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 mod hosted_pair;
+mod hosted_udp;
 mod manager_binding;
 mod tcp_mismatch;
 use tcp_mismatch::{Mismatch as TcpMismatch, Reason as ExecutableFailure};
@@ -312,6 +313,8 @@ pub struct LocalControlObservation {
     socket_probe_failure: Option<SocketProbeFailure>,
     #[serde(skip)]
     tcp_mismatch: Option<TcpMismatch>,
+    #[serde(skip)]
+    hosted_guard_failure: Option<OwnershipDetail>,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
@@ -333,6 +336,8 @@ pub(crate) struct LocalControlScanDiagnostic {
     bounds_exceeded: Vec<BoundReason>,
     #[serde(skip_serializing_if = "Option::is_none")]
     socket_probe_failure: Option<SocketProbeFailure>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hosted_guard_failure: Option<OwnershipDetail>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -368,6 +373,7 @@ enum OwnershipDetail {
     HostedPairMissing,
     HostedServiceChanged,
     HostedDirectoryGuardUnverified,
+    HostedFilterUnverified,
     HostedListenerMissing,
     HostedListenerTimeout,
     HostedListenerLate,
@@ -390,18 +396,19 @@ impl LocalControlObservation {
 
     pub(crate) fn diagnostic(&self) -> LocalControlScanDiagnostic {
         let inputs = &self.snapshot.unavailable_inputs;
+        let ownership_failed = matches!(
+            self.status,
+            ObservationStatus::Unavailable | ObservationStatus::Unstable
+        ) && inputs.contains(&UnavailableReason::SocketOwnership);
         LocalControlScanDiagnostic {
             status: self.status,
             attempts: self.attempts,
             unavailable_inputs: inputs.clone(),
             bounds_exceeded: self.snapshot.bounds_exceeded.clone(),
             socket_probe_failure: self.socket_probe_failure.filter(|_| {
-                matches!(
-                    self.status,
-                    ObservationStatus::Unavailable | ObservationStatus::Unstable
-                ) && inputs.contains(&UnavailableReason::UnixReachability)
-                    && inputs.contains(&UnavailableReason::SocketOwnership)
+                ownership_failed && inputs.contains(&UnavailableReason::UnixReachability)
             }),
+            hosted_guard_failure: self.hosted_guard_failure.filter(|_| ownership_failed),
         }
     }
 
@@ -679,6 +686,7 @@ fn lockdown_removals_match(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn verify_reviewed_local_control_observation(
     accepted_inventory: &AcceptedLocalControlInventoryV2,
     observed: &LocalControlObservation,
@@ -1561,7 +1569,9 @@ impl PrivateSnapshot {
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 struct ParsedTcpListener {
+    address: IpAddr,
     cookie: u64,
+    cgroup_id: Option<u64>,
     inode: u64,
     socket_uid: u32,
     family: InternetAddressFamily,
@@ -1594,14 +1604,17 @@ enum AcquisitionError {
 
 type HostedBindings = [Option<ParsedTcpListener>; 2];
 
-// This is a separate, explicitly reduced-assurance observation. Never add
-// these services to the trusted executable list or start either executable.
+// Isolate the verified pair without adding the services to the trusted
+// executable list or launching either binary.
 pub(crate) struct HostedEgress {
     pair: Option<hosted_pair::HostedPair>,
+    relay: std::sync::OnceLock<hosted_pair::Relay>,
     guards: std::sync::Mutex<Vec<hosted_pair::Guard>>,
     committed: std::sync::OnceLock<()>,
     proxy: std::sync::OnceLock<ParsedTcpListener>,
     resolver: std::sync::OnceLock<Option<ParsedTcpListener>>,
+    udp: std::sync::OnceLock<HostedBindings>,
+    late_resolver: std::sync::OnceLock<ParsedTcpListener>,
     // Evidence only. Never consulted when matching or deciding to retry.
     listener_retried: std::sync::OnceLock<()>,
     drift: std::sync::OnceLock<()>,
@@ -1622,10 +1635,13 @@ impl HostedEgress {
             .hosted_egress
             .set(Self {
                 pair,
+                relay: Default::default(),
                 guards: Default::default(),
                 committed: Default::default(),
                 proxy: Default::default(),
                 resolver: Default::default(),
+                udp: Default::default(),
+                late_resolver: Default::default(),
                 listener_retried: Default::default(),
                 drift: std::sync::OnceLock::new(),
                 first_failure: Default::default(),
@@ -1633,12 +1649,37 @@ impl HostedEgress {
             .map_err(|_| ())
     }
 
-    pub(crate) fn install_guards(&self, tools: &TrustedExecutableSet) -> Result<(), ()> {
+    pub(crate) fn install_guards(
+        &self,
+        tools: &TrustedExecutableSet,
+        audit: bool,
+    ) -> Result<(), &'static str> {
+        const FAILED: &str = "hosted_egress_guard_unverified";
         if let Some(pair) = &self.pair {
-            let mut guards = self.guards.lock().map_err(|_| ())?;
-            pair.install_guards(tools, &mut guards)?;
+            let mut guards = self.guards.lock().map_err(|_| FAILED)?;
+            pair.install_guards(tools, &mut guards)
+                .map_err(|_| FAILED)?;
+            self.relay
+                .set(hosted_pair::Relay::install(tools, audit)?)
+                .map_err(|_| FAILED)?;
         }
-        self.verify(tools).then_some(()).ok_or(())
+        self.verify(tools).then_some(()).ok_or(FAILED)
+    }
+
+    pub(crate) fn test_relay(&self, tools: &TrustedExecutableSet) -> Result<(), ()> {
+        if self.active() {
+            let relay = self.relay.get().ok_or(())?;
+            self.udp.get().ok_or(())?;
+            let check = |i, row: &ParsedTcpListener| {
+                relay.challenge(tools, i, (row.address, row.port).into())?;
+                verify_challenged_socket(row)
+            };
+            check(0, self.proxy.get().ok_or(())?)?;
+            if let Some(resolver) = self.resolver.get().ok_or(())? {
+                check(1, resolver)?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn commit_no_restore(&self) {
@@ -1651,7 +1692,7 @@ impl HostedEgress {
         }
         let _ = self.drift.set(());
         let mut guards = self.guards.lock().map_err(|_| ())?;
-        let mut result = Ok(());
+        let mut result = self.relay.get().map_or(Ok(()), |rule| rule.rollback(tools));
         for guard in guards.iter_mut().rev() {
             if guard.rollback(tools).is_err() {
                 result = Err(());
@@ -1664,7 +1705,7 @@ impl HostedEgress {
         self.pair.is_some()
     }
 
-    fn verify(&self, tools: &TrustedExecutableSet) -> bool {
+    pub(crate) fn verify(&self, tools: &TrustedExecutableSet) -> bool {
         if self.drift.get().is_some() {
             return false;
         }
@@ -1686,7 +1727,22 @@ impl HostedEgress {
                 .guards
                 .lock()
                 .map_err(|_| OwnershipDetail::HostedDirectoryGuardUnverified)
-                .and_then(|guards| pair.recheck(&guards, capture)),
+                .and_then(|mut guards| {
+                    for guard in guards.iter() {
+                        guard
+                            .verify_protection(tools, deadline)
+                            .map_err(|_| OwnershipDetail::HostedDirectoryGuardUnverified)?;
+                    }
+                    pair.recheck(&mut guards, capture)
+                })
+                .and_then(|()| {
+                    self.relay
+                        .get()
+                        .ok_or(())
+                        .and_then(|guard| guard.verify(tools, deadline))
+                        .map(|_| ())
+                        .map_err(|_| OwnershipDetail::HostedFilterUnverified)
+                }),
             None => hosted_pair::HostedPair::recheck_absence(capture()),
         }
     }
@@ -1700,6 +1756,34 @@ impl HostedEgress {
         self.listener_retried.get().is_some()
     }
 
+    // Socket creation and descriptor ownership are independent. Inherited
+    // descriptors must also belong to the service group pinned by the filter.
+    fn pin_sockets(
+        &self,
+        groups: [u64; 2],
+        tcp: &HostedBindings,
+        udp: HostedBindings,
+    ) -> Result<(), OwnershipDetail> {
+        let mut seen = BTreeSet::new();
+        for (role, row) in tcp.iter().enumerate().chain(udp.iter().map(|row| (1, row))) {
+            if let Some(socket) = row {
+                if groups[role] == 0 || socket.cgroup_id != Some(groups[role]) {
+                    return Err(OwnershipDetail::HostedListenerUnverified);
+                }
+                if !seen.insert(socket.cookie) {
+                    return Err(OwnershipDetail::HostedListenerDuplicate);
+                }
+            }
+        }
+        if udp.iter().all(Option::is_none) {
+            return Err(OwnershipDetail::HostedListenerMissing);
+        }
+        if self.udp.get_or_init(|| udp.clone()) != &udp {
+            return Err(OwnershipDetail::HostedListenerChanged);
+        }
+        Ok(())
+    }
+
     fn observe_bindings(&self, [proxy, resolver]: &HostedBindings) -> HostedBinding {
         // Pin the optional resolver (including absence) even while the proxy starts.
         if self.drift.get().is_some() {
@@ -1707,7 +1791,13 @@ impl HostedEgress {
         }
         if matches!((proxy, resolver), (Some(a), Some(b)) if a.cookie == b.cookie) {
             self.reject_binding(OwnershipDetail::HostedListenerDuplicate);
-        } else if self.resolver.get_or_init(|| resolver.clone()) != resolver {
+        } else if self
+            .resolver
+            .get_or_init(|| resolver.clone())
+            .as_ref()
+            .or_else(|| self.late_resolver.get())
+            != resolver.as_ref()
+        {
             self.reject_binding(OwnershipDetail::HostedListenerChanged);
         } else if let Some(proxy) = proxy {
             if self.proxy.get_or_init(|| proxy.clone()) == proxy {
@@ -1812,9 +1902,44 @@ fn hosted_after_timeout(
 struct HostedScan<'a> {
     guard: &'a HostedEgress,
     recheck: &'a dyn Fn() -> bool,
+    challenge: &'a dyn Fn(&ParsedTcpListener) -> bool,
 }
 
 impl HostedScan<'_> {
+    // Only the first TCP appearance on an already pinned UDP DNS endpoint
+    // can qualify. The original filter must cover the entire transition.
+    fn check_new_resolver(&self, first: &PrivateSnapshot, second: &PrivateSnapshot) {
+        let guard = self.guard;
+        if guard.resolver.get() != Some(&None)
+            || guard.late_resolver.get().is_some()
+            || guard.drift.get().is_some()
+        {
+            return;
+        }
+        let Some(row) = &second.hosted_sockets[1] else {
+            return;
+        };
+        if first.hosted_sockets != second.hosted_sockets
+            || first.security_relevant_stability_key() != second.security_relevant_stability_key()
+            || public_snapshot(second.clone()).scan_status != ScanStatus::WithinBounds
+            || guard.proxy.get().is_none()
+            || guard.proxy.get() != second.hosted_sockets[0].as_ref()
+            || !guard.udp.get().is_some_and(|pins| {
+                pins.iter().flatten().any(|udp| {
+                    udp.address == row.address
+                        && udp.port == row.port
+                        && udp.cgroup_id == row.cgroup_id
+                })
+            })
+        {
+            guard.reject_binding(OwnershipDetail::HostedListenerChanged);
+        } else if !(self.recheck)() || !(self.challenge)(row) || !(self.recheck)() {
+            guard.reject_binding(OwnershipDetail::HostedFilterUnverified);
+        } else if guard.late_resolver.set(row.clone()).is_err() {
+            guard.reject_binding(OwnershipDetail::HostedListenerChanged);
+        }
+    }
+
     fn check_pair(
         &self,
         first: &PrivateSnapshot,
@@ -1823,6 +1948,7 @@ impl HostedScan<'_> {
         attempt: u32,
     ) -> HostedBinding {
         use HostedBinding::*;
+        self.check_new_resolver(first, second);
         let a = self.guard.observe_bindings(&first.hosted_sockets);
         let b = self.guard.observe_bindings(&second.hosted_sockets);
         match (a, b) {
@@ -1892,6 +2018,20 @@ fn hosted_socket(
     }
 }
 
+fn verify_challenged_socket(row: &ParsedTcpListener) -> Result<(), ()> {
+    let rows =
+        read_tcp_listeners(row.family, Instant::now() + SOCKET_PROBE_TIMEOUT).map_err(|_| ())?;
+    unchanged_listener(row, &rows).then_some(()).ok_or(())
+}
+
+fn unchanged_listener(expected: &ParsedTcpListener, rows: &[ParsedTcpListener]) -> bool {
+    let mut candidates = rows.iter().filter(|row| {
+        row.port == expected.port
+            && (row.address.is_unspecified() || row.address == expected.address)
+    });
+    candidates.next() == Some(expected) && candidates.next().is_none()
+}
+
 pub(crate) fn observe_local_control_inventory(
     proc_root: &Path,
     socket_access: &dyn UnixSocketAccess,
@@ -1903,6 +2043,16 @@ pub(crate) fn observe_local_control_inventory(
     let ubuntu26 = tools.uses_ubuntu26_layout();
     let hosted = tools.hosted_egress.get().filter(|guard| guard.active());
     let recheck = || hosted.is_some_and(|guard| guard.verify(tools));
+    let challenge = |row: &ParsedTcpListener| {
+        hosted
+            .and_then(|guard| guard.relay.get())
+            .is_some_and(|relay| {
+                relay
+                    .challenge(tools, 1, (row.address, row.port).into())
+                    .and_then(|()| verify_challenged_socket(row))
+                    .is_ok()
+            })
+    };
     let deadline = Instant::now() + OBSERVATION_TIMEOUT;
     let capture = |limit: Option<Instant>| {
         collect_private_snapshot(
@@ -1922,6 +2072,7 @@ pub(crate) fn observe_local_control_inventory(
         hosted.map(|guard| HostedScan {
             guard,
             recheck: &recheck,
+            challenge: &challenge,
         }),
     );
     let mut hosted_failure = None;
@@ -1992,6 +2143,13 @@ pub(crate) fn observe_local_control_inventory(
                 serde_json::json!(outcome);
         }
         let _ = writeln!(std::io::stderr().lock(), "{diagnostic}");
+    }
+    // Keep the first rejected guard check in resident evidence only.
+    if startup_check.is_none()
+        && let Some(guard) = tools.hosted_egress.get()
+        && guard.committed.get().is_some()
+    {
+        observed.hosted_guard_failure = hosted_failure;
     }
     observed
 }
@@ -2449,6 +2607,7 @@ where
                 snapshot,
                 tcp_mismatch,
                 socket_probe_failure: socket_access.first_probe_failure(),
+                hosted_guard_failure: None,
             };
         }
     }
@@ -2461,6 +2620,7 @@ where
         snapshot: public_snapshot(last),
         tcp_mismatch: None,
         socket_probe_failure: socket_access.first_probe_failure(),
+        hosted_guard_failure: None,
     }
 }
 
@@ -2508,6 +2668,15 @@ fn collect_private_snapshot(
         }
     }
 
+    let udp = if let Some(guard) = hosted {
+        hosted_udp::read(deadline).unwrap_or_else(|_| {
+            guard.reject_binding(OwnershipDetail::HostedListenerUnverified);
+            unavailable.insert(UnavailableReason::SocketOwnership);
+            Vec::new()
+        })
+    } else {
+        Vec::new()
+    };
     let mut seen_inodes = BTreeSet::new();
     unix.retain(|listener| {
         if listener.inode == 0 || !seen_inodes.insert(listener.inode) {
@@ -2525,10 +2694,17 @@ fn collect_private_snapshot(
             true
         }
     });
+    if udp.iter().any(|row| !seen_inodes.insert(row.inode)) {
+        unavailable.insert(UnavailableReason::SocketOwnership);
+        if let Some(guard) = hosted {
+            guard.reject_binding(OwnershipDetail::HostedListenerDuplicate);
+        }
+    }
     let relevant_inodes = unix
         .iter()
         .map(|listener| listener.inode)
         .chain(all_tcp.iter().map(|listener| listener.inode))
+        .chain(udp.iter().map(|listener| listener.inode))
         .collect::<BTreeSet<_>>();
     let shared_inodes = unix
         .iter()
@@ -2549,6 +2725,9 @@ fn collect_private_snapshot(
         })
         .collect();
     let scan = scan_processes(proc_root, &relevant_inodes, &shared_inodes, ubuntu26);
+    let verified_udp = hosted
+        .and_then(|guard| guard.pair.as_ref())
+        .map(|pair| hosted_udp::verify(&udp, &scan, pair, current_fence, &mut bounds));
     unavailable.extend(scan.unavailable_inputs.iter().copied());
     bounds.extend(scan.bounds_exceeded);
 
@@ -2763,6 +2942,19 @@ fn collect_private_snapshot(
         });
     }
 
+    if let (Some(guard), Some(bindings)) = (hosted, verified_udp)
+        && let Err(reason) = bindings.and_then(|udp| {
+            let groups = guard
+                .relay
+                .get()
+                .and_then(|relay| relay.group_ids().ok())
+                .ok_or(OwnershipDetail::HostedFilterUnverified)?;
+            guard.pin_sockets(groups, &hosted_sockets, udp)
+        })
+    {
+        guard.reject_binding(reason);
+        unavailable.insert(UnavailableReason::SocketOwnership);
+    }
     unix_listeners.sort_by(private_unix_sort);
     tcp_listeners.sort_by(private_tcp_sort);
     excluded_unix_listeners.sort_by(excluded_unix_sort);
@@ -4141,8 +4333,14 @@ fn kernel_bindings(path: &str, inodes: &BTreeSet<u64>) -> Option<BTreeMap<u64, B
     (Instant::now() < deadline).then_some(result)
 }
 
-fn tcp_diag_request(family: InternetAddressFamily, port_id: u32) -> [u8; 72] {
-    // nlmsghdr followed by inet_diag_req_v2: all addresses, ports and owners.
+#[derive(Clone, Copy)]
+enum InetQuery {
+    TcpListeners,
+    UdpDns,
+}
+
+fn inet_diag_request(family: InternetAddressFamily, port_id: u32, query: InetQuery) -> [u8; 72] {
+    // nlmsghdr followed by inet_diag_req_v2: all addresses and owners.
     let mut request = [0_u8; 72];
     let length = request.len() as u32;
     request[..4].copy_from_slice(&length.to_ne_bytes());
@@ -4152,8 +4350,19 @@ fn tcp_diag_request(family: InternetAddressFamily, port_id: u32) -> [u8; 72] {
     request[8..12].copy_from_slice(&TCP_DIAG_SEQUENCE.to_ne_bytes());
     request[12..16].copy_from_slice(&port_id.to_ne_bytes());
     request[16] = family.diag_family();
-    request[17] = libc::IPPROTO_TCP as u8;
-    request[20..24].copy_from_slice(&(1_u32 << TCP_LISTEN_STATE).to_ne_bytes());
+    match query {
+        InetQuery::TcpListeners => {
+            request[17] = libc::IPPROTO_TCP as u8;
+            request[20..24].copy_from_slice(&(1_u32 << TCP_LISTEN_STATE).to_ne_bytes());
+        }
+        InetQuery::UdpDns => {
+            // Request every state on the local DNS port, including connected
+            // sockets which could shadow a listener for selected senders.
+            request[17] = libc::IPPROTO_UDP as u8;
+            request[20..24].copy_from_slice(&u32::MAX.to_ne_bytes());
+            request[24..26].copy_from_slice(&53_u16.to_be_bytes());
+        }
+    }
     request[64..].fill(0xff); // INET_DIAG_NOCOOKIE
     request
 }
@@ -4164,11 +4373,19 @@ fn read_tcp_listeners(
     family: InternetAddressFamily,
     deadline: Instant,
 ) -> Result<Vec<ParsedTcpListener>, AcquisitionError> {
+    read_inet_listeners(family, deadline, InetQuery::TcpListeners)
+}
+
+fn read_inet_listeners(
+    family: InternetAddressFamily,
+    deadline: Instant,
+    query: InetQuery,
+) -> Result<Vec<ParsedTcpListener>, AcquisitionError> {
     let mut socket = Socket::new(NETLINK_SOCK_DIAG).map_err(acquisition_io)?;
     let port_id = socket.bind_auto().map_err(acquisition_io)?.port_number();
     let kernel = SocketAddr::new(0, 0);
 
-    let request = tcp_diag_request(family, port_id);
+    let request = inet_diag_request(family, port_id, query);
     let sent = socket
         .send_to(&request, &kernel, libc::MSG_DONTWAIT)
         .map_err(acquisition_io)?;
@@ -4198,7 +4415,7 @@ fn read_tcp_listeners(
         remaining = remaining
             .checked_sub(length)
             .ok_or(AcquisitionError::TooLarge)?;
-        if parse_tcp_diag_datagram(bytes, family, port_id, &mut rows)? {
+        if parse_inet_diag_datagram(bytes, family, port_id, query, &mut rows)? {
             return Ok(rows);
         }
     }
@@ -4206,10 +4423,11 @@ fn read_tcp_listeners(
 }
 
 // Return true only for a successful NLMSG_DONE at the end of the datagram.
-fn parse_tcp_diag_datagram(
+fn parse_inet_diag_datagram(
     mut bytes: &[u8],
     family: InternetAddressFamily,
     port_id: u32,
+    query: InetQuery,
     rows: &mut Vec<ParsedTcpListener>,
 ) -> Result<bool, AcquisitionError> {
     let malformed = AcquisitionError::Malformed;
@@ -4249,22 +4467,49 @@ fn parse_tcp_diag_datagram(
         if rows.len() >= MAX_TCP_DIAG_ROWS {
             return Err(AcquisitionError::TooLarge);
         }
-        rows.push(parse_diag_listener(payload, family)?);
+        rows.push(parse_diag_listener(payload, family, query)?);
         if bytes.is_empty() {
             return Ok(false);
         }
     }
 }
 
+// Linux INET_DIAG_CGROUP_ID identifies the socket's original group, which
+// can differ from the process now holding its descriptor.
+fn socket_cgroup(mut attrs: &[u8]) -> Result<Option<u64>, AcquisitionError> {
+    const INET_DIAG_CGROUP_ID: u16 = 21;
+    let invalid = AcquisitionError::Malformed;
+    let mut id = None;
+    while !attrs.is_empty() {
+        let hdr = attrs.first_chunk::<4>().ok_or(invalid)?;
+        let length = usize::from(u16::from_ne_bytes([hdr[0], hdr[1]]));
+        let kind = u16::from_ne_bytes([hdr[2], hdr[3]]);
+        let value = attrs.get(4..length).ok_or(invalid)?;
+        attrs = attrs.get(length.next_multiple_of(4)..).ok_or(invalid)?;
+        if kind & 0x3fff == INET_DIAG_CGROUP_ID {
+            if kind != INET_DIAG_CGROUP_ID || id.is_some() {
+                return Err(invalid);
+            }
+            id = Some(u64::from_ne_bytes(value.try_into().map_err(|_| invalid)?));
+        }
+    }
+    Ok(id)
+}
+
 fn parse_diag_listener(
     payload: &[u8],
     family: InternetAddressFamily,
+    query: InetQuery,
 ) -> Result<ParsedTcpListener, AcquisitionError> {
-    // inet_diag_msg; ignore optional attributes following the fixed fields.
+    // inet_diag_msg, followed by aligned netlink attributes.
     let msg = payload
         .first_chunk::<72>()
         .ok_or(AcquisitionError::Malformed)?;
-    if msg[0] != family.diag_family() || msg[1] != TCP_LISTEN_STATE {
+    let valid = match query {
+        InetQuery::TcpListeners => msg[1] == TCP_LISTEN_STATE,
+        InetQuery::UdpDns => hosted_udp::unconnected_dns(msg),
+    };
+    if msg[0] != family.diag_family() || !valid {
         return Err(AcquisitionError::Malformed);
     }
     let address: IpAddr = match family {
@@ -4274,7 +4519,9 @@ fn parse_diag_listener(
         }
     };
     Ok(ParsedTcpListener {
+        address,
         cookie: u64::from_ne_bytes(msg[44..52].try_into().unwrap()),
+        cgroup_id: socket_cgroup(&payload[msg.len()..])?,
         family,
         bind_class: if address.is_unspecified() {
             BindClass::Wildcard
@@ -5353,6 +5600,7 @@ mod tests {
             interval_milliseconds: 50,
             limits: LocalControlLimits::reviewed(),
             socket_probe_failure: None,
+            hosted_guard_failure: None,
             tcp_mismatch: None,
             snapshot: LocalControlSnapshot {
                 ubuntu26: false,
@@ -5438,7 +5686,7 @@ mod tests {
         }
     }
 
-    fn private_owner(uid: u32, reviewed: bool, pins: &[u32]) -> PrivateOwner {
+    pub(super) fn private_owner(uid: u32, reviewed: bool, pins: &[u32]) -> PrivateOwner {
         let (executable, cgroup) = if reviewed {
             ("/usr/lib/systemd/systemd", "/init.scope")
         } else {
@@ -5468,7 +5716,9 @@ mod tests {
 
     fn hosted_proxy() -> ParsedTcpListener {
         ParsedTcpListener {
+            address: Ipv4Addr::LOCALHOST.into(),
             cookie: 31,
+            cgroup_id: Some(41),
             inode: 42,
             socket_uid: 0,
             family: InternetAddressFamily::Ipv4,
@@ -5541,10 +5791,13 @@ mod tests {
     fn hosted_guard() -> HostedEgress {
         HostedEgress {
             pair: None,
+            relay: Default::default(),
             guards: Default::default(),
             committed: Default::default(),
             proxy: Default::default(),
             resolver: Default::default(),
+            udp: Default::default(),
+            late_resolver: Default::default(),
             listener_retried: Default::default(),
             drift: Default::default(),
             first_failure: Default::default(),
@@ -5558,6 +5811,7 @@ mod tests {
                 proxy.then(hosted_proxy),
                 resolver.then(|| ParsedTcpListener {
                     cookie: 13,
+                    cgroup_id: Some(42),
                     inode: 46,
                     port: 53,
                     ..hosted_proxy()
@@ -5579,7 +5833,11 @@ mod tests {
             || {},
             retry,
             &TestSocketAccess::default(),
-            Some(HostedScan { guard, recheck }),
+            Some(HostedScan {
+                guard,
+                recheck,
+                challenge: &|_| false,
+            }),
         );
         assert!(samples.next().is_none(), "unused hosted samples");
         observed
@@ -5888,6 +6146,179 @@ mod tests {
     }
 
     #[test]
+    fn unverified_late_resolver_latches_drift() {
+        let guard = hosted_guard();
+        let initial = hosted_sample(true, false).hosted_sockets;
+        let late = hosted_sample(true, true).hosted_sockets;
+        assert_eq!(guard.observe_bindings(&initial), HostedBinding::Verified);
+        guard.commit_no_restore();
+        assert_eq!(guard.observe_bindings(&late), HostedBinding::Rejected);
+        assert_eq!(
+            guard.first_failure.get(),
+            Some(&OwnershipDetail::HostedListenerChanged)
+        );
+        assert_eq!(guard.observe_bindings(&initial), HostedBinding::Rejected);
+    }
+
+    #[test]
+    fn challenge_cannot_confirm_a_replaced_or_ambiguous_socket() {
+        let row = hosted_proxy();
+        assert!(unchanged_listener(&row, std::slice::from_ref(&row)));
+        assert!(!unchanged_listener(&row, &[]));
+        let mut other = row.clone();
+        other.cookie += 1;
+        assert!(!unchanged_listener(&row, std::slice::from_ref(&other)));
+        other.address = Ipv4Addr::UNSPECIFIED.into();
+        assert!(!unchanged_listener(&row, &[row.clone(), other]));
+    }
+
+    #[test]
+    fn hosted_group_and_udp_pins_reject_missing_inherited_or_replaced_sockets() {
+        let guard = hosted_guard();
+        let tcp = hosted_sample(true, true).hosted_sockets;
+        let dns = ParsedTcpListener {
+            cookie: 73,
+            inode: 83,
+            ..tcp[1].clone().unwrap()
+        };
+        let pin = |row| guard.pin_sockets([41, 42], &tcp, [row, None]);
+        assert!(pin(Some(dns.clone())).is_ok());
+        assert!(pin(None).is_err());
+        for changed in [
+            ParsedTcpListener {
+                cookie: 13,
+                ..dns.clone()
+            },
+            ParsedTcpListener {
+                cgroup_id: None,
+                ..dns.clone()
+            },
+            ParsedTcpListener {
+                cgroup_id: Some(41),
+                ..dns.clone()
+            },
+            ParsedTcpListener {
+                inode: 84,
+                ..dns.clone()
+            },
+            ParsedTcpListener {
+                cookie: 75,
+                ..dns.clone()
+            },
+        ] {
+            assert!(pin(Some(changed)).is_err());
+        }
+        let udp = [Some(dns), None];
+        assert!(
+            hosted_guard()
+                .pin_sockets([43, 42], &tcp, udp.clone())
+                .is_err()
+        );
+        assert!(guard.pin_sockets([41, 42], &tcp, udp).is_ok());
+    }
+
+    #[test]
+    fn late_resolver_must_pass_a_single_verified_transition() {
+        let initial = hosted_sample(true, false);
+        let late = hosted_sample(true, true);
+        let dns = ParsedTcpListener {
+            cookie: 73,
+            inode: 83,
+            ..late.hosted_sockets[1].clone().unwrap()
+        };
+        for committed in [false, true] {
+            for failure in [
+                "none",
+                "challenge",
+                "guard",
+                "mixed",
+                "address",
+                "incomplete",
+            ] {
+                let guard = hosted_guard();
+                let mut udp = dns.clone();
+                if failure == "address" {
+                    udp.address = [127, 0, 0, 2].into();
+                }
+                guard
+                    .pin_sockets([41, 42], &initial.hosted_sockets, [Some(udp), None])
+                    .unwrap();
+                assert_eq!(
+                    guard.observe_bindings(&initial.hosted_sockets),
+                    HostedBinding::Verified
+                );
+                if committed {
+                    guard.commit_no_restore();
+                }
+                let calls = std::cell::Cell::new(0);
+                let scan = HostedScan {
+                    guard: &guard,
+                    recheck: &|| failure != "guard",
+                    challenge: &|_| {
+                        calls.set(calls.get() + 1);
+                        failure != "challenge"
+                    },
+                };
+                let mut second = late.clone();
+                if failure == "incomplete" {
+                    second
+                        .unavailable_inputs
+                        .insert(UnavailableReason::SocketOwnership);
+                }
+                let first = if failure == "mixed" {
+                    &initial
+                } else {
+                    &second
+                };
+                let check = |a, b| scan.check_pair(a, b, MissingOwnerRetry::Never, 1);
+                if failure == "none" {
+                    assert_eq!(check(first, &second), HostedBinding::Verified);
+                    assert_eq!(check(&late, &late), HostedBinding::Verified);
+                    assert_eq!(calls.get(), 1);
+                    assert_eq!(check(&initial, &initial), HostedBinding::Rejected);
+                } else {
+                    assert_eq!(check(first, &second), HostedBinding::Rejected);
+                }
+                assert_eq!(check(&late, &late), HostedBinding::Rejected);
+            }
+        }
+    }
+
+    #[test]
+    fn resident_scan_preserves_only_the_first_failed_hosted_guard() {
+        let guard = hosted_guard();
+        guard.commit_no_restore();
+        guard.reject_binding(OwnershipDetail::HostedFilterUnverified);
+        guard.reject_binding(OwnershipDetail::HostedServiceChanged);
+        let mut observed = accepted_observation();
+        let mut baseline = observed.snapshot.clone();
+        observed.hosted_guard_failure = guard.first_failure.get().copied();
+        assert!(observed.diagnostic().hosted_guard_failure.is_none());
+        observed.status = ObservationStatus::Unavailable;
+        observed.snapshot.scan_status = ScanStatus::Unavailable;
+        observed.snapshot.ownership_complete = false;
+        observed.snapshot.unavailable_inputs = vec![UnavailableReason::ProcessFdScan];
+        assert!(observed.diagnostic().hosted_guard_failure.is_none());
+        observed.snapshot.unavailable_inputs = vec![UnavailableReason::SocketOwnership];
+        let mut first = None;
+        for detail in [observed.hosted_guard_failure, None] {
+            observed.hosted_guard_failure = detail;
+            let error = observed
+                .verify_resident_baseline(&mut baseline, &mut first)
+                .unwrap_err();
+            assert_eq!(error.code, "local_control_inventory_unavailable");
+        }
+        assert_eq!(
+            serde_json::json!(first),
+            serde_json::json!({
+                "status": "unavailable", "attempts": 1, "bounds_exceeded": [],
+                "unavailable_inputs": ["socket_ownership"],
+                "hosted_guard_failure": "hosted_filter_unverified",
+            })
+        );
+    }
+
+    #[test]
     fn hosted_failure_explains_only_a_failed_startup_ownership_check() {
         use OwnershipDetail::*;
         let mut observed = accepted_observation();
@@ -5906,6 +6337,7 @@ mod tests {
             (HostedPairUnverified, "hosted_pair_unverified"),
             (HostedPairMissing, "hosted_pair_missing"),
             (HostedServiceChanged, "hosted_service_changed"),
+            (HostedFilterUnverified, "hosted_filter_unverified"),
             (
                 HostedDirectoryGuardUnverified,
                 "hosted_directory_guard_unverified",
@@ -7164,7 +7596,7 @@ mod tests {
             serde_json::from_str(include_str!("../tests/fixtures/tcp-listeners.json")).unwrap();
         for case in cases {
             let family = parse_family(&case.family).unwrap();
-            let request = tcp_diag_request(family, 42);
+            let request = inet_diag_request(family, 42, InetQuery::TcpListeners);
             let mut message = [0_u8; 72];
             match case.address {
                 IpAddr::V4(ip) => {
@@ -7187,7 +7619,7 @@ mod tests {
             message[4..6].copy_from_slice(&8080_u16.to_be_bytes());
             message[64..68].copy_from_slice(&case.socket_uid.to_ne_bytes());
             message[68..72].copy_from_slice(&42_u32.to_ne_bytes());
-            let listener = parse_diag_listener(&message, family).unwrap();
+            let listener = parse_diag_listener(&message, family, InetQuery::TcpListeners).unwrap();
             assert_eq!(
                 listener.bind_class,
                 parse_bind_class(&case.bind_class).unwrap()
@@ -7224,7 +7656,9 @@ mod tests {
             let matched = rows.iter().find(|row| row.inode == expected.ino()).unwrap();
             assert!(!matches!(matched.cookie, 0 | u64::MAX));
             assert!(rows.contains(&ParsedTcpListener {
+                address: address.ip(),
                 cookie: matched.cookie,
+                cgroup_id: matched.cgroup_id,
                 inode: expected.ino(),
                 socket_uid: expected.uid(),
                 family,
@@ -7257,7 +7691,9 @@ mod tests {
         listener[16] = family.diag_family();
         listener[17] = TCP_LISTEN_STATE;
         let done = header(20, libc::NLMSG_DONE as u16);
-        let parse = |bytes: &[u8]| parse_tcp_diag_datagram(bytes, family, port_id, &mut Vec::new());
+        let query = InetQuery::TcpListeners;
+        let parse =
+            |bytes: &[u8]| parse_inet_diag_datagram(bytes, family, port_id, query, &mut Vec::new());
         assert_eq!(parse(&listener), Ok(false));
         assert_eq!(parse(&[listener.as_slice(), &done].concat()), Ok(true));
         assert_eq!(parse(&done), Ok(true)); // no listeners is also a complete dump
@@ -7300,12 +7736,12 @@ mod tests {
         let mut rows = Vec::new();
         for _ in 0..MAX_TCP_DIAG_ROWS {
             assert_eq!(
-                parse_tcp_diag_datagram(&listener, family, port_id, &mut rows),
+                parse_inet_diag_datagram(&listener, family, port_id, query, &mut rows),
                 Ok(false)
             );
         }
         assert_eq!(
-            parse_tcp_diag_datagram(&listener, family, port_id, &mut rows),
+            parse_inet_diag_datagram(&listener, family, port_id, query, &mut rows),
             Err(AcquisitionError::TooLarge)
         );
     }
@@ -8414,7 +8850,9 @@ mod tests {
             |family, _| {
                 Ok(if family == InternetAddressFamily::Ipv4 {
                     vec![ParsedTcpListener {
+                        address: Ipv4Addr::LOCALHOST.into(),
                         cookie: 33,
+                        cgroup_id: None,
                         inode: 12345,
                         socket_uid: 0,
                         family,
