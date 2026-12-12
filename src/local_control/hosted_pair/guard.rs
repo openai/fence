@@ -163,14 +163,15 @@ impl Guard {
         })
     }
 
-    pub(in crate::local_control) fn verify(&mut self) -> bool {
+    fn mounted_tree(&self) -> Result<StartupTree, ()> {
         if !self.matches(true) {
-            return false;
+            return Err(());
         }
-        let Some(held) = &self.owned else {
-            return false;
-        };
-        let Ok(tree) = startup_tree(&held.file, Path::new(&self.path)) else {
+        startup_tree(&self.owned.as_ref().ok_or(())?.file, Path::new(&self.path))
+    }
+
+    pub(in crate::local_control) fn verify(&mut self) -> bool {
+        let Ok(tree) = self.mounted_tree() else {
             return false;
         };
         if self.startup != tree {

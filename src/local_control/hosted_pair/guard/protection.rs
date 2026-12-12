@@ -117,6 +117,11 @@ fn output_digest(
     Ok(Sha256::digest(&bytes).into())
 }
 
+enum Transition {
+    Ordinary,
+    Sealing,
+}
+
 impl Protection {
     pub(super) fn sealed(&self, id: &Identity) -> bool {
         self.pins.iter().any(|p| key(&p.original) == key(id))
@@ -127,6 +132,15 @@ impl Protection {
         old: &super::StartupTree,
         new: &super::StartupTree,
     ) -> bool {
+        self.check_tree(old, new, Transition::Ordinary)
+    }
+
+    fn check_tree(
+        &mut self,
+        old: &super::StartupTree,
+        new: &super::StartupTree,
+        transition: Transition,
+    ) -> bool {
         if old.len() != new.len() {
             return false;
         }
@@ -136,7 +150,13 @@ impl Protection {
             let Some(prev) = old.get(path) else {
                 return false;
             };
-            if prev == id {
+            // Only setting the verified flags may change a sealed object's
+            // ctime. An independent log must always prove its previous bytes.
+            if prev == id
+                || (matches!(transition, Transition::Sealing)
+                    && self.sealed(prev)
+                    && unchanged(prev, id))
+            {
                 continue;
             }
             let Some(log) = self.outputs.get(&key(prev)) else {
@@ -335,9 +355,11 @@ impl Guard {
             pin.flags = value;
         }
         let before = pins.digest()?;
-        if !self.verify() {
+        let current = self.mounted_tree()?;
+        if !pins.check_growth(&self.startup, &current) {
             return Err(());
         }
+        self.startup = current;
         // Retain rollback ownership even if a later operation fails halfway.
         self.protection = Some(pins);
         let pins = self.protection.as_mut().ok_or(())?;
@@ -350,16 +372,7 @@ impl Guard {
         pins.verify(tools, None, true)?;
         let current = startup_tree(&self.owned.as_ref().ok_or(())?.file, Path::new(&self.path))?;
         if before != pins.digest()?
-            || current.len() != self.startup.len()
-            || !current.iter().all(|(path, id)| {
-                self.startup.get(path).is_some_and(|old| {
-                    if scope.writers.contains_key(&key(old)) {
-                        old == id
-                    } else {
-                        unchanged(old, id)
-                    }
-                })
-            })
+            || !pins.check_tree(&self.startup, &current, Transition::Sealing)
         {
             return Err(());
         }
@@ -398,7 +411,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("fence-growth-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
         let path = root.join("sample.log");
-        let other = root.join("other.log");
+        let other = root.join("startup");
         std::fs::write(&path, b"one").unwrap();
         std::fs::write(&other, b"two").unwrap();
         let file = File::open(&path).unwrap();
@@ -408,7 +421,11 @@ mod tests {
         assert!(output_digest(&file, id, None, &mut 2).is_err());
         let digest = output_digest(&file, id, None, &mut 3).unwrap();
         let mut pins = Protection {
-            pins: Vec::new(),
+            pins: vec![Pin {
+                file: File::open(&other).unwrap(),
+                original: original[&other].clone(),
+                flags: 0,
+            }],
             outputs: BTreeMap::from([(key(id), Output { file, digest })]),
             changed: None,
         };
@@ -429,17 +446,35 @@ mod tests {
         tampered = first.clone();
         tampered.remove(&other);
         assert!(!pins.check_growth(&original, &tampered));
-        assert!(pins.check_growth(&original, &first));
+        assert!(pins.check_growth(&original, &first)); // before sealing
+
+        // Only the sealed input's ctime may move with the flags. Reject
+        // a bad sibling without advancing the log digest.
         append(b"three");
-        let second = tree();
-        assert!(pins.check_growth(&first, &second));
+        let mut sealed = tree();
+        sealed.get_mut(&other).unwrap().file.as_mut().unwrap().0 += 1;
+        assert!(!pins.check_growth(&first, &sealed));
+        let mut bad = sealed.clone();
+        bad.get_mut(&other).unwrap().mode ^= 1;
+        assert!(!pins.check_tree(&first, &bad, Transition::Sealing));
+        assert!(pins.check_tree(&first, &sealed, Transition::Sealing));
+
+        append(b"four");
+        let mut resident = tree();
+        resident.insert(other.clone(), sealed[&other].clone());
+        assert!(pins.check_growth(&sealed, &resident));
         std::fs::write(&other, b"twomore").unwrap();
-        assert!(!pins.check_growth(&second, &tree()));
-        for bytes in [b"one".as_slice(), b"onetwoTHREE", b"onetwoTHREEmore"] {
+        assert!(!pins.check_growth(&resident, &tree()));
+        for bytes in [
+            b"one".as_slice(),
+            b"onetwothreeFOUR",
+            b"onetwothreeFOURmore",
+        ] {
             std::fs::write(&path, bytes).unwrap();
             let mut current = tree();
-            current.insert(other.clone(), second[&other].clone());
-            assert!(!pins.check_growth(&second, &current));
+            current.insert(other.clone(), resident[&other].clone());
+            assert!(!pins.check_growth(&resident, &current));
+            assert!(!pins.check_tree(&resident, &current, Transition::Sealing));
         }
         std::fs::remove_dir_all(root).unwrap();
     }

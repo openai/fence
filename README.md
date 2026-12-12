@@ -88,7 +88,7 @@ When Fence needs to verify which process requested a storage endpoint, it asks t
 
 ## Hosted Networking
 
-On Azure Ubuntu 24.04 and 26.04, Fence automatically checks for the [hosted proxy and DNS resolver](docs/security.md#hosted-networking). When both are present, Fence protects the original startup files as well as the paths used to open them. Block mode drops traffic to and from the two services. Audit mode counts it. No extra input is needed.
+On Azure Ubuntu 24.04 and 26.04, Fence automatically checks for the [hosted proxy and DNS resolver](docs/security.md#hosted-networking). When both are present, Fence protects the original startup files as well as the paths used to open them. An independent log can grow during setup and later checks if its previous contents still match. Block mode drops traffic to and from the two services. Audit mode counts it. No extra input is needed.
 
 > [!WARNING]
 > If only one service is present or Fence can't verify isolation, setup fails. With both services present, block mode also drops new loopback TCP connections and UDP packets when it can't identify the receiver. A closed port can time out instead of immediately refusing the connection.
