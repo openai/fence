@@ -54,17 +54,23 @@ if [[ "$scenario" == "rollback" ]]; then
   [[ "$original_sockets" =~ ^(base|ubuntu26):[0-9a-f]{64}$ ]] || die "missing socket identity evidence before rollback"
   rollback_layout="${BASH_REMATCH[1]}"
 fi
-if [[ "$rollback_layout" == "ubuntu26" ]]; then
-  # Run only the two private fixtures as root. No live service sockets are borrowed.
+if [[ -n "$rollback_layout" ]]; then
+  # These root-only fixtures exercise disposable objects on the selected layout.
   lib_test="$(cargo test --frozen --lib --no-run --message-format=json |
     python3 -E -I -c 'import json,sys
 items=[item["executable"] for item in map(json.loads,sys.stdin) if item.get("executable") and item["profile"]["test"]]
 if len(items) != 1: raise SystemExit("expected one library test binary")
 print(items[0])')"
-  for fixture in local_control::manager_adapter_pins_rebound_fixture lockdown::socket_seals::tests::rebound_manager_protects_aliases_and_rolls_back; do
-    "$lib_test" --ignored --exact "$fixture" --list | grep -Fx "$fixture: test" >/dev/null || die "missing manager fixture"
+  fixtures=(local_control::hosted_pair::guard::protection::tests::protects_the_original_directory_until_verified_rollback)
+  if [[ "$rollback_layout" == "ubuntu26" ]]; then
+    fixtures+=(local_control::manager_adapter_pins_rebound_fixture lockdown::socket_seals::tests::rebound_manager_protects_aliases_and_rolls_back)
+  fi
+  for fixture in "${fixtures[@]}"; do
+    "$lib_test" --ignored --exact "$fixture" --list | grep -Fx "$fixture: test" >/dev/null || die "missing lockdown fixture"
     sudo --non-interactive "$lib_test" --ignored --exact "$fixture"
   done
+fi
+if [[ "$rollback_layout" == "ubuntu26" ]]; then
   for provider in /usr/bin/sudo /usr/bin/sudo.ws; do
     "$provider" --non-interactive --reset-timestamp /usr/bin/true >/dev/null
   done

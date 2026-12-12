@@ -619,6 +619,17 @@ impl TrustedExecutableSet {
         if !self.uses_ubuntu26_layout() {
             return Err(TrustedExecutableError::unavailable());
         }
+        self.pinned_perl()
+    }
+
+    pub(crate) fn hosted_file_command(&self) -> Result<Command, TrustedExecutableError> {
+        if !self.supports_hosted_egress() {
+            return Err(TrustedExecutableError::unavailable());
+        }
+        self.pinned_perl()
+    }
+
+    fn pinned_perl(&self) -> Result<Command, TrustedExecutableError> {
         // The Ubuntu layout pins /, /usr and /usr/bin before the optional capture.
         self.verify_layout()?;
         let helper = match self.manager_helper.get() {

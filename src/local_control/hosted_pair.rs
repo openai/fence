@@ -43,7 +43,7 @@ struct Service {
     anchor: Option<PathBuf>,
 }
 
-#[derive(Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 struct Identity {
     device: u64,
     inode: u64,
@@ -130,7 +130,13 @@ impl HostedPair {
         for (path, expected) in anchors {
             guards.push(Guard::install(tools, path, expected)?);
         }
-        guard::check_prior_references(guards, tools.reviewed_runner().map_err(|_| ())?.0)
+        let runner = tools.reviewed_runner().map_err(|_| ())?.0;
+        let scope = guard::check_prior_references(guards, runner, self)?;
+        for guard in guards.iter_mut() {
+            guard.protect(tools, &scope)?;
+        }
+        let after = guard::check_prior_references(guards, runner, self)?;
+        (scope.writers == after.writers).then_some(()).ok_or(())
     }
 
     pub(super) fn guards_match(&self, guards: &[Guard]) -> bool {
@@ -165,7 +171,22 @@ impl HostedPair {
         if !self.guards_match(guards) {
             return Err(OwnershipDetail::HostedDirectoryGuardUnverified);
         }
-        match capture() {
+        let current = capture().map(|value| {
+            value.map(|mut pair| {
+                // Setting inode flags changes ctime. The guard first verifies the
+                // exact post-seal identity. Compare only that transition to the
+                // original pin, retaining every other service identity check.
+                for service in &mut pair.0 {
+                    if let Some(exe) = service.executable.last_mut() {
+                        for guard in guards {
+                            guard.compare_original(exe);
+                        }
+                    }
+                }
+                pair
+            })
+        });
+        match current {
             Ok(Some(current)) if self == &current => Ok(()),
             Ok(Some(_)) => Err(OwnershipDetail::HostedServiceChanged),
             Ok(None) => Err(OwnershipDetail::HostedPairMissing),

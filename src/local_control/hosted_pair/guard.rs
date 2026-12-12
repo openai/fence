@@ -14,6 +14,9 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+mod protection;
+use protection::Protection;
+
 type Directory = (u64, u64, u32, u32, u32);
 
 pub(in crate::local_control) struct Guard {
@@ -24,6 +27,7 @@ pub(in crate::local_control) struct Guard {
     original_mount: u64,
     startup: StartupTree,
     owned: Option<Mount>,
+    protection: Option<Protection>,
 }
 
 struct Mount {
@@ -65,6 +69,7 @@ impl Guard {
                 expected.mode,
             ),
             owned: None,
+            protection: None,
         };
         let baseline = guard.visible(false)?;
         let options = remount_options(&baseline.parent_flags)?;
@@ -181,6 +186,12 @@ impl Guard {
         &mut self,
         tools: &TrustedExecutableSet,
     ) -> Result<(), ()> {
+        if !self.matches(true) {
+            return Err(());
+        }
+        if let Some(protection) = &self.protection {
+            protection.restore(tools)?;
+        }
         self.unmount(tools, true)
     }
 
@@ -208,9 +219,160 @@ const MAX_ENTRIES: usize = 256;
 // objects by identity, including directories and read-only descriptors that
 // could be reopened. This is a startup check on a trusted, fresh runner. A
 // snapshot cannot defend against malicious code already running at launch.
-type Objects = BTreeSet<(u64, u64)>;
+type Key = (u64, u64);
+type Objects = BTreeSet<Key>;
 
-pub(super) fn check_prior_references(guards: &[Guard], runner: u32) -> Result<(), ()> {
+#[derive(Default)]
+pub(super) struct Scope {
+    parents: Objects,
+    required: Objects,
+    programs: BTreeMap<Key, Key>,
+    outputs: BTreeMap<Key, Key>,
+    pub(super) writers: BTreeMap<Key, Key>,
+    directories: Objects,
+}
+
+impl Scope {
+    fn collect(&mut self, tree: &StartupTree, runner: u32) {
+        for (path, id) in tree {
+            if id.mode & libc::S_IFMT == libc::S_IFDIR {
+                self.parents.insert((id.device, id.inode));
+            }
+            let Some(parent) = path.parent().and_then(|p| tree.get(p)) else {
+                continue;
+            };
+            let directory = (parent.device, parent.inode);
+            let key = (id.device, id.inode);
+            if id.mode & libc::S_IFMT == libc::S_IFREG
+                && id.mode & 0o111 != 0
+                && !self.required.contains(&key)
+            {
+                self.programs.insert(key, directory);
+            }
+            if id.uid != runner
+                || id.mode & libc::S_IFMT != libc::S_IFDIR
+                || !matches!(
+                    path.file_name().and_then(|s| s.to_str()),
+                    Some("logs" | "log" | "_diag")
+                )
+            {
+                continue;
+            }
+            // A mixed directory, executable or service input poisons the entire group.
+            let leaves = tree.iter().filter(|(p, _)| p.parent() == Some(path));
+            if leaves.clone().all(|(p, item)| {
+                item.uid == runner
+                    && item.mode & (libc::S_IFMT | 0o111) == libc::S_IFREG
+                    && p.extension().is_some_and(|ext| ext == "log")
+                    && !self.required.contains(&(item.device, item.inode))
+            }) {
+                self.outputs
+                    .extend(leaves.map(|(_, item)| ((item.device, item.inode), directory)));
+                self.directories.insert(key);
+            }
+        }
+    }
+
+    fn writer(&self, program: Key, output: Key) -> bool {
+        self.programs
+            .get(&program)
+            .is_some_and(|parent| self.outputs.get(&output) == Some(parent))
+    }
+
+    fn excluded(&self) -> Objects {
+        self.programs
+            .keys()
+            .chain(self.outputs.keys())
+            .chain(&self.directories)
+            .copied()
+            .collect()
+    }
+
+    fn services_disjoint(&self, pair: &super::HostedPair) -> Result<(), ()> {
+        // Reject additional service processes or nested groups. Check every
+        // thread, including those with a private descriptor table.
+        let forbidden = self.excluded();
+        let mut budget = MAX_TOTAL_FILE_DESCRIPTORS;
+        for (service, unit) in pair.0.iter().zip(super::UNITS) {
+            let group = PathBuf::from(format!("/sys/fs/cgroup/system.slice/{unit}"));
+            let pid = service.process.pid;
+            if read_bounded(&group.join("cgroup.procs"), 128).map_err(|_| ())?
+                != format!("{pid}\n").as_bytes()
+                || !read_bounded(&group.join("cgroup.stat"), 4096)
+                    .map_err(|_| ())?
+                    .split(|b| *b == b'\n')
+                    .filter_map(|line| line.strip_prefix(b"nr_descendants "))
+                    .eq([b"0".as_slice()])
+            {
+                return Err(());
+            }
+            let root = PathBuf::from(format!("/proc/{pid}"));
+            check_maps(
+                &read_bounded(&root.join("maps"), 4 * 1024 * 1024).map_err(|_| ())?,
+                &forbidden,
+                None,
+            )?;
+            let mut count = 0;
+            for entry in fs::read_dir(root.join("task")).map_err(|_| ())? {
+                count += 1;
+                if count > MAX_PROCESSES {
+                    return Err(());
+                }
+                let task = entry.map_err(|_| ())?.path();
+                let cwd = fs::metadata(task.join("cwd")).map_err(|_| ())?;
+                if forbidden.contains(&(cwd.dev(), cwd.ino())) {
+                    return Err(());
+                }
+                for (i, entry) in fs::read_dir(task.join("fd")).map_err(|_| ())?.enumerate() {
+                    budget = budget.checked_sub(1).ok_or(())?;
+                    if i >= MAX_FILE_DESCRIPTORS_PER_PROCESS {
+                        return Err(());
+                    }
+                    let m = fs::metadata(entry.map_err(|_| ())?.path()).map_err(|_| ())?;
+                    if forbidden.contains(&(m.dev(), m.ino())) {
+                        return Err(());
+                    }
+                }
+            }
+            if count == 0 {
+                return Err(());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn write_only(info: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(info) else {
+        return false;
+    };
+    let mut flags = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("flags:\t"));
+    let Some(value) = flags.next().and_then(|v| i32::from_str_radix(v, 8).ok()) else {
+        return false;
+    };
+    value & (libc::O_PATH | libc::O_ACCMODE) == libc::O_WRONLY && flags.next().is_none()
+}
+
+fn output_handle(root: &Path, fd: &Path, key: Key, scope: &Scope) -> Option<Key> {
+    if !scope.outputs.contains_key(&key) {
+        return None;
+    }
+    let name = fd.file_name()?;
+    let exe = fs::metadata(root.join("exe")).ok()?;
+    let program = (exe.dev(), exe.ino());
+    (scope.writer(program, key)
+        && read_bounded(&root.join("fdinfo").join(name), 8192).is_ok_and(|info| write_only(&info))
+        && fs::metadata(fd).is_ok_and(|m| (m.dev(), m.ino()) == key))
+    .then_some(program)
+}
+
+pub(super) fn check_prior_references(
+    guards: &[Guard],
+    runner: u32,
+    pair: &super::HostedPair,
+) -> Result<Scope, ()> {
     let objects: Objects = guards
         .iter()
         .flat_map(|guard| guard.startup.values().map(|id| (id.device, id.inode)))
@@ -218,7 +380,27 @@ pub(super) fn check_prior_references(guards: &[Guard], runner: u32) -> Result<()
     if objects.is_empty() || runner == 0 {
         return Err(());
     }
+    let mut required = Objects::new();
+    for service in &pair.0 {
+        let executable = service.executable.last().ok_or(())?;
+        required.insert((executable.device, executable.inode));
+        for path in &service.startup_files {
+            let id = guards.iter().find_map(|g| g.startup.get(path)).ok_or(())?;
+            required.insert((id.device, id.inode));
+        }
+    }
+    if !required.is_subset(&objects) {
+        return Err(());
+    }
     let end = Instant::now() + Duration::from_secs(2);
+    let mut scope = Scope {
+        required,
+        ..Scope::default()
+    };
+    for g in guards {
+        scope.collect(&g.startup, runner);
+    }
+    scope.services_disjoint(pair)?;
     let mut scan = ProcessScan::default();
     let processes = numeric_process_entries(Path::new("/proc"), &mut scan).ok_or(())?;
     if !scan.bounds_exceeded.is_empty() || !scan.unavailable_inputs.is_empty() {
@@ -262,20 +444,29 @@ pub(super) fn check_prior_references(guards: &[Guard], runner: u32) -> Result<()
                 continue;
             };
             let root = PathBuf::from(format!("/proc/self/fd/{}", pin.as_raw_fd()));
-            match check_task(&root, runner, &objects, &mut mapped, &mut descriptors) {
+            match check_task(
+                &root,
+                runner,
+                &objects,
+                &mut scope,
+                &mut mapped,
+                &mut descriptors,
+            ) {
                 Ok(()) => (),
                 Err(AcquisitionError::Missing) if matches!(task.try_exists(), Ok(false)) => (),
                 Err(_) => return Err(()),
             }
         }
     }
-    (Instant::now() < end).then_some(()).ok_or(())
+    scope.services_disjoint(pair)?;
+    (Instant::now() < end).then_some(scope).ok_or(())
 }
 
 fn check_task(
     root: &Path,
     runner: u32,
     objects: &Objects,
+    scope: &mut Scope,
     mapped: &mut bool,
     descriptors: &mut usize,
 ) -> Result<(), AcquisitionError> {
@@ -306,9 +497,17 @@ fn check_task(
     for name in ["root", "cwd"] {
         let m = fs::metadata(root.join(name)).map_err(acquisition_io)?;
         if objects.contains(&(m.dev(), m.ino())) {
+            // A working directory refers to the original mount. Only the
+            // pinned directories sealed by Guard::protect qualify, regardless
+            // of which account holds them. A different root never qualifies.
+            if name == "cwd" && m.is_dir() && scope.parents.contains(&(m.dev(), m.ino())) {
+                continue;
+            }
             return Err(Unavailable);
         }
     }
+    // A vanished task must not leave a partially verified writer behind.
+    let mut writers = BTreeMap::new();
     for (index, entry) in fs::read_dir(root.join("fd"))
         .map_err(acquisition_io)?
         .enumerate()
@@ -317,27 +516,54 @@ fn check_task(
             return Err(TooLarge);
         }
         *descriptors = descriptors.checked_sub(1).ok_or(TooLarge)?;
-        match fs::metadata(entry.map_err(acquisition_io)?.path()) {
+        let fd = entry.map_err(acquisition_io)?.path();
+        match fs::metadata(&fd) {
             Ok(m) if !objects.contains(&(m.dev(), m.ino())) => (),
+            Ok(m) if ids.iter().all(|uid| *uid == runner) => {
+                let key = (m.dev(), m.ino());
+                let program = output_handle(root, &fd, key, scope).ok_or(Unavailable)?;
+                if scope
+                    .writers
+                    .get(&key)
+                    .or_else(|| writers.get(&key))
+                    .is_some_and(|prior| *prior != program)
+                {
+                    return Err(Unavailable);
+                }
+                writers.insert(key, program);
+            }
             Err(e) if e.kind() == ErrorKind::NotFound => (),
-            _ => return Err(Unavailable),
+            _ => {
+                return Err(Unavailable);
+            }
         }
     }
     // Threads share memory. A mapping can survive closing its descriptor.
     if !*mapped {
         let maps = read_bounded(&root.join("maps"), 4 * 1024 * 1024)?;
-        check_maps(&maps, objects).map_err(|_| Malformed)?;
+        // A separate runner program can privately map its own executable.
+        // This never allows a mapping of either service or any startup input.
+        let program = if ids.iter().all(|uid| *uid == runner) {
+            let exe = fs::metadata(root.join("exe")).map_err(acquisition_io)?;
+            let key = (exe.dev(), exe.ino());
+            (exe.is_file() && scope.programs.contains_key(&key)).then_some(key)
+        } else {
+            None
+        };
+        check_maps(&maps, objects, program).map_err(|_| Malformed)?;
         *mapped = true;
     }
+    scope.writers.extend(writers);
     Ok(())
 }
 
-fn check_maps(maps: &[u8], objects: &Objects) -> Result<(), ()> {
+fn check_maps(maps: &[u8], objects: &Objects, program: Option<Key>) -> Result<(), ()> {
     for line in maps.strip_suffix(b"\n").ok_or(())?.split(|b| *b == b'\n') {
         let mut fields = line
             .split(u8::is_ascii_whitespace)
             .filter(|field| !field.is_empty());
-        let dev = std::str::from_utf8(fields.nth(3).ok_or(())?).map_err(|_| ())?;
+        let mode = fields.nth(1).ok_or(())?;
+        let dev = std::str::from_utf8(fields.nth(1).ok_or(())?).map_err(|_| ())?;
         let (major, minor) = dev.split_once(':').ok_or(())?;
         let device = libc::makedev(
             u32::from_str_radix(major, 16).map_err(|_| ())?,
@@ -347,7 +573,9 @@ fn check_maps(maps: &[u8], objects: &Objects) -> Result<(), ()> {
             .map_err(|_| ())?
             .parse::<u64>()
             .map_err(|_| ())?;
-        if objects.contains(&(device, inode)) {
+        let key = (device, inode);
+        let private = matches!(mode, [b'r' | b'-', b'w' | b'-', b'x' | b'-', b'p']);
+        if objects.contains(&key) && !(private && Some(key) == program) {
             return Err(());
         }
     }
@@ -536,7 +764,7 @@ mod tests {
     #[test]
     fn reject_mappings_of_guarded_objects_even_without_a_live_descriptor() {
         let objects = Objects::from([(libc::makedev(8, 513), 13)]);
-        let check = |line: &[u8]| check_maps(line, &objects);
+        let check = |line: &[u8]| check_maps(line, &objects, None);
         assert!(check(b"0-1 rw-s 0 08:201 13\n").is_err());
         assert!(check(b"0-1 r--p 0 08:201 13 /other\n").is_err());
         assert!(check(b"0-1 rw-s 0 08:202 13\n0-1 r--p 0 08:201 14 /\xff\n").is_ok());
@@ -551,7 +779,82 @@ mod tests {
     }
 
     #[test]
-    fn reject_original_startup_references_by_identity_including_directory_handles() {
+    fn require_positive_write_only_evidence_for_an_independent_output() {
+        assert!(write_only(b"flags:\t0100001\n"));
+        for info in [
+            b"flags:\t0100000\n".as_slice(),
+            b"flags:\t0100002\n",
+            b"flags:\t1\nflags:\t1\n",
+            b"flags:\t?\n",
+            b"",
+        ] {
+            assert!(!write_only(info));
+        }
+        let make = |inode, mode| Identity {
+            device: 1,
+            inode,
+            uid: 1,
+            gid: 1,
+            mode,
+            file: None,
+        };
+        let dir = PathBuf::from("tree/logs");
+        let log = dir.join("sample.log");
+        let mut tree = StartupTree::from([
+            (PathBuf::from("tree"), make(4, libc::S_IFDIR | 0o755)),
+            (dir.clone(), make(1, libc::S_IFDIR | 0o700)),
+            (log.clone(), make(2, libc::S_IFREG | 0o600)),
+        ]);
+        let check = |tree: &StartupTree, required: Objects| {
+            let mut scope = Scope {
+                required,
+                ..Scope::default()
+            };
+            scope.collect(tree, 1);
+            scope.outputs.contains_key(&(1, 2))
+        };
+        assert!(check(&tree, Objects::new()));
+        assert!(!check(&tree, Objects::from([(1, 2)])));
+        tree.insert(dir.join("input.log"), make(5, libc::S_IFREG | 0o600));
+        assert!(!check(&tree, Objects::from([(1, 5)])));
+        tree.get_mut(&log).unwrap().mode |= 0o100;
+        assert!(!check(&tree, Objects::new()));
+        tree.get_mut(&log).unwrap().mode &= !0o100;
+        tree.insert(dir.join("input"), make(3, libc::S_IFREG | 0o600));
+        assert!(!check(&tree, Objects::new()));
+    }
+
+    #[test]
+    fn separate_installations_do_not_share_output_permissions() {
+        let mut scope = Scope::default();
+        scope.programs.insert((1, 2), (1, 1));
+        scope.outputs.insert((1, 3), (1, 1));
+        scope.programs.insert((1, 5), (1, 4));
+        assert!(scope.writer((1, 2), (1, 3)));
+        assert!(!scope.writer((1, 5), (1, 3)));
+        assert!(!scope.writer((1, 7), (1, 8)));
+    }
+
+    #[test]
+    fn only_private_regions_of_the_other_program_qualify() {
+        let key = (libc::makedev(8, 513), 13);
+        let objects = Objects::from([key, (key.0, 14)]);
+        let check = |rows: &[u8]| check_maps(rows, &objects, Some(key));
+        let text = b"0-1 r-xp 0 08:201 13\n1-2 rw-p 0 08:201 13\n";
+        assert!(check(text).is_ok());
+        assert!(check_maps(text, &objects, None).is_err());
+        for extra in [
+            "2-3 r--s 0 08:201 13\n",
+            "2-3 rw-s 0 08:201 13\n",
+            "2-3 xxxp 0 08:201 13\n",
+            "2-3 rw-p 0 08:201 14\n",
+        ] {
+            assert!(check(&[text.as_slice(), extra.as_bytes()].concat()).is_err());
+        }
+    }
+
+    #[test]
+    fn only_a_guarded_working_directory_may_retain_the_original_reference() {
         use std::os::unix::fs::symlink;
 
         let root = std::env::temp_dir().join(format!("fence-startup-ref-{}", std::process::id()));
@@ -570,7 +873,16 @@ mod tests {
             let m = fs::metadata(path).unwrap();
             (m.dev(), m.ino())
         }));
-        let check = |runner, mut limit| check_task(&root, runner, &objects, &mut false, &mut limit);
+        let check = |runner, mut limit| {
+            check_task(
+                &root,
+                runner,
+                &objects,
+                &mut Scope::default(),
+                &mut false,
+                &mut limit,
+            )
+        };
         assert!(check(2, 1).is_ok());
         assert!(check(1, 1).is_err()); // runner namespace unknown
         for path in [&file, &dir] {
@@ -581,9 +893,21 @@ mod tests {
         symlink("/", fd.join("1")).unwrap();
         assert!(check(2, 1).is_ok());
         assert!(check(2, 0).is_err());
+        fs::remove_file(fd.join("1")).unwrap();
         fs::remove_file(root.join("cwd")).unwrap();
         symlink(&dir, root.join("cwd")).unwrap();
         assert!(check(2, 1).is_err());
+        let mut scope = Scope::default();
+        let m = fs::metadata(&dir).unwrap();
+        scope.parents.insert((m.dev(), m.ino()));
+        let guarded = |scope: &mut Scope| check_task(&root, 2, &objects, scope, &mut false, &mut 1);
+        assert!(guarded(&mut scope).is_ok());
+        symlink(&file, fd.join("1")).unwrap();
+        assert!(guarded(&mut scope).is_err());
+        fs::remove_file(fd.join("1")).unwrap();
+        fs::remove_file(root.join("root")).unwrap();
+        symlink(&dir, root.join("root")).unwrap();
+        assert!(guarded(&mut scope).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -611,14 +935,43 @@ mod tests {
         symlink("/", root.join("root")).unwrap();
         symlink("/", root.join("cwd")).unwrap();
         fs::create_dir(root.join("fd")).unwrap();
-        let check = || check_task(&root, 1, &objects, &mut false, &mut 1);
-        assert!(check().is_ok());
+        symlink("/proc/self/exe", root.join("exe")).unwrap();
+        let mut scope = Scope::default();
+        let scan = |scope: &mut Scope| check_task(&root, 1, &objects, scope, &mut false, &mut 1);
+        assert!(scan(&mut scope).is_ok());
         symlink(
             format!("/proc/self/fd/{}", writer.as_raw_fd()),
             root.join("fd/1"),
         )
         .unwrap();
-        assert!(check().is_err());
+        assert!(scan(&mut scope).is_err());
+        fs::create_dir(root.join("fdinfo")).unwrap();
+        let info = root.join("fdinfo/1");
+        fs::write(&info, b"flags:\t0100001\n").unwrap();
+        let exe = fs::metadata(root.join("exe")).unwrap();
+        let program = (exe.dev(), exe.ino());
+        let output = &baseline[&sibling];
+        let key = (output.device, output.inode);
+        scope.outputs.insert(key, (1, 1));
+        scope.outputs.insert((1, 2), (1, 1)); // eligible but unopened
+        assert!(scan(&mut scope).is_err()); // unrelated program
+        scope.programs.insert(program, (1, 3));
+        assert!(scan(&mut scope).is_err()); // different installation
+        scope.programs.insert(program, (1, 1));
+        fs::write(&info, b"flags:\t0100002\n").unwrap();
+        assert!(scan(&mut scope).is_err());
+        assert!(scope.writers.is_empty());
+        fs::write(&info, b"flags:\t0100001\n").unwrap();
+        fs::remove_file(root.join("maps")).unwrap();
+        assert!(scan(&mut scope).is_err());
+        assert!(scope.writers.is_empty());
+        fs::write(root.join("maps"), b"0-1 r--p 0 00:00 0\n").unwrap();
+        scan(&mut scope).unwrap();
+        scan(&mut scope).unwrap();
+        assert_eq!(scope.writers, BTreeMap::from([(key, program)]));
+        scope.writers.insert(key, (1, 4));
+        assert!(scan(&mut scope).is_err()); // conflicting program
+        assert_eq!(scope.writers[&key], (1, 4));
         writer.write_all(b"changed").unwrap();
         assert!(startup_tree(&dir, &tree).unwrap() != baseline);
         fs::remove_dir_all(root).unwrap();
