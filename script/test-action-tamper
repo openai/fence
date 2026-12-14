@@ -52,6 +52,8 @@ launch_audit() {
 launch_audit "$invocation" "$state"
 
 grep -Fxq "invocation_id=$invocation" "$state"
+hosted_active="$(sed -n 's/^hosted_egress_active=//p' "$state")"
+[[ "$hosted_active" == true || "$hosted_active" == false ]] || die "Missing hosted isolation state"
 grep -Fxq "report_path=$report" "$state"
 grep -Fxq "launcher_integrity_path=$launcher_integrity" "$state"
 
@@ -234,7 +236,7 @@ if sudo --non-interactive /usr/sbin/nft list table inet fence_v0 >/dev/null 2>&1
 fi
 sudo --non-interactive /usr/bin/systemctl is-active --quiet "fence-$invocation.service"
 
-if STATE_allow_hosted_egress=false STATE_invocation_id="$invocation" \
+if STATE_hosted_egress_active="$hosted_active" STATE_invocation_id="$invocation" \
   STATE_report_path="$report" \
   STATE_launcher_integrity_path="$launcher_integrity" \
   GITHUB_STEP_SUMMARY="$summary" \
@@ -347,7 +349,7 @@ else:
     raise SystemExit("Critical resident heartbeat did not become stale")
 PYWAIT
 
-if STATE_allow_hosted_egress=false STATE_invocation_id="$invocation" \
+if STATE_hosted_egress_active="$hosted_active" STATE_invocation_id="$invocation" \
   STATE_report_path="$report" \
   STATE_launcher_integrity_path="$launcher_integrity" \
   GITHUB_STEP_SUMMARY="$summary" \

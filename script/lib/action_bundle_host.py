@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+import copy
 import json
 import os
 import pathlib
@@ -25,6 +26,7 @@ from host_observation import (
     UNREVIEWED_SOCKET_OWNER,
     UNREVIEWED_SUDO_SOURCE_TARGET,
     UNREVIEWED_UNIT_STATE,
+    can_defer_hosted_ownership,
     matches_ubuntu_runner,
     observation_limits,
     public_resolver_target,
@@ -485,7 +487,7 @@ def validate_transitions(transitions, accepted_sources):
     return index_by(entries, "path_class", "name", "sha256")
 
 
-def validate_host_observation(observation, accepted):
+def validate_host_observation(observation, accepted, native_isolation):
     try:
         validate_schema4_observation(observation)
     except ValueError as error:
@@ -515,14 +517,18 @@ def validate_host_observation(observation, accepted):
     )
     inventory = observation["local_control_inventory"]
     snapshot = inventory["snapshot"]
-    require(
+    complete = (
         inventory["status"] == "stable"
         and inventory["stable"] is True
         and snapshot["scan_status"] == "within_bounds"
         and snapshot["reachability_complete"] is True
-        and snapshot["ownership_complete"] is True,
+        and snapshot["ownership_complete"] is True
+    )
+    require(
+        complete or (native_isolation and can_defer_hosted_ownership(observation)),
         "local control inventory is incomplete",
     )
+
 
 def classify(observation, support, transitions, requested_runner=None):
     require(isinstance(support, dict), "bundle support response is not an object")
@@ -537,7 +543,14 @@ def classify(observation, support, transitions, requested_runner=None):
     fingerprint = data["hosted_runner_fingerprint"]
     accepted = validate_schema3_fingerprint(fingerprint)
     validate_transitions(transitions, accepted["sudo_policy_sources"])
-    validate_host_observation(observation, accepted)
+    probes = data.get("deferred_capability_probes")
+    native_isolation = (
+        data.get("intended_protected_target_match") is True
+        and data.get("protection_available") is False
+        and isinstance(probes, list)
+        and probes.count("hosted_egress_isolation") == 1
+    )
+    validate_host_observation(observation, accepted, native_isolation)
     require(
         matches_ubuntu_runner(observation["host"]["os_version_id"], requested_runner),
         "observed Ubuntu release differs from the requested runner label",
@@ -979,6 +992,80 @@ class ClassificationTests(unittest.TestCase):
             classify(observation, support, transitions),
             {"run_bundle": True, "classification": "bundle_compatible"},
         )
+
+    def test_only_capable_bundles_can_finish_hosted_ownership_checks(self):
+        from unittest import mock
+        import socket_evidence
+
+        observation, support, transitions = fixture()
+        inventory = observation["local_control_inventory"]
+        inventory["status"] = "unavailable"
+        snapshot = inventory["snapshot"]
+        owner = {
+            "uid": 0, "processes": 1, "executable_basename": "fixture",
+            "canonical_executable": UNREVIEWED_EXECUTABLE_PATH,
+            "unified_cgroup": "/system.slice/egress-outbound-proxy.service",
+        }
+        proxy = {
+            "family": "ipv4", "bind_class": "loopback", "port": 8080,
+            "ownership_complete": False, "instances": 1, "owners": [owner],
+        }
+        resolver = {**proxy, "port": 53, "owners": [
+            {**owner, "unified_cgroup": "/system.slice/egress-dns-resolver.service"},
+        ]}
+        snapshot.update(scan_status="unavailable", ownership_complete=False,
+                        unavailable_inputs=["socket_ownership"], tcp_listeners=[proxy])
+        with self.assertRaisesRegex(ClassificationError, "inventory is incomplete"):
+            classify(observation, support, transitions)
+        support["data"].update(intended_protected_target_match=True, protection_available=False,
+                               deferred_capability_probes=["hosted_egress_isolation"])
+        for version in ("24.04", "26.04"):
+            observation["host"]["os_version_id"] = version
+            for rows in ([proxy], [resolver, proxy]):
+                snapshot["tcp_listeners"] = rows
+                before = copy.deepcopy(observation)
+                self.assertTrue(classify(observation, support, transitions)["run_bundle"])
+                self.assertEqual(before, observation)
+        with mock.patch.dict(os.environ, RUNNER_TEMP="fixture"), \
+             mock.patch.object(socket_evidence, "_bounded_read", return_value=json.dumps(observation)), \
+             mock.patch.object(socket_evidence.os, "lstat", side_effect=FileNotFoundError):
+            active = {"cloud": "azure", "hosted_egress_active": True}
+            for mode in ("block", "audit"):
+                self.assertFalse(socket_evidence.observed_acpi("26.04", mode, active))
+                for rejected in (None, {}, {**active, "cloud": "aws"}, {**active, "hosted_egress_active": False}):
+                    with self.assertRaises(SystemExit):
+                        socket_evidence.observed_acpi("26.04", mode, rejected)
+            self.assertFalse(socket_evidence.observed_acpi("26.04", "rollback", None))
+        observation["host"]["os_version_id"] = "28.04"
+        with self.assertRaises(ClassificationError):
+            classify(observation, support, transitions)
+        observation["host"]["os_version_id"] = "24.04"
+        for rows in [
+            [{**proxy, "owners": []}], [{**proxy, "instances": 2}],
+            [{**proxy, "port": 53}], [{**proxy, "bind_class": "wildcard"}],
+            [proxy, {**proxy, "port": 8081}],
+            [{**proxy, "owners": [{**owner, "uid": 101}]}],
+            [{**proxy, "owners": [{**owner, "processes": 2}]}],
+            [{**proxy, "owners": [{**owner, "unified_cgroup": "/system.slice/other.service"}]}],
+            [{**proxy, "owners": [owner, {**owner, "uid": 101}]}],
+        ]:
+            snapshot["tcp_listeners"] = rows
+            with self.assertRaises(ClassificationError):
+                classify(observation, support, transitions)
+        snapshot["tcp_listeners"] = [proxy]
+        for changes in [
+            {"bounds_exceeded": ["total_fds"]},
+            {"unavailable_inputs": ["process_identity", "socket_ownership"]},
+            {"unix_listeners": [{**snapshot["unix_listeners"][0], "ownership_complete": False}]},
+            {"root_container_processes": [{**snapshot["root_container_processes"][0],
+                                           "canonical_executable": UNREVIEWED_EXECUTABLE_PATH}]},
+        ]:
+            inventory["snapshot"] = {**snapshot, **changes}
+            with self.assertRaises(ClassificationError):
+                classify(observation, support, transitions)
+        inventory.update(snapshot=snapshot, status="unstable", stable=False, attempts=3)
+        with self.assertRaises(ClassificationError):
+            classify(observation, support, transitions)
 
     def test_saved_activation_uses_the_native_owner_cases(self):
         cases_path = pathlib.Path(__file__).resolve().parents[2] / "tests/fixtures/socket-activation-owners.json"
@@ -1525,7 +1612,7 @@ def main(arguments):
     with pathlib.Path(output_path).open("a", encoding="utf-8") as output:
         output.write(f"run_bundle={'true' if result['run_bundle'] else 'false'}\n")
         output.write(f"classification={result['classification']}\n")
-    print("bundled Action host observation is compatible")
+    print("host preflight permits native verification")
     return 0
 
 

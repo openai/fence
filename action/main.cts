@@ -6,6 +6,7 @@ const childProcess = require("node:child_process");
 const log = require("./log.cts");
 const {
   ACTION_RUNTIME_FILES,
+  HOSTED_GUARD_FAILURES,
   LOCAL_CONTROL_SCAN_ATTEMPTS,
   MAX_REPORT_BYTES,
   activeActionMountEvidence,
@@ -24,7 +25,6 @@ const {
   validateBundle,
   validatedActionRuntimeSnapshot,
   validateActionPathGuardMount,
-  validateHostedEgressRequest,
   validateInlineConfig,
   validateLauncherIntegrity,
   validateLauncherParent,
@@ -213,12 +213,7 @@ const OWNERSHIP_IDENTITY_DETAILS = new Set([
   "snapd_pin_conflict", "snap_socket_check_failed", "unix_socket_check_failed", "tcp_socket_check_failed",
   "executable_unverified", "cgroup_unverified",
 ]);
-const HOSTED_OWNERSHIP_DETAILS = new Set([
-  "hosted_absence_unverified", "hosted_pair_appeared", "hosted_pair_unverified", "hosted_pair_missing",
-  "hosted_service_changed", "hosted_directory_guard_unverified", "hosted_listener_missing",
-  "hosted_listener_duplicate", "hosted_listener_changed", "hosted_listener_timeout", "hosted_listener_late",
-  "hosted_listener_unverified",
-]);
+const HOSTED_OWNERSHIP_DETAILS = new Set([...HOSTED_GUARD_FAILURES, "hosted_listener_timeout", "hosted_listener_late"]);
 const OWNERSHIP_DETAILS = new Set([
   "no_owner_observed", "observed_ownership_incomplete", "identity_not_reviewed", "retry_inventory_mismatch",
   ...OWNERSHIP_IDENTITY_DETAILS, ...HOSTED_OWNERSHIP_DETAILS,
@@ -490,6 +485,15 @@ function reportedStartupFailure(output: string): { code: string; reason: string 
     case "unsupported_host_fingerprint":
       reason = "the runner did not meet the required host security checks";
       detail = fingerprintFromJournal(output);
+      break;
+    case "hosted_filter_cleanup_unverified":
+      reason = "the hosted filter installation and cleanup could not be confirmed";
+      break;
+    case "hosted_group_unverified":
+    case "hosted_filter_unavailable":
+    case "hosted_filter_unverified":
+    case "hosted_challenge_failed":
+      reason = "the hosted isolation check could not be verified";
       break;
     case "hosted_egress_guard_unverified":
       reason = "the hosted service directory guards could not be verified";
@@ -937,7 +941,6 @@ function appendState(name: string, value: string): void {
 
 function waitForReady(
   paths: { ready: string; report: string; dnsReport: string; unit: string },
-  requestedHostedEgress: string,
 ): any {
   const deadline = Date.now() + READY_TIMEOUT_MS;
   log.debugGroup("Fence debug: readiness", [
@@ -953,7 +956,6 @@ function waitForReady(
         true,
       );
       const ready = readReady(paths.ready);
-      validateHostedEgressRequest(report, requestedHostedEgress);
       validateReady(ready, report);
       // DNS health can advance independently. Check the immutable host identity here.
       validateDnsCloud(readJsonBounded(paths.dnsReport, MAX_REPORT_BYTES, "Fence DNS report"), report);
@@ -992,7 +994,7 @@ function waitForReady(
 }
 
 function hostedListenerRecovered(report: Record<string, unknown>): boolean {
-  return report.cloud === "azure" && report.allow_hosted_egress === true &&
+  return report.cloud === "azure" &&
     report.hosted_egress_active === true && report.hosted_listener_retried === true;
 }
 
@@ -1009,9 +1011,6 @@ function main(): void {
 
   for (const line of log.setupLines(manifest, details)) {
     log.info(line);
-  }
-  if (config.allowHostedEgress) {
-    log.warning(log.HOSTED_EGRESS_WARNING);
   }
   if (details.allowGithubArtifacts) {
     log.warning("Fence GitHub artifact compatibility is enabled; artifact uploads are an intentional data-egress channel");
@@ -1048,19 +1047,17 @@ function main(): void {
   run("/usr/bin/sudo", ["/usr/bin/tee", paths.config], config.raw, true);
 
   appendState("invocation_id", config.invocationId);
-  appendState("allow_hosted_egress", String(config.allowHostedEgress));
   appendState("report_path", paths.report);
   appendState("dns_report_path", paths.dnsReport);
   appendState("ready_path", paths.ready);
   appendState("launcher_integrity_path", paths.launcherIntegrity);
   launchResidentService(paths);
-  const report = waitForReady(paths, String(config.allowHostedEgress));
+  const report = waitForReady(paths);
   readinessObserved = true;
+  appendState("hosted_egress_active", String(report.hosted_egress_active));
   log.info(`Fence platform: cloud=${report.cloud}; dns_probe=pass`);
-  if (config.allowHostedEgress) {
-    log.info(`Fence hosted_egress_active=${report.hosted_egress_active}`);
-    if (hostedListenerRecovered(report)) log.info("Fence hosted_listener_startup=verified_after_retry");
-  }
+  log.info(`Fence hosted_egress_active=${report.hosted_egress_active}`);
+  if (hostedListenerRecovered(report)) log.info("Fence hosted_listener_startup=verified_after_retry");
   log.ready(report);
 }
 

@@ -30,8 +30,6 @@ struct ConfigInput {
     disable_broad_github_domains: bool,
     #[serde(default)]
     allow_github_artifacts: bool,
-    #[serde(default)]
-    allow_hosted_egress: bool,
     allowlist: Vec<AllowanceInput>,
 }
 
@@ -111,7 +109,6 @@ pub struct NormalizedConfig {
     pub container_policy: Option<ContainerPolicy>,
     pub disable_broad_github_domains: bool,
     pub allow_github_artifacts: bool,
-    pub allow_hosted_egress: bool,
     pub requested_allowances: Vec<NormalizedAllowance>,
     pub declared_allowance_count: usize,
     pub duplicate_requested_allowances_collapsed: usize,
@@ -220,7 +217,6 @@ pub fn parse_and_normalize(bytes: &[u8]) -> Result<NormalizedConfig, ErrorDetail
         container_policy,
         disable_broad_github_domains: input.disable_broad_github_domains,
         allow_github_artifacts: input.allow_github_artifacts,
-        allow_hosted_egress: input.allow_hosted_egress,
         duplicate_requested_allowances_collapsed: declared_allowance_count
             - requested_allowances.len(),
         requested_allowances,
@@ -506,14 +502,14 @@ mod tests {
         );
         assert!(!parsed.disable_broad_github_domains);
         assert!(!parsed.allow_github_artifacts);
-        assert!(!parsed.allow_hosted_egress);
         assert!(parsed.requested_allowances.is_empty());
     }
 
     #[test]
-    fn hosted_egress_requires_an_unambiguous_boolean() {
+    fn hosted_isolation_cannot_be_configured() {
         for invalid in [
-            r#","allow_hosted_egress":"true""#,
+            r#","allow_hosted_egress":true"#,
+            r#","allow_hosted_egress":false"#,
             r#","allow_hosted_egress":null"#,
             r#","allow_hosted_egress":1"#,
             r#","allow_hosted_egress":false,"allow_hosted_egress":true"#,

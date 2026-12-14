@@ -258,11 +258,11 @@ mode, status, resident, readiness, protection, sudo_status, container_status = e
 sys.path.insert(0, "script/lib")
 from socket_evidence import check_sockets
 
-check_sockets(mode)
 if mode == "block":
     expected_workers.insert(-1, {"name": "hostname_refresh", "status": "running"})
 allow_github_artifacts = scenario == "github-artifacts"
 report = json.loads(report_path.read_text(encoding="utf-8"))
+check_sockets(mode, report)
 dns = json.loads(dns_path.read_text(encoding="utf-8"))
 ready = json.loads(ready_path.read_text(encoding="utf-8"))
 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))

@@ -282,7 +282,7 @@ struct CapturedOutput {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn run_process_bounded(
+pub(crate) fn run_process_bounded(
     mut command: Command,
     arguments: &[&str],
     input: &[u8],

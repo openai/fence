@@ -1634,6 +1634,46 @@ def _security_relevant_private_stability_key(snapshot):
     }
 
 
+HOSTED_PROXY = "/system.slice/egress-outbound-proxy.service"
+HOSTED_RESOLVER = "/system.slice/egress-dns-resolver.service"
+
+
+def can_defer_hosted_ownership(observation):
+    """Check a validated observation for a native-only ownership decision.
+
+    The public snapshot cannot prove the socket creator, cookie, executable
+    or service pair. Keep it incomplete. Only activation can verify those.
+    """
+    host = observation["host"]
+    inventory = observation["local_control_inventory"]
+    snapshot = inventory["snapshot"]
+    if (host["os_id"] != SCHEMA4_REVIEWED_OS_ID
+            or host["architecture"] != SCHEMA4_REVIEWED_ARCHITECTURE
+            or host["runner_principal"] != SCHEMA4_REVIEWED_RUNNER_PRINCIPAL
+            or host["os_version_id"] not in ("24.04", "26.04")
+            or not inventory["stable"] or inventory["status"] != "unavailable"
+            or snapshot["bounds_exceeded"] or not snapshot["reachability_complete"]
+            or snapshot["unavailable_inputs"] != ["socket_ownership"]):
+        return False
+    groups = set()
+    ordinary = []
+    for row in snapshot["tcp_listeners"]:
+        if row["ownership_complete"]:
+            ordinary.append(row)
+            continue
+        if (row["instances"] != 1 or len(row["owners"]) != 1
+                or row["bind_class"] != "loopback" or not row["port"]):
+            return False
+        owner = row["owners"][0]
+        expected = HOSTED_RESOLVER if row["port"] == 53 else HOSTED_PROXY
+        if (owner["uid"] != 0 or owner["processes"] != 1
+                or owner["canonical_executable"] != UNREVIEWED_EXECUTABLE_PATH
+                or owner["unified_cgroup"] != expected or expected in groups):
+            return False
+        groups.add(expected)
+    return bool(groups) and _observed_owners_complete({**snapshot, "tcp_listeners": ordinary})
+
+
 def _tcp_owner_hint(listener):
     # A service association is a lead, never proof of the executable's identity.
     if listener["instances"] != 1 or len(listener["owners"]) != 1:
@@ -1645,8 +1685,8 @@ def _tcp_owner_hint(listener):
     if owner["uid"] != 0 or listener["bind_class"] != "loopback":
         return "other"
     return {
-        "/system.slice/egress-outbound-proxy.service": "hosted_proxy",
-        "/system.slice/egress-dns-resolver.service": "hosted_resolver",
+        HOSTED_PROXY: "hosted_proxy",
+        HOSTED_RESOLVER: "hosted_resolver",
     }.get(owner["unified_cgroup"], "other")
 
 
