@@ -181,6 +181,8 @@ A `Fence failure diagnostic (unverified)` line shows the evidence source, report
 
 If Fence couldn't verify the runner's local services after setup, look for `first_failed_local_control_scan`. It shows how many attempts Fence made and which part of the scan it couldn't complete or which limit it hit. A `stable` scan means the samples matched each other; they can still differ from the approved state. Changing the network allowlist won't help.
 
+`resident_verification_timeout` means a full round of checks missed the heartbeat deadline. Fence keeps the existing protections in place and fails the job. The code alone can't identify which check took too long.
+
 A stale heartbeat can follow an earlier critical finding because failed verification does not advance the last successful timestamp. Check the diagnostic codes before treating staleness as a timing issue. Missing or unreadable evidence may leave only the original error. Fence still fails the job and leaves its controls in place.
 
 ## The Agent Cannot Run Directly

@@ -79,8 +79,11 @@ function residentHealth(overrides: Record<string, unknown> = {}, dockerDns = fal
         { name: "docker_tcp_dns", status: "running" },
         { name: "docker_udp_dns", status: "running" },
       ] : []),
+      { name: "host_checks", status: "running" },
       { name: "host_tcp_dns", status: "running" },
       { name: "host_udp_dns", status: "running" },
+      { name: "host_udp_forward_1", status: "running" },
+      { name: "host_udp_forward_2", status: "running" },
       ...(mode === "block" ? [{ name: "hostname_refresh", status: "running" }] : []),
       { name: "process_attribution", status: "running" },
     ],
@@ -3295,8 +3298,11 @@ test("validates fresh resident worker and service identity evidence", () => {
     workers: [
       { name: "docker_tcp_dns", status: "running" },
       { name: "docker_udp_dns", status: "running" },
+      { name: "host_checks", status: "running" },
       { name: "host_tcp_dns", status: "running" },
       { name: "host_udp_dns", status: "running" },
+      { name: "host_udp_forward_1", status: "running" },
+      { name: "host_udp_forward_2", status: "running" },
       { name: "hostname_refresh", status: "running" },
       { name: "process_attribution", status: "running" },
     ],
@@ -3342,13 +3348,15 @@ test("validates fresh resident worker and service identity evidence", () => {
     }, now),
     /worker health/,
   );
-  assert.throws(
-    () => validateResidentHealth({
-      ...health,
-      workers: health.workers.filter((worker) => worker.name !== "process_attribution"),
-    }, now),
-    /worker set/,
-  );
+  for (const required of ["process_attribution", "host_checks", "host_udp_forward_1", "host_udp_forward_2"]) {
+    assert.throws(
+      () => validateResidentHealth({
+        ...health,
+        workers: health.workers.filter((worker) => worker.name !== required),
+      }, now),
+      /worker set/,
+    );
+  }
   assert.throws(
     () => validateResidentHealth({
       ...health,
@@ -5680,6 +5688,9 @@ test("bounds failure diagnostics and excludes arbitrary evidence", () => {
   const changedCloud = postFailureDiagnostic({ critical_findings: [{ code: "cloud_identity_changed", message: secret }] }, "resident", 100_000);
   assert.match(changedCloud, /cloud_identity_changed/);
   assert.doesNotMatch(changedCloud, /private_fixture_value/);
+  const expired = postFailureDiagnostic({ critical_findings: [{ code: "resident_verification_timeout", message: secret }] }, "resident", 100_000);
+  assert.match(expired, /resident_verification_timeout/);
+  assert.doesNotMatch(expired, /private_fixture_value/);
   const diagnostic = JSON.parse(line.slice(line.indexOf(": ") + 2));
   assert.equal(diagnostic.critical_codes.length, MAX_STRUCTURED_CRITICAL_CODES);
   assert.equal(diagnostic.critical_codes_omitted, MAX_CRITICAL_FINDINGS - MAX_STRUCTURED_CRITICAL_CODES);

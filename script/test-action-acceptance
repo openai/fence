@@ -224,8 +224,11 @@ import sys
 import time
 
 expected_workers = [
+    {"name": "host_checks", "status": "running"},
     {"name": "host_tcp_dns", "status": "running"},
     {"name": "host_udp_dns", "status": "running"},
+    {"name": "host_udp_forward_1", "status": "running"},
+    {"name": "host_udp_forward_2", "status": "running"},
     {"name": "process_attribution", "status": "running"},
 ]
 
@@ -545,8 +548,11 @@ sys.path.insert(0, "script/lib")
 from dns_evidence import validate_materialization_rejections, wait_for_audit_probe_evidence
 
 expected_workers = [
+    {"name": "host_checks", "status": "running"},
     {"name": "host_tcp_dns", "status": "running"},
     {"name": "host_udp_dns", "status": "running"},
+    {"name": "host_udp_forward_1", "status": "running"},
+    {"name": "host_udp_forward_2", "status": "running"},
     {"name": "process_attribution", "status": "running"},
 ]
 

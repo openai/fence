@@ -431,8 +431,11 @@ require(resident["verification_sequence"] >= 1)
 require(resident["last_successful_verification_unix_milliseconds"] > 0)
 require(resident["verification_interval_seconds"] == 5)
 workers = [
+    {"name": "host_checks", "status": "running"},
     {"name": "host_tcp_dns", "status": "running"},
     {"name": "host_udp_dns", "status": "running"},
+    {"name": "host_udp_forward_1", "status": "running"},
+    {"name": "host_udp_forward_2", "status": "running"},
     {"name": "process_attribution", "status": "running"},
 ]
 if scenario != "audit":

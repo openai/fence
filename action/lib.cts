@@ -2041,8 +2041,11 @@ function isNonnegativeSafeInteger(value: unknown): boolean {
 function requiredResidentWorkers(mode: string, dockerDns: boolean): string[] {
   return [
     ...(dockerDns ? ["docker_tcp_dns", "docker_udp_dns"] : []),
+    "host_checks",
     "host_tcp_dns",
     "host_udp_dns",
+    "host_udp_forward_1",
+    "host_udp_forward_2",
     ...(mode === "block" ? ["hostname_refresh"] : []),
     "process_attribution",
   ];

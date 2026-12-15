@@ -85,6 +85,8 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod verification;
+
 pub const DNS_MEDIATED_PROFILE_REALIZATION_ID: &str =
     "github_hosted_workflow_bootstrap_dns_provenance_v5";
 pub const RUNTIME_EVIDENCE_SCHEMA_VERSION: u32 = 5;
@@ -170,12 +172,17 @@ const DNS_ROUTING_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_DOCKER_DAEMON_CONFIG_BYTES: u64 = 256 * 1024;
 const MAX_MOUNTINFO_BYTES: u64 = 1024 * 1024;
 const RESIDENT_IDLE_INTERVAL: Duration = Duration::from_millis(100);
+const MAX_QUEUED_HOST_QUERIES: usize = 32;
+const UDP_FORWARDERS: [&str; 2] = ["host_udp_forward_1", "host_udp_forward_2"];
 const HOSTNAME_REFRESH_WORKER: &str = "hostname_refresh";
-const REQUIRED_RESIDENT_WORKERS: [&str; 6] = [
+const REQUIRED_RESIDENT_WORKERS: [&str; 9] = [
     "docker_tcp_dns",
     "docker_udp_dns",
+    verification::WORKER,
     "host_tcp_dns",
     "host_udp_dns",
+    UDP_FORWARDERS[0],
+    UDP_FORWARDERS[1],
     HOSTNAME_REFRESH_WORKER,
     ATTRIBUTION_WORKER_NAME,
 ];
@@ -2032,22 +2039,32 @@ impl DnsRouting {
     }
 
     fn verify_active(&self) -> Result<(), DnsMediationError> {
+        self.verify_routes()?;
+        Self::verify_docker_absence(self.docker_dns, &self.executables)
+    }
+
+    fn verify_routes(&self) -> Result<(), DnsMediationError> {
         self.verify_active_resolver_mount()?;
-        match self.docker_dns {
-            // Standard block verifies container lockdown, not a Docker DNS route.
-            DockerDns::DisabledByPolicy => Ok(()),
-            DockerDns::Mediated => verify_docker_dns_route(),
-            DockerDns::Unavailable
-                if !runner_docker_available(&self.executables, DockerCheck::Resident)
-                    .map_err(lockdown_error)? =>
-            {
-                Ok(())
-            }
-            DockerDns::Unavailable => Err(DnsMediationError::new(
+        if self.docker_dns == DockerDns::Mediated {
+            verify_docker_dns_route()?;
+        }
+        Ok(())
+    }
+
+    fn verify_docker_absence(
+        docker_dns: DockerDns,
+        executables: &TrustedExecutableSet,
+    ) -> Result<(), DnsMediationError> {
+        if docker_dns == DockerDns::Unavailable
+            && runner_docker_available(executables, DockerCheck::Resident)
+                .map_err(lockdown_error)?
+        {
+            return Err(DnsMediationError::new(
                 "dns_routing_verification_failed",
                 "a container runtime appeared after host-only DNS routing was selected",
-            )),
+            ));
         }
+        Ok(())
     }
 
     fn reviewed_resolver_target(
@@ -2325,6 +2342,7 @@ pub struct DnsMediationSession {
     supervisor: ResidentWorkerSupervisor,
     attribution: AttributionCoordinator,
     hostname_refresh: Option<HostnameRefresh>,
+    verifier: verification::Verifier<verification::HostChecks>,
     stop_workers: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
 }
@@ -2334,6 +2352,7 @@ struct DnsProxyRuntime {
     supervisor: ResidentWorkerSupervisor,
     attribution: AttributionCoordinator,
     hostname_refresh: Option<HostnameRefresh>,
+    verifier: verification::Verifier<verification::HostChecks>,
 }
 
 impl DnsMediationSession {
@@ -2412,6 +2431,7 @@ impl DnsMediationSession {
             mut supervisor,
             attribution,
             hostname_refresh,
+            verifier,
         } = start_dns_proxy(recorder.clone(), Arc::clone(&stop_workers), mediate_docker)?;
         if let Err(error) = supervisor.wait_for_startup() {
             shutdown_dns_workers(&stop_workers, &mut threads);
@@ -2449,6 +2469,7 @@ impl DnsMediationSession {
             supervisor,
             attribution,
             hostname_refresh,
+            verifier,
             stop_workers,
             threads,
         })
@@ -2692,14 +2713,11 @@ fn establish_local_control_baseline(
 struct DnsMediatedAuditSession<R: RuntimeDocumentStore> {
     _mediation: DnsMediationSession,
     backend: NativeNftBackend<SystemNftExecutor>,
-    lockdown: SystemLockdownControl,
     reader: NflogReader,
     runtime: R,
     expected_state: OwnedNftState,
-    local_control_baseline: LocalControlSnapshot,
     evidence: DnsMediatedAuditEvidence,
     findings: FindingCollection,
-    next_verification: Duration,
 }
 
 impl<R: RuntimeDocumentStore> DnsMediatedAuditSession<R> {
@@ -2870,25 +2888,19 @@ impl<R: RuntimeDocumentStore> DnsMediatedAuditSession<R> {
         }
         mediation.routing.provisional.committed = true;
         lockdown.commit_no_restore();
+        mediation.arm_verifier(lockdown, local_control_baseline, LockdownPosture::Audit);
         Ok(Self {
             _mediation: mediation,
             backend,
-            lockdown,
             reader,
             runtime,
             expected_state,
-            local_control_baseline,
             evidence,
             findings: FindingCollection::empty(),
-            next_verification: RESIDENT_VERIFICATION_INTERVAL,
         })
     }
 
-    fn poll_once(
-        &mut self,
-        elapsed: Duration,
-        finding_timeout: Duration,
-    ) -> Result<(), DnsMediationError> {
+    fn poll_once(&mut self, finding_timeout: Duration) -> Result<(), DnsMediationError> {
         let mut changed = false;
         for failure in self._mediation.drain_worker_failures() {
             let _worker = failure.worker;
@@ -2933,7 +2945,18 @@ impl<R: RuntimeDocumentStore> DnsMediatedAuditSession<R> {
         if finding_received || attribution_changed {
             changed = true;
         }
-        let verification_due = elapsed >= self.next_verification;
+        let tick = self._mediation.verifier.poll(Instant::now());
+        let verification_due = tick.due || tick.finished;
+        for failure in tick.failures {
+            let (code, message) = failure.record(
+                self._mediation.recorder.scope.lockdown_posture(),
+                &mut self.evidence.sudo_status,
+                &mut self.evidence.container_status,
+                &mut self.evidence.first_failed_local_control_scan,
+            );
+            self.record_critical(code, message);
+            changed = true;
+        }
         if verification_due {
             let mut verification_succeeded = true;
             if let Err(error) = self._mediation.pin.verify() {
@@ -2943,7 +2966,7 @@ impl<R: RuntimeDocumentStore> DnsMediatedAuditSession<R> {
                     "the trusted cloud identity changed or could not be reverified",
                 );
             }
-            if self._mediation.routing.verify_active().is_err() {
+            if self._mediation.routing.verify_routes().is_err() {
                 verification_succeeded = false;
                 self.record_critical(
                     "dns_audit_routing_drift",
@@ -2961,46 +2984,6 @@ impl<R: RuntimeDocumentStore> DnsMediatedAuditSession<R> {
                     "dns_audit_network_drift",
                     "DNS-mediated audit owned nftables state drifted after observation readiness",
                 );
-            }
-            if self.lockdown.verify_sudo_available().is_err() {
-                verification_succeeded = false;
-                self.evidence.sudo_status = "critical_drift";
-                self.record_critical(
-                    "dns_audit_sudo_drift",
-                    "measured passwordless sudo availability drifted after observation readiness",
-                );
-            }
-            if self._mediation.routing.docker_dns == DockerDns::Mediated
-                && let Err(error) = self.lockdown.verify_containers_available()
-            {
-                verification_succeeded = false;
-                self.evidence.container_status = "critical_drift";
-                self.record_critical(
-                    "dns_audit_container_drift",
-                    "measured container availability drifted after observation readiness",
-                );
-                if let Some((code, message)) =
-                    error.retain_failed_scan(&mut self.evidence.first_failed_local_control_scan)
-                {
-                    self.record_critical(code, message);
-                }
-            }
-            let observed = self
-                ._mediation
-                .observe_local_control(MissingOwnerRetry::Never, None);
-            if self.lockdown.verify_unmodified_sockets().is_err() {
-                verification_succeeded = false;
-                self.record_critical(
-                    "local_control_inventory_drift",
-                    "host control socket metadata drifted after observation readiness",
-                );
-            }
-            if let Err(error) = observed.verify_resident_baseline(
-                &mut self.local_control_baseline,
-                &mut self.evidence.first_failed_local_control_scan,
-            ) {
-                verification_succeeded = false;
-                self.record_critical(error.code, error.message);
             }
             if !self._mediation.workers_healthy() {
                 verification_succeeded = false;
@@ -3023,8 +3006,17 @@ impl<R: RuntimeDocumentStore> DnsMediatedAuditSession<R> {
                     "DNS-mediated audit evidence could not be refreshed during resident verification",
                 );
             }
-            if verification_succeeded && self.evidence.critical_findings.is_empty() {
-                self.evidence.resident_health = self._mediation.mark_verification_successful();
+            let now = Instant::now();
+            if tick.finished && verification_succeeded && self.evidence.critical_findings.is_empty()
+            {
+                if !self._mediation.verifier.confirm(now) {
+                    self.record_critical(
+                        "resident_verification_timeout",
+                        "host verification missed the resident health deadline",
+                    );
+                } else {
+                    self.evidence.resident_health = self._mediation.mark_verification_successful();
+                }
                 if self._mediation.recorder.refresh_report().is_err() {
                     self.record_critical(
                         "dns_audit_evidence_write_failed",
@@ -3032,7 +3024,6 @@ impl<R: RuntimeDocumentStore> DnsMediatedAuditSession<R> {
                     );
                 }
             }
-            self.next_verification = elapsed + RESIDENT_VERIFICATION_INTERVAL;
             changed = true;
         }
         if changed {
@@ -3086,17 +3077,13 @@ struct DnsMediatedBlockSession<R: RuntimeDocumentStore> {
     _mediation: DnsMediationSession,
     dns_work: BlockDnsWork,
     backend: NativeNftBackend<SystemNftExecutor>,
-    lockdown: SystemLockdownControl,
     reader: NflogReader,
     runtime: R,
     base_allowances: Vec<EffectiveAllowance>,
     active: BTreeMap<ActiveMaterializationKey, ActiveMaterialization>,
     expected_state: OwnedNftState,
-    local_control_baseline: LocalControlSnapshot,
     evidence: DnsMediatedBlockEvidence,
     findings: FindingCollection,
-    scope: DnsBlockRuntimeScope,
-    next_verification: Duration,
 }
 
 impl<R: RuntimeDocumentStore> DnsMediatedBlockSession<R> {
@@ -3323,6 +3310,7 @@ impl<R: RuntimeDocumentStore> DnsMediatedBlockSession<R> {
         }
         mediation.routing.provisional.committed = true;
         lockdown.commit_no_restore();
+        mediation.arm_verifier(lockdown, local_control_baseline, scope.lockdown_posture());
         let dns_work = BlockDnsWork {
             materialization_requests,
             pending_request: None,
@@ -3336,25 +3324,17 @@ impl<R: RuntimeDocumentStore> DnsMediatedBlockSession<R> {
             _mediation: mediation,
             dns_work,
             backend,
-            lockdown,
             reader,
             runtime,
             base_allowances: plan.runtime_static_policy.clone(),
             active,
             expected_state,
-            local_control_baseline,
             evidence,
             findings: FindingCollection::empty(),
-            scope,
-            next_verification: RESIDENT_VERIFICATION_INTERVAL,
         })
     }
 
-    fn poll_once(
-        &mut self,
-        elapsed: Duration,
-        finding_timeout: Duration,
-    ) -> Result<bool, DnsMediationError> {
+    fn poll_once(&mut self, finding_timeout: Duration) -> Result<bool, DnsMediationError> {
         let mut changed = false;
         for failure in self._mediation.drain_worker_failures() {
             let _worker = failure.worker;
@@ -3580,7 +3560,19 @@ impl<R: RuntimeDocumentStore> DnsMediatedBlockSession<R> {
             changed = true;
         }
 
-        if elapsed >= self.next_verification {
+        let tick = self._mediation.verifier.poll(Instant::now());
+        let verification_due = tick.due || tick.finished;
+        for failure in tick.failures {
+            let (code, message) = failure.record(
+                self._mediation.recorder.scope.lockdown_posture(),
+                &mut self.evidence.sudo_status,
+                &mut self.evidence.container_status,
+                &mut self.evidence.first_failed_local_control_scan,
+            );
+            self.record_critical(code, message);
+            changed = true;
+        }
+        if verification_due {
             let mut verification_succeeded = true;
             if let Err(error) = self._mediation.pin.verify() {
                 verification_succeeded = false;
@@ -3589,7 +3581,7 @@ impl<R: RuntimeDocumentStore> DnsMediatedBlockSession<R> {
                     "the trusted cloud identity changed or could not be reverified",
                 );
             }
-            if self._mediation.routing.verify_active().is_err() {
+            if self._mediation.routing.verify_routes().is_err() {
                 verification_succeeded = false;
                 self.record_critical(
                     "dns_block_routing_drift",
@@ -3607,45 +3599,6 @@ impl<R: RuntimeDocumentStore> DnsMediatedBlockSession<R> {
                     "dns_block_network_drift",
                     "DNS-mediated owned nftables state drifted after readiness",
                 );
-            }
-            if self.lockdown.verify_sudo_disabled().is_err() {
-                verification_succeeded = false;
-                self.evidence.sudo_status = "critical_drift";
-                self.record_critical(
-                    "dns_block_sudo_drift",
-                    "measured passwordless sudo state drifted after readiness",
-                );
-            }
-            let (containers, message) = match self.scope.lockdown_posture() {
-                LockdownPosture::StandardBlock => (
-                    self.lockdown.verify_containers_disabled(),
-                    "measured container control state drifted after readiness",
-                ),
-                LockdownPosture::UnsafePreserve => (
-                    self.lockdown.verify_containers_available(),
-                    "preserved container control path drifted after readiness",
-                ),
-                LockdownPosture::Audit => unreachable!("block sessions cannot use audit posture"),
-            };
-            if let Err(error) = containers {
-                verification_succeeded = false;
-                self.evidence.container_status = "critical_drift";
-                self.record_critical("dns_block_container_drift", message);
-                if let Some((code, message)) =
-                    error.retain_failed_scan(&mut self.evidence.first_failed_local_control_scan)
-                {
-                    self.record_critical(code, message);
-                }
-            }
-            let observed = self
-                ._mediation
-                .observe_local_control(MissingOwnerRetry::Never, None);
-            if let Err(error) = observed.verify_resident_baseline(
-                &mut self.local_control_baseline,
-                &mut self.evidence.first_failed_local_control_scan,
-            ) {
-                verification_succeeded = false;
-                self.record_critical(error.code, error.message);
             }
             if !self._mediation.workers_healthy() {
                 verification_succeeded = false;
@@ -3668,8 +3621,17 @@ impl<R: RuntimeDocumentStore> DnsMediatedBlockSession<R> {
                     "DNS-mediated block evidence could not be refreshed during resident verification",
                 );
             }
-            if verification_succeeded && self.evidence.critical_findings.is_empty() {
-                self.evidence.resident_health = self._mediation.mark_verification_successful();
+            let now = Instant::now();
+            if tick.finished && verification_succeeded && self.evidence.critical_findings.is_empty()
+            {
+                if !self._mediation.verifier.confirm(now) {
+                    self.record_critical(
+                        "resident_verification_timeout",
+                        "host verification missed the resident health deadline",
+                    );
+                } else {
+                    self.evidence.resident_health = self._mediation.mark_verification_successful();
+                }
                 if self._mediation.recorder.refresh_report().is_err() {
                     self.record_critical(
                         "dns_block_evidence_write_failed",
@@ -3677,7 +3639,6 @@ impl<R: RuntimeDocumentStore> DnsMediatedBlockSession<R> {
                     );
                 }
             }
-            self.next_verification = elapsed + RESIDENT_VERIFICATION_INTERVAL;
             changed = true;
         }
         if changed {
@@ -3868,9 +3829,8 @@ fn run_verified_service(
                 &plan,
                 &initial_local_control,
             )?;
-            let start = Instant::now();
             loop {
-                session.poll_once(start.elapsed(), RESIDENT_IDLE_INTERVAL)?;
+                session.poll_once(RESIDENT_IDLE_INTERVAL)?;
             }
         }
         (AssuranceStatus::PlannedBlockContainment, Some(ContainerPolicy::Disable))
@@ -3907,9 +3867,8 @@ fn run_verified_service(
                 scope,
                 &initial_local_control,
             )?;
-            let start = Instant::now();
             loop {
-                if !session.poll_once(start.elapsed(), Duration::ZERO)? {
+                if !session.poll_once(Duration::ZERO)? {
                     session
                         .dns_work
                         .wait_for_materialization(RESIDENT_IDLE_INTERVAL);
@@ -4031,9 +3990,8 @@ pub fn run_selected_profile_runtime_test_service(
         session.record_critical(failure.code, failure.message);
         let _ = session.runtime.replace_report(&session.evidence);
     }
-    let start = Instant::now();
     loop {
-        if !session.poll_once(start.elapsed(), Duration::ZERO)? {
+        if !session.poll_once(Duration::ZERO)? {
             session
                 .dns_work
                 .wait_for_materialization(RESIDENT_IDLE_INTERVAL);
@@ -5548,10 +5506,31 @@ fn start_dns_proxy(
         attribution_channel().map_err(|error| DnsMediationError::new(error.code, error.message))?;
     let mut threads = Vec::new();
     for (listener_kind, udp_worker, udp, tcp_worker, tcp) in listeners {
+        let udp = Arc::new(udp);
+        let forward = if listener_kind == DnsListenerKind::Host {
+            let (sender, receiver) = mpsc::sync_channel(MAX_QUEUED_HOST_QUERIES);
+            let queue = Arc::new(Mutex::new(receiver));
+            for worker in UDP_FORWARDERS {
+                let socket = Arc::clone(&udp);
+                let queue = Arc::clone(&queue);
+                let recorder = recorder.clone();
+                let thread = spawn_supervised_worker(
+                    worker,
+                    Arc::clone(&stop),
+                    events.clone(),
+                    move |stop| forward_host_udp(&socket, &recorder, &queue, stop),
+                )
+                .inspect_err(|_| shutdown_dns_workers(&stop, &mut threads))?;
+                threads.push(thread);
+            }
+            Some(sender)
+        } else {
+            None
+        };
         let udp_recorder = recorder.clone();
         let udp_thread =
             spawn_supervised_worker(udp_worker, Arc::clone(&stop), events.clone(), move |stop| {
-                serve_udp(udp, listener_kind, udp_recorder, stop)
+                serve_udp(&udp, listener_kind, &udp_recorder, forward.as_ref(), stop)
             });
         match udp_thread {
             Ok(thread) => threads.push(thread),
@@ -5608,8 +5587,12 @@ fn start_dns_proxy(
     } else {
         None
     };
-    drop(events);
+    let (verifier, thread) =
+        verification::Verifier::start(Arc::clone(&stop), events, verification::HostChecks::verify)
+            .inspect_err(|_| shutdown_dns_workers(&stop, &mut threads))?;
+    threads.push(thread);
     Ok(DnsProxyRuntime {
+        verifier,
         threads,
         supervisor: ResidentWorkerSupervisor::new(receiver, mode, docker_available),
         attribution,
@@ -5771,10 +5754,73 @@ fn shutdown_dns_workers(stop: &AtomicBool, threads: &mut Vec<JoinHandle<()>>) {
     }
 }
 
+struct HostUdpQuery {
+    bytes: Vec<u8>,
+    client: DnsQueryClient,
+    received: Instant,
+}
+
+// A host check may need the machine's own name. This exact local answer
+// must not wait for an upstream lookup, firewall transaction or report lock.
+fn dispatch_host_udp(
+    local_name: &str,
+    forward: &SyncSender<HostUdpQuery>,
+    bytes: &[u8],
+    client: DnsQueryClient,
+) -> Result<Option<Vec<u8>>, DnsMediationError> {
+    if let Some(DnsQueryDispatch::Local(reply)) = local_name_dispatch(
+        local_name,
+        bytes,
+        parse_dns_question(bytes).as_ref(),
+        Some(client),
+    ) {
+        return Ok(reply);
+    }
+    match forward.try_send(HostUdpQuery {
+        bytes: bytes.to_vec(),
+        client,
+        received: Instant::now(),
+    }) {
+        Ok(()) => Ok(None),
+        Err(TrySendError::Full(_)) => Ok(server_failure_response(bytes)),
+        Err(TrySendError::Disconnected(_)) => Err(DnsMediationError::new(
+            "resident_worker_channel_disconnected",
+            "host DNS workers disconnected",
+        )),
+    }
+}
+
+fn forward_host_udp(
+    socket: &UdpSocket,
+    recorder: &ObservationRecorder,
+    queue: &Mutex<Receiver<HostUdpQuery>>,
+    stop: &AtomicBool,
+) -> Result<(), DnsMediationError> {
+    while !stop.load(Ordering::Relaxed) {
+        // Release the receiver before starting any work on the request.
+        let next = queue
+            .lock()
+            .expect("host DNS queue poisoned")
+            .recv_timeout(RESIDENT_IDLE_INTERVAL);
+        let query = match next {
+            Ok(query) => query,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        if query.received.elapsed() >= DNS_FORWARD_TIMEOUT {
+            send_udp_retryable_failure(socket, &query.bytes, query.client.socket.peer);
+            continue;
+        }
+        answer_udp(socket, recorder, &query.bytes, query.client)?;
+    }
+    Ok(())
+}
+
 fn serve_udp(
-    socket: UdpSocket,
+    socket: &UdpSocket,
     listener_kind: DnsListenerKind,
-    recorder: ObservationRecorder,
+    recorder: &ObservationRecorder,
+    forward: Option<&SyncSender<HostUdpQuery>>,
     stop: &AtomicBool,
 ) -> Result<(), DnsMediationError> {
     let listener = socket.local_addr().map_err(|_| {
@@ -5803,7 +5849,6 @@ fn serve_udp(
             }
         };
         let bytes = &query[..length];
-        let parsed_question = parse_dns_question(bytes);
         let client = DnsQueryClient {
             listener_kind,
             socket: DnsClientSocket {
@@ -5813,68 +5858,74 @@ fn serve_udp(
                 listener,
             },
         };
-        let (upstream_query, response_classification) =
-            match query_for_upstream(&recorder, bytes, parsed_question.as_ref(), Some(client))? {
-                DnsQueryDispatch::Local(reply) => {
-                    if let Some(response) = reply {
-                        let _ = socket.send_to(&response, peer);
-                    }
-                    continue;
-                }
-                DnsQueryDispatch::Forward(query, classification_override) => {
-                    if let Some((hostname, query_type)) = &parsed_question {
-                        recorder.record_query(hostname, *query_type, true, classification_override);
-                    }
-                    (query, classification_override)
-                }
-                DnsQueryDispatch::Refused(classification_override) => {
-                    record_rejected_query(
-                        &recorder,
-                        parsed_question.as_ref(),
-                        classification_override,
-                    );
-                    if let Some(response) = refused_response(bytes) {
-                        let _ = socket.send_to(&response, peer);
-                    }
-                    continue;
-                }
-                DnsQueryDispatch::RetryableFailure(classification_override) => {
-                    record_rejected_query(
-                        &recorder,
-                        parsed_question.as_ref(),
-                        classification_override,
-                    );
-                    send_udp_retryable_failure(&socket, bytes, peer);
-                    continue;
-                }
-            };
-        let Ok(mut response) = forward_upstream_udp(
-            recorder.cloud.dns_endpoint(),
-            upstream_query,
-            recorder.scope,
-        ) else {
-            recorder.record_upstream_request_failure();
-            send_udp_retryable_failure(&socket, bytes, peer);
-            continue;
-        };
-        restore_client_query_id(&mut response, bytes);
-        let disposition = parsed_question
-            .as_ref()
-            .map(|(hostname, query_type)| {
-                recorder.record_response(hostname, *query_type, &response, response_classification)
-            })
-            .unwrap_or(DnsResponseDisposition::ForwardOriginal);
-        let Some((output, _)) = dns_response_for_disposition(
-            bytes,
-            response,
-            disposition,
-            Instant::now(),
-            Duration::ZERO,
-        ) else {
-            continue;
-        };
-        let _ = socket.send_to(&output, peer);
+        if let Some(forward) = forward {
+            if let Some(reply) = dispatch_host_udp(&recorder.local_name, forward, bytes, client)? {
+                let _ = socket.send_to(&reply, peer);
+            }
+        } else {
+            answer_udp(socket, recorder, bytes, client)?;
+        }
     }
+    Ok(())
+}
+
+fn answer_udp(
+    socket: &UdpSocket,
+    recorder: &ObservationRecorder,
+    bytes: &[u8],
+    client: DnsQueryClient,
+) -> Result<(), DnsMediationError> {
+    let peer = client.socket.peer;
+    let parsed_question = parse_dns_question(bytes);
+    let (upstream_query, response_classification) =
+        match query_for_upstream(recorder, bytes, parsed_question.as_ref(), Some(client))? {
+            DnsQueryDispatch::Local(reply) => {
+                if let Some(response) = reply {
+                    let _ = socket.send_to(&response, peer);
+                }
+                return Ok(());
+            }
+            DnsQueryDispatch::Forward(query, classification_override) => {
+                if let Some((hostname, query_type)) = &parsed_question {
+                    recorder.record_query(hostname, *query_type, true, classification_override);
+                }
+                (query, classification_override)
+            }
+            DnsQueryDispatch::Refused(classification_override) => {
+                record_rejected_query(recorder, parsed_question.as_ref(), classification_override);
+                if let Some(response) = refused_response(bytes) {
+                    let _ = socket.send_to(&response, peer);
+                }
+                return Ok(());
+            }
+            DnsQueryDispatch::RetryableFailure(classification_override) => {
+                record_rejected_query(recorder, parsed_question.as_ref(), classification_override);
+                send_udp_retryable_failure(socket, bytes, peer);
+                return Ok(());
+            }
+        };
+    let Ok(mut response) = forward_upstream_udp(
+        recorder.cloud.dns_endpoint(),
+        upstream_query,
+        recorder.scope,
+    ) else {
+        recorder.record_upstream_request_failure();
+        send_udp_retryable_failure(socket, bytes, peer);
+        return Ok(());
+    };
+    restore_client_query_id(&mut response, bytes);
+    let disposition = parsed_question
+        .as_ref()
+        .map(|(hostname, query_type)| {
+            recorder.record_response(hostname, *query_type, &response, response_classification)
+        })
+        .unwrap_or(DnsResponseDisposition::ForwardOriginal);
+    let Some((output, _)) =
+        dns_response_for_disposition(bytes, response, disposition, Instant::now(), Duration::ZERO)
+    else {
+        return Ok(());
+    };
+    let _ = socket.send_to(&output, peer);
     Ok(())
 }
 
@@ -9750,6 +9801,93 @@ mod tests {
         server.join().unwrap().unwrap();
         resolver_thread.join().unwrap();
         let _ = fs::remove_file(report_path);
+    }
+
+    #[test]
+    fn stalled_host_check_does_not_hold_up_verified_dns_answers() {
+        let (started, held) = mpsc::sync_channel(1);
+        let (release, wait) = mpsc::sync_channel(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (events, _receiver) = mpsc::sync_channel(RESIDENT_EVENT_CHANNEL_CAPACITY);
+        let (mut verifier, worker) =
+            verification::Verifier::start(Arc::clone(&stop), events, move |_, _| {
+                started.send(()).unwrap();
+                wait.recv().unwrap();
+            })
+            .unwrap();
+        let now = Instant::now();
+        verifier.arm((), now);
+        verifier.poll(now + RESIDENT_VERIFICATION_INTERVAL);
+        held.recv_timeout(RESIDENT_WORKER_START_TIMEOUT).unwrap();
+
+        // The host proof cannot finish until the verified reply is released.
+        // No network or real host commands are involved.
+        let (submitter, requests) = materialization_request_channel();
+        let (recorder, report) =
+            test_recorder(DnsEvidenceScope::ProtectedHostBlock, Some(submitter));
+        let client = recorder.clone();
+        let caller = thread::spawn(move || {
+            client.record_response(
+                "github.com",
+                1,
+                &response_with_address("github.com", 1, 60, &[192, 0, 2, 10]),
+                None,
+            )
+        });
+        let request = requests
+            .recv_timeout(RESIDENT_WORKER_START_TIMEOUT)
+            .unwrap();
+        assert!(!caller.is_finished());
+        let pending = verifier.poll(now + RESIDENT_VERIFICATION_INTERVAL * 2);
+        assert!(!pending.finished && pending.failures.is_empty());
+        stage_and_complete_test_request(&recorder, request, None);
+        assert!(matches!(
+            caller.join().unwrap(),
+            DnsResponseDisposition::LimitAnswerTtls { .. }
+        ));
+        assert!(!worker.is_finished());
+        stop.store(true, Ordering::Relaxed);
+        release.send(()).unwrap();
+        worker.join().unwrap();
+        let _ = fs::remove_file(report);
+    }
+
+    #[test]
+    fn a_full_host_queue_preserves_only_the_local_answer_and_fails_closed() {
+        let (send, work) = mpsc::sync_channel(1);
+        let host = host_client();
+        let dispatch =
+            |name, family| dispatch_host_udp("fixture-local", &send, &query(name, family), host);
+        assert!(dispatch("github.com", 1).unwrap().is_none());
+        for family in [1, 28] {
+            let packet = dispatch("fixture-local", family).unwrap().unwrap();
+            let records = parse_complete_dns_response(&packet, "fixture-local", family).unwrap();
+            assert_eq!(records.addresses.len(), usize::from(family == 1));
+            assert!(
+                records
+                    .addresses
+                    .iter()
+                    .all(|a| a.address.is_loopback() && a.ttl_seconds == 0)
+            );
+        }
+        assert_eq!(
+            dispatch("fixture-local", 16).unwrap(),
+            refused_response(&query("fixture-local", 16))
+        );
+        let other = query("api.github.com", 1);
+        assert_eq!(
+            dispatch("api.github.com", 1).unwrap().unwrap(),
+            server_failure_response(&other).unwrap()
+        );
+        let pending = work.try_recv().unwrap();
+        assert_eq!(pending.bytes, query("github.com", 1));
+        assert_eq!(pending.client, host);
+        assert!(matches!(work.try_recv(), Err(TryRecvError::Empty)));
+        drop(work);
+        assert_eq!(
+            dispatch("api.github.com", 1).unwrap_err().code,
+            "resident_worker_channel_disconnected"
+        );
     }
 
     #[test]
@@ -16275,8 +16413,11 @@ mod tests {
         let (sender, receiver) = mpsc::sync_channel(RESIDENT_EVENT_CHANNEL_CAPACITY);
         let mut supervisor = ResidentWorkerSupervisor::new(receiver, Mode::Block, false);
         let required = [
+            verification::WORKER,
             "host_tcp_dns",
             "host_udp_dns",
+            UDP_FORWARDERS[0],
+            UDP_FORWARDERS[1],
             HOSTNAME_REFRESH_WORKER,
             ATTRIBUTION_WORKER_NAME,
         ];

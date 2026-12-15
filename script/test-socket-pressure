@@ -1,14 +1,16 @@
 #!/usr/bin/python3 -I
-"""Keep unprivileged CPU contention across Action startup and resident verification."""
+"""Exercise host DNS during resident checks under bounded CPU contention."""
 
 import json
 import os
 import platform
 import pwd
 import signal
+import socket
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 
@@ -52,8 +54,29 @@ def verify(mode, progress, initial):
 
     after_startup = progress()
     require(all(b > a for a, b in zip(initial, after_startup, strict=True)), "no CPU pressure during startup")
+    # Exercise the normal application resolver while host checks run. Require
+    # new observations so a cached or locally supplied answer cannot pass.
+    names = ("github.com", "api.github.com")
+
+    def observations():
+        rows = json.loads((runtime / "dns-report.json").read_bytes())["observations"]
+        return [sum(row["occurrences"] for row in rows if row["hostname"] == name) for name in names]
+
+    before = observations()
     start = sequence()
-    wait_for(lambda: sequence() >= start + 2, 30)
+    with ThreadPoolExecutor(max_workers=len(names)) as pool:
+        def resolved_during_checks():
+            requests = [pool.submit(socket.getaddrinfo, name, 443, socket.AF_UNSPEC, socket.SOCK_STREAM)
+                        for name in names]
+            try:
+                for request in requests:
+                    require(request.result(timeout=5), "empty DNS answer under CPU pressure")
+            except OSError:
+                raise SystemExit("DNS lookup failed under CPU pressure") from None
+            return sequence() >= start + 2
+
+        wait_for(resolved_during_checks, 30)
+    require(all(b > a for a, b in zip(before, observations(), strict=True)), "missing mediated DNS lookups")
     require(all(b > a for a, b in zip(after_startup, progress(), strict=True)), "no CPU pressure during verification")
 
 
@@ -96,7 +119,7 @@ def main():
     finally:
         stop.touch()
         wait_for(lambda: not any(path.exists() for path in counters), 5)
-    print("Verified startup and two resident checks under CPU pressure")
+    print("Verified startup and concurrent DNS across two resident checks under CPU pressure")
 
 
 if __name__ == "__main__":
