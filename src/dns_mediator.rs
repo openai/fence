@@ -9830,7 +9830,13 @@ mod tests {
             client.record_response(
                 "github.com",
                 1,
-                &response_with_address("github.com", 1, 60, &[192, 0, 2, 10]),
+                &response_with_cname_and_address(
+                    "github.com",
+                    "edge.example",
+                    60,
+                    60,
+                    &[192, 0, 2, 10],
+                ),
                 None,
             )
         });
