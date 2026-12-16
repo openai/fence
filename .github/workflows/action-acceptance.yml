@@ -354,6 +354,10 @@ jobs:
         if: ${{ always() && steps.pressure.outcome == 'success' }}
         run: script/test-socket-pressure verify "${{ matrix.scenario.mode }}"
 
+      - name: verify Docker Compose after CPU pressure
+        if: matrix.scenario.pressure
+        run: script/test-compose "${{ matrix.scenario.mode }}" "${{ matrix.scenario.invocation_id }}"
+
       - name: verify snapd ownership across resident checks
         if: matrix.scenario.snapd
         env:

@@ -112,6 +112,8 @@ Fence disables Docker by default. If your job needs containers, you can keep it 
 
 Run Fence once per job, before checkout and before starting containers. Both block and audit reject running Docker workloads during setup. In block mode Fence verifies that the firewall and requested restrictions are active before reporting ready. Fence continues checking them throughout the [job lifecycle](docs/how-it-works.md#job-lifecycle) and never undoes lockdown after readiness. Leave the runner's `noexec` mount restrictions in place.
 
+In audit mode, you can start Docker Compose after Fence is ready. Fence checks [Docker's published TCP ports](docs/v0.md#container-lockdown) separately from host services. Standard block still disables Docker.
+
 Fence keeps serving DNS while it checks the runner. In block mode, it still verifies the firewall rules for each allowed address before returning it to the job.
 
 If [setup fails](docs/troubleshooting.md#fence-fails-to-start), start with that error even if the post hook also fails. For local service errors, check [socket verification](docs/troubleshooting.md#socket-verification) and [incomplete socket inventory](docs/troubleshooting.md#incomplete-socket-inventory). If setup succeeded, the [post hook](docs/troubleshooting.md#post-job-evidence-validation-fails) can still fail the job when it can't verify readiness or continued protection. For a rejected TCP owner, `tcp_mismatch` can narrow down which executable check failed without exposing runner details.

@@ -2174,6 +2174,7 @@ fn verify_container_runtime_unavailable(
         executables,
         retry,
         startup_check,
+        None,
     );
     verify_reviewed_local_control_snapshot(&accepted, &observed, startup_check)
         .map_err(|error| LockdownError::from_failed_scan(error, &observed))?;

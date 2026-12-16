@@ -20,11 +20,11 @@ use crate::lifecycle::{
     validate_production_service_context, validate_test_service_context,
 };
 use crate::local_control::{
-    CurrentFenceOwner, LocalControlObservation, LocalControlScanDiagnostic, LocalControlSnapshot,
-    MissingOwnerRetry, NoCurrentFenceOwner, PinnedCurrentFenceOwner, SOCKET_PROBE_TIMEOUT,
-    SocketFailure, StartupCheck, accepted_local_control_snapshot, observe_local_control_inventory,
-    verify_local_control_observation, verify_no_additive_local_control_since,
-    verify_reviewed_local_control_snapshot,
+    CurrentFenceOwner, DockerPublications, LocalControlObservation, LocalControlScanDiagnostic,
+    LocalControlSnapshot, MissingOwnerRetry, NoCurrentFenceOwner, PinnedCurrentFenceOwner,
+    SOCKET_PROBE_TIMEOUT, SocketFailure, StartupCheck, accepted_local_control_snapshot,
+    observe_local_control_inventory, verify_local_control_observation,
+    verify_no_additive_local_control_since, verify_reviewed_local_control_snapshot,
 };
 use crate::lockdown::{
     DockerCheck, LockdownControl, LockdownPosture, SystemLockdownControl, SystemUnixSocketAccess,
@@ -2506,6 +2506,7 @@ impl DnsMediationSession {
             &self.fence_owner,
             retry,
             startup_check,
+            None,
         )
     }
 
@@ -2621,6 +2622,7 @@ fn observe_local_control(
     current_fence: &dyn CurrentFenceOwner,
     retry: MissingOwnerRetry<'_>,
     startup_check: Option<StartupCheck>,
+    docker: Option<&DockerPublications>,
 ) -> LocalControlObservation {
     let socket_access = SystemUnixSocketAccess::new(executables);
     observe_local_control_inventory(
@@ -2630,6 +2632,7 @@ fn observe_local_control(
         executables,
         retry,
         startup_check,
+        docker,
     )
 }
 
@@ -2647,6 +2650,7 @@ fn verify_pre_activation_local_control(
         &NoCurrentFenceOwner,
         MissingOwnerRetry::Reviewed(&expected),
         check,
+        None,
     );
     verify_reviewed_local_control_snapshot(&expected, &observed, check)
         .map_err(local_control_error)?;
@@ -2879,6 +2883,13 @@ impl<R: RuntimeDocumentStore> DnsMediatedAuditSession<R> {
             protection_available: false,
             limitations: &evidence.limitations,
         };
+        // Only audit may recognize a later published port, and only using
+        // Docker identities captured before the workflow regained control.
+        let publications = if mediation.routing.docker_dns == DockerDns::Mediated {
+            DockerPublications::capture(&local_control_baseline)
+        } else {
+            None
+        };
         if let Err(error) = runtime.publish_readiness(&evidence, &ready) {
             evidence.setup_status = "failed_pre_ready";
             evidence.readiness_status = "not_emitted";
@@ -2888,7 +2899,12 @@ impl<R: RuntimeDocumentStore> DnsMediatedAuditSession<R> {
         }
         mediation.routing.provisional.committed = true;
         lockdown.commit_no_restore();
-        mediation.arm_verifier(lockdown, local_control_baseline, LockdownPosture::Audit);
+        mediation.arm_verifier(
+            lockdown,
+            local_control_baseline,
+            LockdownPosture::Audit,
+            publications,
+        );
         Ok(Self {
             _mediation: mediation,
             backend,
@@ -3310,7 +3326,12 @@ impl<R: RuntimeDocumentStore> DnsMediatedBlockSession<R> {
         }
         mediation.routing.provisional.committed = true;
         lockdown.commit_no_restore();
-        mediation.arm_verifier(lockdown, local_control_baseline, scope.lockdown_posture());
+        mediation.arm_verifier(
+            lockdown,
+            local_control_baseline,
+            scope.lockdown_posture(),
+            None,
+        );
         let dns_work = BlockDnsWork {
             materialization_requests,
             pending_request: None,

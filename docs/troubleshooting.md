@@ -65,7 +65,7 @@ If both `unix_reachability` and `socket_ownership` are unavailable, Fence couldn
 
 If the label is missing, the cause is unverified. The age of the last successful resident check doesn't measure how long a probe ran.
 
-When the samples match, socket ownership is the only unavailable input, and the scan stays within its bounds, `startup_check` names the check that stopped setup. The `ownership_detail` field can include more than one reason.
+When only socket ownership fails on matching samples within the limits, `ownership_detail` can list several reasons. At startup, `startup_check` names the check that stopped setup. After readiness, look under `first_failed_local_control_scan`. A `filesystem_probes` limit means too many potential socket files needed checking. A `unix_listeners` limit means too many listeners remained after access checks.
 
 - `no_owner_observed` means Fence found a listener but could not identify any owner.
 - `observed_ownership_incomplete` means Fence found at least one owner but could not verify ownership completely.
@@ -106,6 +106,8 @@ After `hosted_listener_timeout`, Fence waits two seconds if the original observa
 These fields omit socket and process identifiers. Reasons can come from different listeners in the same scan. They don't identify a particular process or grant a retry. When comparing jobs, check the cloud in the setup log as well as the runner image and build.
 
 For an unverified TCP executable, `tcp_mismatch` groups three labels from the same rejection. For example, `ssh/manager/manager_identity` means the listener matched the SSH endpoint and a candidate manager failed the manager identity check. The middle label suggests a role based on the executable or service. It does not establish who owned the listener. `other` means there was no specific match. Conflicting evidence yields `unknown/unknown/unknown`.
+
+For a retained Unix socket, `unix_owner` gives the candidate role and reason from the same failed executable check. Conflicting evidence yields `unknown/unknown`. These hints never authorize an owner.
 
 For a `loopback` listener, local clients may still reach the service. A `runner_provisioner` hint matches the exact provisioning unit. The broader `service_addon` hint means the executable was in the optional software tree and associated with a system service. Neither grants access or permits a retry.
 

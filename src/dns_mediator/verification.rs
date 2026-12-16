@@ -14,6 +14,7 @@ pub(super) struct HostChecks {
     owner: PinnedCurrentFenceOwner,
     executables: Arc<TrustedExecutableSet>,
     docker_dns: DockerDns,
+    publications: Option<DockerPublications>,
 }
 
 pub(super) enum Failure {
@@ -62,6 +63,7 @@ impl HostChecks {
             &self.owner,
             MissingOwnerRetry::Never,
             None,
+            self.publications.as_ref(),
         );
         if audit && self.lockdown.verify_unmodified_sockets().is_err() {
             failed(Failure::Sockets);
@@ -83,6 +85,7 @@ impl DnsMediationSession {
         lockdown: SystemLockdownControl,
         baseline: LocalControlSnapshot,
         posture: LockdownPosture,
+        publications: Option<DockerPublications>,
     ) {
         self.verifier.arm(
             HostChecks {
@@ -92,6 +95,7 @@ impl DnsMediationSession {
                 owner: self.fence_owner.clone(),
                 executables: Arc::clone(&self.routing.executables),
                 docker_dns: self.routing.docker_dns,
+                publications,
             },
             Instant::now(),
         );

@@ -1,0 +1,116 @@
+#!/usr/bin/python3 -I
+"""Verify published Compose ports and teardown on a disposable hosted runner."""
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+
+def require(ok, message):
+    if not ok:
+        raise SystemExit(message)
+
+
+def compose(*args, denied=False):
+    run = subprocess.run(["docker", "compose", "-f", "compose.json", "-p", "fencefixture", *args],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                         timeout=60)
+    require(run.returncode > 0 if denied else run.returncode == 0, "unexpected Compose result")
+    return run.stdout
+
+
+def verify_services():
+    services = compose("ps", "--status", "running", "--services").splitlines()
+    require(sorted(services) == [b"one", b"two"], "expected two running services")
+    for name in services:
+        address, port = compose("port", name.decode(), "8080").strip().rsplit(b":", 1)
+        require(address == b"127.0.0.1", "expected local publication")
+        with socket.create_connection(("127.0.0.1", int(port)), timeout=3) as connection:
+            connection.sendall(b"GET / HTTP/1.0\r\n\r\n")
+            with connection.makefile("rb") as response:
+                require(response.readline() == b"HTTP/1.0 200 OK\r\n", "service check failed")
+
+
+def verify(mode, runtime, resident, *, running=False):
+    def sequence():
+        report = json.loads((runtime / "report.json").read_bytes())
+        health = report["resident_health"]
+        access = "disabled_verified" if mode == "block" else "preserved_verified"
+        require(report["mode"] == mode and health["resident_pid"] == resident
+                and health["status"] == "healthy" and report["network_verification_status"] == "verified"
+                and report["container_status"] == report["sudo_status"] == access
+                and not report["critical_findings"], "resident verification failed")
+        return health["verification_sequence"]
+
+    target = sequence() + 2
+    deadline = time.monotonic() + 35
+    while time.monotonic() < deadline:
+        if running:
+            verify_services()
+        if sequence() >= target:
+            return
+        time.sleep(1)
+    raise SystemExit("resident checks did not advance")
+
+
+def main():
+    require(os.geteuid() != 0 and sys.platform == "linux" and os.uname().machine == "x86_64"
+            and os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("CI") == "true"
+            and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted",
+            "requires a disposable hosted Linux x64 runner")
+    mode, invocation = sys.argv[1:]
+    require(mode in ("audit", "block") and invocation == f"action-cpu-pressure-{mode}", "invalid scenario")
+    runtime = Path("/run/fence") / invocation
+    resident = json.loads((runtime / "ready.json").read_bytes())["resident_health"]["resident_pid"]
+
+    # A local scratch image keeps the test independent of registries and caches.
+    with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as directory:
+        os.chdir(directory)
+        service = {"build": {"context": ".", "network": "none"}, "ports": ["127.0.0.1::8080"]}
+        Path("compose.json").write_text(json.dumps({"services": {"one": service, "two": service}}))
+        Path("Dockerfile").write_text("FROM scratch\nCOPY server /server\nUSER 65534:65534\nENTRYPOINT [\"/server\"]\n")
+        compose("config", "--quiet")
+        if mode == "block":
+            compose("ps", denied=True)
+            verify(mode, runtime, resident)
+            print("Verified Docker denial across two resident checks")
+            return
+
+        Path("server.c").write_text(r'''
+#include <netinet/in.h>
+#include <unistd.h>
+int main(void) {
+    int server = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(8080)};
+    if (bind(server, (void *)&addr, sizeof addr) || listen(server, 8)) return 1;
+    const char ok[] = "HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n";
+    for (;;) {
+        int client = accept(server, 0, 0);
+        if (client < 0) return 1;
+        char request[512];
+        if (read(client, request, sizeof request) > 0)
+            send(client, ok, sizeof ok - 1, MSG_NOSIGNAL);
+        close(client);
+    }
+}
+''')
+        subprocess.run(["cc", "-static", "-Os", "server.c", "-o", "server"], check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+        compose("build")
+        try:
+            compose("up", "-d", "--no-build", "--pull", "never", "--wait", "--wait-timeout", "20")
+            verify(mode, runtime, resident, running=True)
+        finally:
+            compose("down", "--timeout", "1", "--rmi", "local")
+        require(not compose("ps", "--all", "--quiet").strip(), "Compose teardown incomplete")
+        verify(mode, runtime, resident)
+        print("Verified both published services and teardown across resident checks")
+
+
+if __name__ == "__main__":
+    sys.excepthook = lambda *_: print("Compose verification unavailable", file=sys.stderr)
+    main()

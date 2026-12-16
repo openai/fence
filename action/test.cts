@@ -1579,8 +1579,8 @@ test("local control diagnostics expose only bounded fixed reason codes", () => {
     ...diagnostic, message: "::error::secret", path: "/private/process", token: "ghp_do_not_print",
   })), expected);
   assert.equal(localControlDiagnosticFromJournal(line({
-    ...diagnostic, status: "bounds_exceeded", unavailable_inputs: [], bounds_exceeded: ["total_fds"],
-  })), "status=bounds_exceeded; attempts=2; unavailable=none; bounds=total_fds");
+    ...diagnostic, status: "bounds_exceeded", unavailable_inputs: [], bounds_exceeded: ["filesystem_probes", "total_fds"],
+  })), "status=bounds_exceeded; attempts=2; unavailable=none; bounds=filesystem_probes,total_fds");
   assert.equal(localControlDiagnosticFromJournal(line({
     ...diagnostic, status: "unstable", unavailable_inputs: [],
   })), "status=unstable; attempts=2; unavailable=none; bounds=none");
@@ -1777,6 +1777,46 @@ test("startup TCP mismatch requires a complete, compatible tuple from the reject
     ...ownership_detail.map((_, i) => ({ ownership_detail: ownership_detail.filter((_, j) => i !== j) })),
   ]) {
     assert.equal(localControlDiagnosticFromJournal(line(valid, fields)), localControlDiagnosticFromJournal(line(undefined, fields)));
+  }
+});
+
+test("startup and resident owner evidence share one fixed vocabulary", () => {
+  const scan = {
+    status: "unavailable", attempts: 1, unavailable_inputs: ["socket_ownership"], bounds_exceeded: [],
+    ownership_detail: ["observed_ownership_incomplete", "identity_not_reviewed", "unix_socket_check_failed", "executable_unverified"],
+    unix_owner: ["container", "unreviewed_executable"],
+  };
+  const post = (value: unknown) => {
+    const line = postFailureDiagnostic({
+      resident_health: { status: "critical" },
+      critical_findings: [{ code: "local_control_inventory_unavailable" }],
+      first_failed_local_control_scan: value,
+    }, "resident");
+    return JSON.parse(line.split(": ")[1]).first_failed_local_control_scan;
+  };
+  const startup = (value: any) => localControlDiagnosticFromJournal(JSON.stringify({
+    fence_local_control: { ...value, startup_check: "initial_inventory" },
+  }));
+  assert.deepEqual(post({ ...scan, path: "fixture_private" }), scan);
+  assert.match(startup(scan), /; unix_owner=container\/unreviewed_executable$/);
+  const tcp = {
+    ...scan, ownership_detail: scan.ownership_detail.with(2, "tcp_socket_check_failed"),
+    tcp_mismatch: ["loopback", "container", "unreviewed_executable"],
+  };
+  assert.deepEqual(post(tcp).tcp_mismatch, tcp.tcp_mismatch);
+  assert.equal(post(tcp).unix_owner, undefined);
+  for (const fields of [
+    { unix_owner: ["container", "file_mismatch"] }, { unix_owner: ["container", "fixture_private"] },
+    { unix_owner: [...scan.unix_owner, "extra"] }, { ownership_detail: scan.ownership_detail.slice(1) },
+    { ownership_detail: ["fixture_private"] }, { ownership_detail: [...scan.ownership_detail, "executable_unverified"] },
+    { bounds_exceeded: ["filesystem_probes"] }, { unavailable_inputs: ["proc", "socket_ownership"] },
+  ]) {
+    const value = { ...scan, ...fields };
+    assert.doesNotMatch(startup(value), /unix_owner|fixture_private/);
+    assert.doesNotMatch(JSON.stringify(post(value)), /unix_owner|fixture_private/);
+  }
+  for (const reason of ["retry_inventory_mismatch", "hosted_listener_missing"]) {
+    assert.equal(post({ ...scan, ownership_detail: [reason] }).ownership_detail, undefined);
   }
 });
 
