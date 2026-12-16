@@ -115,12 +115,17 @@ mod tests {
             daemon_pin(std::slice::from_ref(&daemon)),
             Some(&daemon.process_pin)
         );
+        assert_eq!(daemon_pin(&[]), None);
         assert_eq!(daemon_pin(&[daemon.clone(), daemon.clone()]), None);
+        let mut wrong_group = daemon.clone();
+        wrong_group.key.unified_cgroup.clear();
+        assert_eq!(daemon_pin(&[wrong_group]), None);
         daemon.identity_complete = false;
         assert_eq!(daemon_pin(&[daemon]), None);
         let status = b"PPid:\t14\nUid:\t0\t0\t0\t0\n";
         assert!(child_of(status, 14));
         assert!(!child_of(status, 41));
+        assert!(!child_of(b"Uid: 0 0 0 0\n", 14));
         assert!(!child_of(b"PPid: 14\nUid: 0 1 0 0\n", 14));
         assert!(!child_of(b"PPid: 14\nPPid: 14\nUid: 0 0 0 0\n", 14));
     }
@@ -139,12 +144,27 @@ mod tests {
         assert!(eligible(&row, pins));
         assert!(holder(&row, pins, false, 41, (7, 9)).is_none());
         assert!(holder(&row, pins, true, 41, (7, 10)).is_none());
+        assert!(!eligible(&row, &[]));
         assert!(!eligible(&row, &[proxy.clone(), proxy.clone()]));
+        for port in [0, 22, 53] {
+            assert!(!eligible(
+                &ParsedTcpListener {
+                    port,
+                    ..row.clone()
+                },
+                pins
+            ));
+        }
+        for cookie in [0, u64::MAX] {
+            assert!(!eligible(
+                &ParsedTcpListener {
+                    cookie,
+                    ..row.clone()
+                },
+                pins
+            ));
+        }
         for invalid in [
-            ParsedTcpListener {
-                port: 53,
-                ..row.clone()
-            },
             ParsedTcpListener {
                 socket_uid: 1000,
                 ..row.clone()
@@ -158,16 +178,18 @@ mod tests {
                 ..row.clone()
             },
             ParsedTcpListener {
-                cookie: 0,
-                ..row.clone()
-            },
-            ParsedTcpListener {
                 bind_class: BindClass::OtherLocal,
                 ..row.clone()
             },
         ] {
             assert!(!eligible(&invalid, pins));
         }
+        let mut changed = proxy.clone();
+        changed.process_pins.clear();
+        assert!(!eligible(&row, &[changed]));
+        let mut changed = proxy.clone();
+        changed.key.unified_cgroup.clear();
+        assert!(!eligible(&row, &[changed]));
         let mut changed = proxy.clone();
         changed.key.executable_path_fingerprint.clear();
         assert!(!eligible(&row, &[changed]));
@@ -188,15 +210,19 @@ mod tests {
         for (from, to) in [
             ("tcp", "udp"),
             ("8080", "8081"),
+            ("8080", "65536"),
+            ("127.0.0.1", "invalid"),
             ("127.0.0.1", "0.0.0.0"),
             ("10.0.0.2", "192.0.2.1"),
             ("10.0.0.2", "bad"),
             ("-use-listen-fd", ""),
             ("-use-listen-fd", "-use-listen-fd\0-extra"),
             ("80\0-use-listen-fd", "0\0-use-listen-fd"),
+            ("80\0-use-listen-fd", "bad\0-use-listen-fd"),
         ] {
             assert!(binding(&row, args.replace(from, to).as_bytes()).is_none());
         }
+        assert!(binding(&row, &[0xff, 0]).is_none());
         assert!(binding(&row, args.trim_end_matches('\0').as_bytes()).is_none());
         row.address = "::".parse().unwrap();
         row.bind_class = BindClass::Wildcard;
