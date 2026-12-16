@@ -5,8 +5,8 @@ use super::{
     unsupported_fingerprint,
 };
 use crate::local_control::{
-    FilesystemSocketAccess as Access, FilesystemSocketIdentity as Identity, MAX_UNIX_LISTENERS,
-    OBSERVATION_TIMEOUT, SocketProbeFailure as Failure, UnixSocketAccess,
+    FilesystemSocketAccess as Access, FilesystemSocketIdentity as Identity, MAX_FILESYSTEM_PROBES,
+    MAX_UNIX_LISTENERS, OBSERVATION_TIMEOUT, SocketProbeFailure as Failure, UnixSocketAccess,
 };
 use std::cell::Cell;
 use std::ffi::OsStr;
@@ -121,7 +121,7 @@ fn inspect(
     scan_deadline: Instant,
     mut run: impl FnMut(&[Predicate<'_>], Instant) -> Result<bool, LockdownError>,
 ) -> Result<Vec<Access>, Failure> {
-    if paths.len() > MAX_UNIX_LISTENERS {
+    if paths.len() > MAX_FILESYSTEM_PROBES {
         return Err(Failure::InvalidResult);
     }
     let deadline = scan_deadline.min(Instant::now() + ACCESS_TIMEOUT);
@@ -157,7 +157,7 @@ fn inspect(
             Identity::Unavailable => return Err(Failure::IdentityUnavailable),
         }
     }
-    prove(&mut checks, &mut |batch| {
+    let mut probe = |batch: &[Predicate<'_>]| {
         check_time()?;
         let result = run(batch, deadline).map_err(|error| {
             if error.code == "lockdown_command_timeout" {
@@ -170,7 +170,11 @@ fn inspect(
         })?;
         check_time()?;
         Ok(result)
-    })?;
+    };
+    // Keep every pin until the final batch has run under the same deadline.
+    for batch in checks.chunks_mut(MAX_UNIX_LISTENERS) {
+        prove(batch, &mut probe)?;
+    }
     for ((index, pin), (path, writable)) in pins.into_iter().zip(checks) {
         pin.verify(path)?;
         let owner_uid = pin.before.uid();
@@ -342,6 +346,46 @@ mod tests {
             assert!(access.iter().all(|a| matches!(a, Access::Reachable { .. })));
         }
         assert_eq!(launches, 2);
+    }
+
+    #[test]
+    fn probes_keep_one_deadline_and_recheck_earlier_pins_across_batches() {
+        let root = Fixture::new();
+        let first = root.0.join("first");
+        let rest = root.0.join("rest");
+        let _first = UnixListener::bind(&first).unwrap();
+        let _rest = UnixListener::bind(&rest).unwrap();
+        for path in [&first, &rest] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let mut rows = [(rest.as_os_str(), identity(rest.as_os_str())); MAX_UNIX_LISTENERS + 1];
+        rows[0] = (first.as_os_str(), identity(first.as_os_str()));
+        for change in [false, true] {
+            let mut batches = Vec::new();
+            let result = inspect(&rows, deadline(), |batch, until| {
+                assert!(batch.iter().all(|(_, writable)| !writable));
+                if change && !batches.is_empty() {
+                    fs::set_permissions(&first, fs::Permissions::from_mode(0o666)).unwrap();
+                }
+                batches.push((batch.len(), until));
+                Ok(true)
+            });
+            assert_eq!(
+                batches,
+                [(MAX_UNIX_LISTENERS, batches[0].1), (1, batches[0].1)]
+            );
+            if change {
+                assert_eq!(result, Err(Failure::IdentityChanged));
+            } else {
+                let access = result.unwrap();
+                assert_eq!(access.len(), rows.len());
+                assert!(
+                    access
+                        .iter()
+                        .all(|a| matches!(a, Access::Unreachable { .. }))
+                );
+            }
+        }
     }
 
     #[test]
@@ -522,7 +566,11 @@ mod tests {
         }
         let row = (path.as_os_str(), identity(path.as_os_str()));
         assert_eq!(
-            inspect(&[row; MAX_UNIX_LISTENERS + 1], deadline(), |_, _| panic!()),
+            inspect(
+                &[row; MAX_FILESYSTEM_PROBES + 1],
+                deadline(),
+                |_, _| panic!()
+            ),
             Err(Failure::InvalidResult)
         );
         assert_eq!(

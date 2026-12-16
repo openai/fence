@@ -200,7 +200,7 @@ const LOCAL_CONTROL_UNAVAILABLE_INPUTS = new Set([
   "socket_ownership", "unix_reachability", "unix_table",
 ]);
 const LOCAL_CONTROL_BOUNDS = new Set([
-  "container_processes", "fds_per_process", "processes", "socket_owners",
+  "container_processes", "fds_per_process", "filesystem_probes", "processes", "socket_owners",
   "tcp_listeners", "total_fds", "unix_listeners",
 ]);
 const RELEASE_TAG = /^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-(?:(?:0|[1-9][0-9]*)|(?:[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))(?:\.(?:(?:0|[1-9][0-9]*)|(?:[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)))*)?$/;
@@ -702,7 +702,7 @@ function readJsonBounded(file: string, maximumBytes: number, description: string
   const document = JSON.parse(raw);
   const scan = document?.first_failed_local_control_scan;
   if (description === "Fence report" && document?.resident_health?.status === "critical" &&
-    (document.first_socket_failure || scan?.socket_probe_failure || scan?.hosted_guard_failure)) {
+    (document.first_socket_failure || scan?.socket_probe_failure || scan?.hosted_guard_failure || scan?.ownership_detail)) {
     // JSON.parse keeps the last duplicate key. Suppress ambiguous optional details only.
     try {
       validateStrictJsonTokens(raw);
@@ -711,6 +711,9 @@ function readJsonBounded(file: string, maximumBytes: number, description: string
       if (scan && typeof scan === "object") {
         delete scan.socket_probe_failure;
         delete scan.hosted_guard_failure;
+        delete scan.ownership_detail;
+        delete scan.tcp_mismatch;
+        delete scan.unix_owner;
       }
     }
   }
@@ -1567,6 +1570,48 @@ function validateGithubArtifactCompatibilityEvidence(evidence: any, description:
   }
 }
 
+const OWNERSHIP_IDENTITY_DETAILS = new Set([
+  "snapd_pin_conflict", "snap_socket_check_failed", "unix_socket_check_failed", "tcp_socket_check_failed",
+  "executable_unverified", "cgroup_unverified",
+]);
+const HOSTED_OWNERSHIP_DETAILS = new Set([...HOSTED_GUARD_FAILURES, "hosted_listener_timeout", "hosted_listener_late"]);
+const OWNERSHIP_DETAILS = new Set([
+  "no_owner_observed", "observed_ownership_incomplete", "identity_not_reviewed", "retry_inventory_mismatch",
+  ...OWNERSHIP_IDENTITY_DETAILS, ...HOSTED_OWNERSHIP_DETAILS,
+]);
+
+function verifiedOwnerLabels(owner: string, reason: string): boolean {
+  return (reason === "manager_identity" && owner === "manager") ||
+    (reason === "unreviewed_executable" &&
+      ["ssh", "ssh_session", "cloud_agent", "container", "runner_provisioner", "service_addon", "system_service", "other"].includes(owner)) ||
+    (["not_direct", "package_unavailable", "package_unsafe", "file_mismatch"].includes(reason) &&
+      ["manager", "ssh", "system_service"].includes(owner));
+}
+
+function ownerDiagnostic(value: any, resident: boolean) {
+  const details: unknown = value.ownership_detail;
+  if (!Array.isArray(details) || !details.length || details.length > OWNERSHIP_DETAILS.size ||
+    !details.every((item) => OWNERSHIP_DETAILS.has(item)) || new Set(details).size !== details.length ||
+    (!details.includes("identity_not_reviewed") && details.some((item) => OWNERSHIP_IDENTITY_DETAILS.has(item))) ||
+    (resident && details.some((item) => item === "retry_inventory_mismatch" || HOSTED_OWNERSHIP_DETAILS.has(item))) ||
+    (!resident && details.includes("retry_inventory_mismatch") !==
+      (details.includes("no_owner_observed") && value.attempts < LOCAL_CONTROL_SCAN_ATTEMPTS))) return {};
+  const rejected = details.includes("observed_ownership_incomplete") && details.includes("executable_unverified");
+  const tcp = value.tcp_mismatch;
+  const unix = value.unix_owner;
+  const showTcp = rejected && details.includes("tcp_socket_check_failed") && Array.isArray(tcp) && tcp.length === 3 &&
+    (tcp.every((v) => v === "unknown") ||
+      (["ssh", "loopback", "other"].includes(tcp[0]) && verifiedOwnerLabels(tcp[1], tcp[2])));
+  const showUnix = rejected && (details.includes("unix_socket_check_failed") || details.includes("snap_socket_check_failed")) &&
+    Array.isArray(unix) && unix.length === 2 &&
+    (unix.every((v) => v === "unknown") || verifiedOwnerLabels(unix[0], unix[1]));
+  return {
+    ownership_detail: [...details],
+    ...(showTcp ? { tcp_mismatch: [...tcp] } : {}),
+    ...(showUnix ? { unix_owner: [...unix] } : {}),
+  };
+}
+
 function localControlScanDiagnostic(value: any, resident?: any) {
   const validReasons = (values: unknown, allowed: Set<string>): values is string[] =>
     Array.isArray(values) && values.length <= allowed.size &&
@@ -1581,6 +1626,8 @@ function localControlScanDiagnostic(value: any, resident?: any) {
   const pairedStatus = value.unavailable_inputs.length ? "unavailable" : value.bounds_exceeded.length ? "bounds_exceeded" : "stable";
   if (value.status !== "unstable" && value.status !== pairedStatus) return undefined;
   const ownershipFailed = value.unavailable_inputs.includes("socket_ownership");
+  const onlyOwner = value.status === "unavailable" && ownershipFailed &&
+    value.unavailable_inputs.length === 1 && !value.bounds_exceeded.length;
   const probeFailed = ownershipFailed && value.unavailable_inputs.includes("unix_reachability") &&
     SOCKET_PROBE_FAILURES.has(value.socket_probe_failure);
   const hosted = value.hosted_guard_failure;
@@ -1589,6 +1636,7 @@ function localControlScanDiagnostic(value: any, resident?: any) {
   return {
     status: value.status, attempts: value.attempts,
     unavailable_inputs: [...value.unavailable_inputs], bounds_exceeded: [...value.bounds_exceeded],
+    ...(onlyOwner ? ownerDiagnostic(value, resident !== undefined) : {}),
     ...(probeFailed ? { socket_probe_failure: value.socket_probe_failure } : {}),
     ...(guardFailed ? { hosted_guard_failure: hosted } : {}),
   };
@@ -2041,8 +2089,11 @@ function isNonnegativeSafeInteger(value: unknown): boolean {
 function requiredResidentWorkers(mode: string, dockerDns: boolean): string[] {
   return [
     ...(dockerDns ? ["docker_tcp_dns", "docker_udp_dns"] : []),
+    "host_checks",
     "host_tcp_dns",
     "host_udp_dns",
+    "host_udp_forward_1",
+    "host_udp_forward_2",
     ...(mode === "block" ? ["hostname_refresh"] : []),
     "process_attribution",
   ];
@@ -3238,6 +3289,7 @@ function summaryLines(report: any, dnsEvidence: any = undefined): string[] {
 module.exports = {
   ACTION_RUNTIME_FILES,
   HOSTED_GUARD_FAILURES,
+  HOSTED_OWNERSHIP_DETAILS,
   LOCAL_CONTROL_SCAN_ATTEMPTS,
   MAX_CRITICAL_FINDINGS,
   MAX_STRUCTURED_CRITICAL_CODES,

@@ -92,6 +92,7 @@ const FAILURE_CRITICAL_CODES = new Set([
   "local_control_inventory_unreviewed_reduction",
   "local_control_inventory_unstable",
   "local_hostname_changed",
+  "resident_verification_timeout",
   "resident_worker_channel_disconnected",
   "resident_worker_exited",
   "resident_worker_panicked",

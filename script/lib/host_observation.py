@@ -27,6 +27,7 @@ MAX_PROCESSES = 2048
 MAX_FDS_PER_PROCESS = 2048
 MAX_TOTAL_FDS = 32768
 MAX_SOCKET_OWNERS = 4
+MAX_FILESYSTEM_PROBES = 128
 MAX_UNIX_LISTENERS = 40
 MAX_TCP_LISTENERS = 40
 MAX_CONTAINER_PROCESSES = 16
@@ -196,6 +197,7 @@ BOUND_REASONS = {
     "fds_per_process",
     "total_fds",
     "socket_owners",
+    "filesystem_probes",
     "unix_listeners",
     "tcp_listeners",
     "container_processes",
@@ -1320,8 +1322,8 @@ def _collect_snapshot(
         possible_root = has_root_owner or row["inode"] in unresolved_root_inodes
         if not retained and not possible_root and identity in {"nonroot", "absent"}:
             continue
-        if filesystem_candidates >= MAX_UNIX_LISTENERS:
-            bounds.add("unix_listeners")
+        if filesystem_candidates >= MAX_FILESYSTEM_PROBES:
+            bounds.add("filesystem_probes")
             continue
         filesystem_candidates += 1
 
@@ -4109,13 +4111,22 @@ os._exit(0 if started.exists() else 2)
 
     def test_inaccessible_filesystem_candidates_are_bounded_before_probing(self):
         for extra in (0, 1):
-            paths = [f"/run/example-{n}.sock".encode() for n in range(MAX_UNIX_LISTENERS + extra)]
+            paths = [f"/run/example-{n}.sock".encode() for n in range(MAX_FILESYSTEM_PROBES + extra)]
             owners = {i: {"root": self._private_owner()} for i in range(1, len(paths) + 1)}
             access = mock.Mock(return_value=False)
             inventory = self._filesystem_inventory(paths, owners, "root", access)
             self.assertEqual(inventory["status"], "bounds_exceeded" if extra else "stable")
-            self.assertEqual(inventory["snapshot"]["bounds_exceeded"], ["unix_listeners"] if extra else [])
-            self.assertEqual(access.call_count, 2 * MAX_UNIX_LISTENERS)
+            self.assertEqual(inventory["snapshot"]["bounds_exceeded"], ["filesystem_probes"] if extra else [])
+            self.assertEqual(access.call_count, 2 * MAX_FILESYSTEM_PROBES)
+
+    def test_reachable_listeners_still_have_their_own_bound(self):
+        paths = [f"/run/example-{n}.sock".encode() for n in range(MAX_UNIX_LISTENERS + 1)]
+        owners = {i: {"root": self._private_owner()} for i in range(1, len(paths) + 1)}
+        access = mock.Mock(return_value=True)
+        inventory = self._filesystem_inventory(paths, owners, "root", access)
+        self.assertEqual(inventory["status"], "bounds_exceeded")
+        self.assertEqual(inventory["snapshot"]["bounds_exceeded"], ["unix_listeners"])
+        self.assertEqual(access.call_count, 2 * len(paths))
 
     def test_filesystem_socket_reachability_uses_runner_access(self):
         metadata = mock.Mock(st_mode=stat.S_IFSOCK | 0o660, st_uid=0)

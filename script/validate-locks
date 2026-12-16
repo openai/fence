@@ -1204,6 +1204,7 @@ expected_action_steps = {
         "upload bounded GitHub artifact under Fence",
         "verify Action lifecycle",
         "verify two resident checks under CPU pressure",
+        "verify Docker Compose after CPU pressure",
         "verify snapd ownership across resident checks",
     ],
     "zero-input": [
@@ -1384,6 +1385,12 @@ require_step_contract(
     {"if": "${{ always() && steps.pressure.outcome == 'success' }}",
      "run": 'script/test-socket-pressure verify "${{ matrix.scenario.mode }}"'},
     "Action acceptance CPU pressure verification and cleanup",
+)
+require_step_contract(
+    action_job_blocks["action"], "verify Docker Compose after CPU pressure", ["if", "run"],
+    {"if": "matrix.scenario.pressure",
+     "run": 'script/test-compose "${{ matrix.scenario.mode }}" "${{ matrix.scenario.invocation_id }}"'},
+    "Action acceptance Compose verification",
 )
 action_lifecycle = require_step_contract(
     action_job_blocks["action"],

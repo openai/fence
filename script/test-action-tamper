@@ -210,7 +210,13 @@ require(any(item["code"] == "local_control_inventory_unavailable" for item in re
 scan = report["first_failed_local_control_scan"]
 attempts = scan.get("attempts")
 require(type(attempts) is int and 1 <= attempts <= 3)
-require(scan == {"status": "unavailable", "attempts": attempts, "unavailable_inputs": ["socket_ownership"], "bounds_exceeded": []})
+details = ["observed_ownership_incomplete", "identity_not_reviewed", "tcp_socket_check_failed", "executable_unverified"]
+# The workflow cgroup depends on how the runner starts the job.
+require(any(scan == {
+    "status": "unavailable", "attempts": attempts, "unavailable_inputs": ["socket_ownership"], "bounds_exceeded": [],
+    "ownership_detail": expected,
+    "tcp_mismatch": ["loopback", "other", "unreviewed_executable"],
+} for expected in (details, [*details, "cgroup_unverified"])))
 print(json.dumps(scan))
 PY
 )"

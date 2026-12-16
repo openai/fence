@@ -79,8 +79,11 @@ function residentHealth(overrides: Record<string, unknown> = {}, dockerDns = fal
         { name: "docker_tcp_dns", status: "running" },
         { name: "docker_udp_dns", status: "running" },
       ] : []),
+      { name: "host_checks", status: "running" },
       { name: "host_tcp_dns", status: "running" },
       { name: "host_udp_dns", status: "running" },
+      { name: "host_udp_forward_1", status: "running" },
+      { name: "host_udp_forward_2", status: "running" },
       ...(mode === "block" ? [{ name: "hostname_refresh", status: "running" }] : []),
       { name: "process_attribution", status: "running" },
     ],
@@ -1576,8 +1579,8 @@ test("local control diagnostics expose only bounded fixed reason codes", () => {
     ...diagnostic, message: "::error::secret", path: "/private/process", token: "ghp_do_not_print",
   })), expected);
   assert.equal(localControlDiagnosticFromJournal(line({
-    ...diagnostic, status: "bounds_exceeded", unavailable_inputs: [], bounds_exceeded: ["total_fds"],
-  })), "status=bounds_exceeded; attempts=2; unavailable=none; bounds=total_fds");
+    ...diagnostic, status: "bounds_exceeded", unavailable_inputs: [], bounds_exceeded: ["filesystem_probes", "total_fds"],
+  })), "status=bounds_exceeded; attempts=2; unavailable=none; bounds=filesystem_probes,total_fds");
   assert.equal(localControlDiagnosticFromJournal(line({
     ...diagnostic, status: "unstable", unavailable_inputs: [],
   })), "status=unstable; attempts=2; unavailable=none; bounds=none");
@@ -1774,6 +1777,46 @@ test("startup TCP mismatch requires a complete, compatible tuple from the reject
     ...ownership_detail.map((_, i) => ({ ownership_detail: ownership_detail.filter((_, j) => i !== j) })),
   ]) {
     assert.equal(localControlDiagnosticFromJournal(line(valid, fields)), localControlDiagnosticFromJournal(line(undefined, fields)));
+  }
+});
+
+test("startup and resident owner evidence share one fixed vocabulary", () => {
+  const scan = {
+    status: "unavailable", attempts: 1, unavailable_inputs: ["socket_ownership"], bounds_exceeded: [],
+    ownership_detail: ["observed_ownership_incomplete", "identity_not_reviewed", "unix_socket_check_failed", "executable_unverified"],
+    unix_owner: ["container", "unreviewed_executable"],
+  };
+  const post = (value: unknown) => {
+    const line = postFailureDiagnostic({
+      resident_health: { status: "critical" },
+      critical_findings: [{ code: "local_control_inventory_unavailable" }],
+      first_failed_local_control_scan: value,
+    }, "resident");
+    return JSON.parse(line.split(": ")[1]).first_failed_local_control_scan;
+  };
+  const startup = (value: any) => localControlDiagnosticFromJournal(JSON.stringify({
+    fence_local_control: { ...value, startup_check: "initial_inventory" },
+  }));
+  assert.deepEqual(post({ ...scan, path: "fixture_private" }), scan);
+  assert.match(startup(scan), /; unix_owner=container\/unreviewed_executable$/);
+  const tcp = {
+    ...scan, ownership_detail: scan.ownership_detail.with(2, "tcp_socket_check_failed"),
+    tcp_mismatch: ["loopback", "container", "unreviewed_executable"],
+  };
+  assert.deepEqual(post(tcp).tcp_mismatch, tcp.tcp_mismatch);
+  assert.equal(post(tcp).unix_owner, undefined);
+  for (const fields of [
+    { unix_owner: ["container", "file_mismatch"] }, { unix_owner: ["container", "fixture_private"] },
+    { unix_owner: [...scan.unix_owner, "extra"] }, { ownership_detail: scan.ownership_detail.slice(1) },
+    { ownership_detail: ["fixture_private"] }, { ownership_detail: [...scan.ownership_detail, "executable_unverified"] },
+    { bounds_exceeded: ["filesystem_probes"] }, { unavailable_inputs: ["proc", "socket_ownership"] },
+  ]) {
+    const value = { ...scan, ...fields };
+    assert.doesNotMatch(startup(value), /unix_owner|fixture_private/);
+    assert.doesNotMatch(JSON.stringify(post(value)), /unix_owner|fixture_private/);
+  }
+  for (const reason of ["retry_inventory_mismatch", "hosted_listener_missing"]) {
+    assert.equal(post({ ...scan, ownership_detail: [reason] }).ownership_detail, undefined);
   }
 });
 
@@ -3295,8 +3338,11 @@ test("validates fresh resident worker and service identity evidence", () => {
     workers: [
       { name: "docker_tcp_dns", status: "running" },
       { name: "docker_udp_dns", status: "running" },
+      { name: "host_checks", status: "running" },
       { name: "host_tcp_dns", status: "running" },
       { name: "host_udp_dns", status: "running" },
+      { name: "host_udp_forward_1", status: "running" },
+      { name: "host_udp_forward_2", status: "running" },
       { name: "hostname_refresh", status: "running" },
       { name: "process_attribution", status: "running" },
     ],
@@ -3342,13 +3388,15 @@ test("validates fresh resident worker and service identity evidence", () => {
     }, now),
     /worker health/,
   );
-  assert.throws(
-    () => validateResidentHealth({
-      ...health,
-      workers: health.workers.filter((worker) => worker.name !== "process_attribution"),
-    }, now),
-    /worker set/,
-  );
+  for (const required of ["process_attribution", "host_checks", "host_udp_forward_1", "host_udp_forward_2"]) {
+    assert.throws(
+      () => validateResidentHealth({
+        ...health,
+        workers: health.workers.filter((worker) => worker.name !== required),
+      }, now),
+      /worker set/,
+    );
+  }
   assert.throws(
     () => validateResidentHealth({
       ...health,
@@ -5680,6 +5728,9 @@ test("bounds failure diagnostics and excludes arbitrary evidence", () => {
   const changedCloud = postFailureDiagnostic({ critical_findings: [{ code: "cloud_identity_changed", message: secret }] }, "resident", 100_000);
   assert.match(changedCloud, /cloud_identity_changed/);
   assert.doesNotMatch(changedCloud, /private_fixture_value/);
+  const expired = postFailureDiagnostic({ critical_findings: [{ code: "resident_verification_timeout", message: secret }] }, "resident", 100_000);
+  assert.match(expired, /resident_verification_timeout/);
+  assert.doesNotMatch(expired, /private_fixture_value/);
   const diagnostic = JSON.parse(line.slice(line.indexOf(": ") + 2));
   assert.equal(diagnostic.critical_codes.length, MAX_STRUCTURED_CRITICAL_CODES);
   assert.equal(diagnostic.critical_codes_omitted, MAX_CRITICAL_FINDINGS - MAX_STRUCTURED_CRITICAL_CODES);

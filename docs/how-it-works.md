@@ -13,8 +13,11 @@ Fence runs first in a GitHub Actions job, limits outbound network access, and ke
 ```mermaid
 flowchart LR
     start["Verify runner"] --> policy["Apply network rules"]
-    policy --> monitor["Monitor the job"]
-    monitor --> report["Report activity"]
+    policy --> dns["Handle DNS and verify firewall updates"]
+    policy --> checks["Check runner protections"]
+    dns --> health["Verify both results"]
+    checks --> health
+    health --> report["Report activity"]
 ```
 
 Fence does not turn network or privilege access back on. GitHub discards the runner after the job ends.

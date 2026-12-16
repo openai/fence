@@ -6,7 +6,7 @@ const childProcess = require("node:child_process");
 const log = require("./log.cts");
 const {
   ACTION_RUNTIME_FILES,
-  HOSTED_GUARD_FAILURES,
+  HOSTED_OWNERSHIP_DETAILS,
   LOCAL_CONTROL_SCAN_ATTEMPTS,
   MAX_REPORT_BYTES,
   activeActionMountEvidence,
@@ -209,31 +209,7 @@ const UNIX_MISMATCH_GROUPS = [
     rules: [...UNIX_SUBSET_RULES, "missing_required_owner"],
   },
 ];
-const OWNERSHIP_IDENTITY_DETAILS = new Set([
-  "snapd_pin_conflict", "snap_socket_check_failed", "unix_socket_check_failed", "tcp_socket_check_failed",
-  "executable_unverified", "cgroup_unverified",
-]);
-const HOSTED_OWNERSHIP_DETAILS = new Set([...HOSTED_GUARD_FAILURES, "hosted_listener_timeout", "hosted_listener_late"]);
-const OWNERSHIP_DETAILS = new Set([
-  "no_owner_observed", "observed_ownership_incomplete", "identity_not_reviewed", "retry_inventory_mismatch",
-  ...OWNERSHIP_IDENTITY_DETAILS, ...HOSTED_OWNERSHIP_DETAILS,
-]);
 const HOSTED_AFTER_TIMEOUT = new Set(["late_verified", "late_unconfirmed", "still_absent", "changed", "unverified"]);
-
-function tcpMismatchSuffix(value: unknown, details: string[]): string {
-  if (!Array.isArray(value) || value.length !== 3 ||
-    !["observed_ownership_incomplete", "identity_not_reviewed", "tcp_socket_check_failed", "executable_unverified"]
-      .every((detail) => details.includes(detail))) return "";
-  const [listener, owner, reason] = value;
-  if (value.every((label) => label === "unknown")) return "; tcp_mismatch=unknown/unknown/unknown";
-  if (listener !== "ssh" && listener !== "loopback" && listener !== "other") return "";
-  const valid = (reason === "manager_identity" && owner === "manager") ||
-    (reason === "unreviewed_executable" &&
-      ["ssh", "ssh_session", "cloud_agent", "container", "runner_provisioner", "service_addon", "system_service", "other"].includes(owner)) ||
-    (["not_direct", "package_unavailable", "package_unsafe", "file_mismatch"].includes(reason) &&
-      ["manager", "ssh", "system_service"].includes(owner));
-  return valid ? `; tcp_mismatch=${listener}/${owner}/${reason}` : "";
-}
 
 function localControlDiagnosticFromJournal(output: string, expectedStatus?: string): string | undefined {
   for (const line of output.split(/\r?\n/).reverse()) {
@@ -250,19 +226,9 @@ function localControlDiagnosticFromJournal(output: string, expectedStatus?: stri
       if (diagnostic.socket_probe_failure && JSON.stringify(document) === line) {
         return `${summary}; socket_probe_failure=${diagnostic.socket_probe_failure}`;
       }
-      const { startup_check, ownership_detail } = record;
-      if (
-        diagnostic.status === "unavailable" && diagnostic.unavailable_inputs.length === 1 &&
-        diagnostic.unavailable_inputs[0] === "socket_ownership" && diagnostic.bounds_exceeded.length === 0 &&
-        STARTUP_OWNERSHIP_CHECKS.has(startup_check) && Array.isArray(ownership_detail) &&
-        ownership_detail.length > 0 && ownership_detail.length <= OWNERSHIP_DETAILS.size &&
-        ownership_detail.every((reason) => OWNERSHIP_DETAILS.has(reason)) &&
-        new Set(ownership_detail).size === ownership_detail.length &&
-        (ownership_detail.includes("identity_not_reviewed") ||
-          !ownership_detail.some((reason) => OWNERSHIP_IDENTITY_DETAILS.has(reason))) &&
-        ownership_detail.includes("retry_inventory_mismatch") ===
-          (ownership_detail.includes("no_owner_observed") && diagnostic.attempts < LOCAL_CONTROL_SCAN_ATTEMPTS)
-      ) {
+      const { startup_check } = record;
+      const { ownership_detail, tcp_mismatch, unix_owner } = diagnostic;
+      if (STARTUP_OWNERSHIP_CHECKS.has(startup_check) && ownership_detail) {
         const hosted = ownership_detail.filter((reason) => HOSTED_OWNERSHIP_DETAILS.has(reason));
         const canonical = JSON.stringify(document) === line;
         if (hosted.length > 1 || (hosted.length === 1 && !canonical)) return summary;
@@ -272,7 +238,8 @@ function localControlDiagnosticFromJournal(output: string, expectedStatus?: stri
         const after = record.hosted_listener_after_timeout;
         const suffix = hosted[0] === "hosted_listener_timeout" && HOSTED_AFTER_TIMEOUT.has(after)
           ? `; hosted_listener_after_timeout=${after}`
-          : canonical ? tcpMismatchSuffix(record.tcp_mismatch, ownership_detail) : "";
+          : canonical ? (tcp_mismatch ? `; tcp_mismatch=${tcp_mismatch.join("/")}` : "") +
+            (unix_owner ? `; unix_owner=${unix_owner.join("/")}` : "") : "";
         return `${summary}; startup_check=${startup_check}; ownership_detail=${ownership_detail.join(",")}${suffix}`;
       }
       return summary;

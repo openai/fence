@@ -460,7 +460,7 @@ impl Unit<'_> {
 }
 
 // The guarded mounts and both firewall hooks must govern the live services.
-fn shares_host_view(root: &Path) -> Result<bool, ()> {
+pub(super) fn shares_host_view(root: &Path) -> Result<bool, ()> {
     Ok(
         same_object(&root.join("ns/mnt"), Path::new("/proc/self/ns/mnt"))?
             && same_object(&root.join("ns/net"), Path::new("/proc/self/ns/net"))?
@@ -473,7 +473,7 @@ fn same_object(a: &Path, b: &Path) -> Result<bool, ()> {
     Ok(key(a)? == key(b)?)
 }
 
-fn root_uids(status: &[u8]) -> bool {
+pub(super) fn root_uids(status: &[u8]) -> bool {
     let mut rows = status
         .split(|b| *b == b'\n')
         .filter_map(|line| line.strip_prefix(b"Uid:"));

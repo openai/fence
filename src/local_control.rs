@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod docker;
 mod hosted_pair;
 mod hosted_udp;
 mod manager_binding;
@@ -32,6 +33,8 @@ pub const MAX_PROCESSES: usize = 2_048;
 pub const MAX_FILE_DESCRIPTORS_PER_PROCESS: usize = 2_048;
 pub const MAX_TOTAL_FILE_DESCRIPTORS: usize = 32_768;
 pub const MAX_OWNERS_PER_SOCKET: usize = 4;
+// The runner must prove access before we know which listeners to retain.
+pub const MAX_FILESYSTEM_PROBES: usize = 128;
 pub const MAX_UNIX_LISTENERS: usize = 40;
 pub const MAX_TCP_LISTENERS: usize = 40;
 pub const MAX_CONTAINER_PROCESSES: usize = 16;
@@ -101,6 +104,7 @@ pub enum ScanStatus {
 pub enum BoundReason {
     ContainerProcesses,
     FdsPerProcess,
+    FilesystemProbes,
     Processes,
     SocketOwners,
     TcpListeners,
@@ -224,6 +228,8 @@ pub struct LocalControlSnapshot {
     #[serde(skip)]
     endpoint_pins: EndpointPins,
     #[serde(skip)]
+    docker_daemon: Option<ProcessPin>,
+    #[serde(skip)]
     snapd: SnapdOwner,
     #[serde(skip)]
     unverified_acpi: bool,
@@ -314,6 +320,8 @@ pub struct LocalControlObservation {
     #[serde(skip)]
     tcp_mismatch: Option<TcpMismatch>,
     #[serde(skip)]
+    unix_owner: Option<tcp_mismatch::Rejection>,
+    #[serde(skip)]
     hosted_guard_failure: Option<OwnershipDetail>,
 }
 
@@ -338,6 +346,12 @@ pub(crate) struct LocalControlScanDiagnostic {
     socket_probe_failure: Option<SocketProbeFailure>,
     #[serde(skip_serializing_if = "Option::is_none")]
     hosted_guard_failure: Option<OwnershipDetail>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    ownership_detail: BTreeSet<OwnershipDetail>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tcp_mismatch: Option<TcpMismatch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unix_owner: Option<tcp_mismatch::Rejection>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -395,11 +409,33 @@ impl LocalControlObservation {
     }
 
     pub(crate) fn diagnostic(&self) -> LocalControlScanDiagnostic {
+        self.scan_diagnostic(Some(MissingOwnerRetry::Never), None)
+    }
+
+    fn scan_diagnostic(
+        &self,
+        retry: Option<MissingOwnerRetry<'_>>,
+        hosted: Option<OwnershipDetail>,
+    ) -> LocalControlScanDiagnostic {
         let inputs = &self.snapshot.unavailable_inputs;
         let ownership_failed = matches!(
             self.status,
             ObservationStatus::Unavailable | ObservationStatus::Unstable
         ) && inputs.contains(&UnavailableReason::SocketOwnership);
+        let mut details = BTreeSet::new();
+        if let Some(retry) = retry
+            && self.status == ObservationStatus::Unavailable
+            && inputs == &[UnavailableReason::SocketOwnership]
+            && self.snapshot.bounds_exceeded.is_empty()
+        {
+            details = ownership_detail(&self.snapshot, retry);
+            details.extend(hosted);
+        }
+        let rejected = |kind| {
+            details.contains(&kind)
+                && details.contains(&OwnershipDetail::ExecutableUnverified)
+                && details.contains(&OwnershipDetail::ObservedOwnershipIncomplete)
+        };
         LocalControlScanDiagnostic {
             status: self.status,
             attempts: self.attempts,
@@ -409,6 +445,14 @@ impl LocalControlObservation {
                 ownership_failed && inputs.contains(&UnavailableReason::UnixReachability)
             }),
             hosted_guard_failure: self.hosted_guard_failure.filter(|_| ownership_failed),
+            tcp_mismatch: self
+                .tcp_mismatch
+                .filter(|_| rejected(OwnershipDetail::TcpSocketCheckFailed)),
+            unix_owner: self.unix_owner.filter(|_| {
+                rejected(OwnershipDetail::UnixSocketCheckFailed)
+                    || rejected(OwnershipDetail::SnapSocketCheckFailed)
+            }),
+            ownership_detail: details,
         }
     }
 
@@ -1238,6 +1282,7 @@ pub fn accepted_local_control_snapshot(
         return Err(invalid_accepted_fingerprint());
     }
     Ok(LocalControlSnapshot {
+        docker_daemon: None,
         ubuntu26: accepted.ubuntu26,
         endpoint_pins: BTreeMap::new(),
         snapd: SnapdOwner::Idle,
@@ -1503,8 +1548,10 @@ struct ExcludedUnixListener {
 struct PrivateSnapshot {
     // Checked separately against the first binding for each hosted role.
     hosted_sockets: HostedBindings,
+    publications: BTreeMap<u64, Publication>,
     // Evidence only. Excluded from the stability key and the public inventory.
     tcp_mismatch: Option<TcpMismatch>,
+    unix_owner: Option<tcp_mismatch::Rejection>,
     ubuntu26: bool,
     acpi_unreachable: bool,
     manager_unreachable: bool,
@@ -1521,6 +1568,7 @@ struct PrivateSnapshot {
 
 #[derive(Debug, Eq, PartialEq)]
 struct PrivateSnapshotStabilityKey<'a> {
+    publications: &'a BTreeMap<u64, Publication>,
     acpi_unreachable: bool,
     manager_unreachable: bool,
     bounds_exceeded: &'a BTreeSet<BoundReason>,
@@ -1535,6 +1583,7 @@ struct PrivateSnapshotStabilityKey<'a> {
 impl PrivateSnapshot {
     fn security_relevant_stability_key(&self) -> PrivateSnapshotStabilityKey<'_> {
         PrivateSnapshotStabilityKey {
+            publications: &self.publications,
             acpi_unreachable: self.acpi_unreachable,
             manager_unreachable: self.manager_unreachable,
             bounds_exceeded: &self.bounds_exceeded,
@@ -1550,7 +1599,9 @@ impl PrivateSnapshot {
     fn unavailable(reason: UnavailableReason) -> Self {
         Self {
             hosted_sockets: [None, None],
+            publications: BTreeMap::new(),
             tcp_mismatch: None,
+            unix_owner: None,
             ubuntu26: false,
             acpi_unreachable: false,
             manager_unreachable: false,
@@ -1600,6 +1651,102 @@ enum AcquisitionError {
     Unavailable,
     Malformed,
     TooLarge,
+}
+
+pub(crate) struct DockerPublications {
+    daemon: ProcessPin,
+    proxy: File,
+    group: File,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Publication {
+    socket: ParsedTcpListener,
+    holder: ProcessPin,
+    target: (IpAddr, u16),
+}
+
+impl DockerPublications {
+    // Absence leaves normal inventory checks in force. A package appearing
+    // after readiness cannot grant itself a role.
+    pub(crate) fn capture(baseline: &LocalControlSnapshot) -> Option<Self> {
+        let daemon = baseline.docker_daemon.as_ref()?;
+        let proxy = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            .open(docker::PROXY)
+            .ok()?;
+        let group = File::open(format!("/sys/fs/cgroup{}", SERVICES.common.dockerd.cgroup)).ok()?;
+        let meta = group.metadata().ok()?;
+        if !meta.is_dir() || meta.uid() != 0 || meta.mode() & 0o022 != 0 || meta.ino() == 0 {
+            return None;
+        }
+        let pin = proxy.metadata().ok()?;
+        if packaged_service_identity(Path::new(docker::PROXY)).ok()? != (pin.dev(), pin.ino())
+            || !live_package(
+                Path::new("/proc"),
+                daemon,
+                SERVICES.common.dockerd.executable,
+            )
+        {
+            return None;
+        }
+        Some(Self {
+            daemon: daemon.clone(),
+            proxy,
+            group,
+        })
+    }
+
+    fn matches_daemon(&self, processes: &[PrivateContainer]) -> bool {
+        docker::daemon_pin(processes) == Some(&self.daemon)
+    }
+
+    fn verify(
+        &self,
+        proc_root: &Path,
+        row: &ParsedTcpListener,
+        owners: &[PrivateOwner],
+        complete: bool,
+    ) -> Option<Publication> {
+        let package = self.proxy.metadata().ok()?;
+        let pin = docker::holder(
+            row,
+            owners,
+            complete,
+            self.group.metadata().ok()?.ino(),
+            (package.dev(), package.ino()),
+        )?;
+        let root = proc_root.join(pin.pid.to_string());
+        let args = read_bounded(&root.join("cmdline"), MAX_PROCESS_FILE_BYTES).ok()?;
+        let target = docker::binding(row, &args)?;
+        let status = read_bounded(&root.join("status"), MAX_PROCESS_FILE_BYTES).ok()?;
+        if !docker::child_of(&status, self.daemon.pid)
+            || !live_package(proc_root, &self.daemon, SERVICES.common.dockerd.executable)
+            || !hosted_pair::shares_host_view(&root).ok()?
+            || !live_package(proc_root, pin, docker::PROXY)
+        {
+            return None;
+        }
+        Some(Publication {
+            socket: row.clone(),
+            holder: pin.clone(),
+            target,
+        })
+    }
+}
+
+fn live_package(proc_root: &Path, pin: &ProcessPin, executable: &str) -> bool {
+    let root = proc_root.join(pin.pid.to_string());
+    let file = root.join("exe");
+    let expected = (pin.executable_device, pin.executable_inode);
+    packaged_service_identity(Path::new(executable)) == Ok(expected)
+        && fs::read_link(&file).is_ok_and(|path| path == Path::new(executable))
+        && fs::metadata(file).is_ok_and(|meta| (meta.dev(), meta.ino()) == expected)
+        && observe_cgroup(&root).unified_cgroup == SERVICES.common.dockerd.cgroup
+        && read_bounded(&root.join("stat"), MAX_PROCESS_FILE_BYTES)
+            .and_then(|stat| parse_process_start_time(&stat))
+            .is_ok_and(|start| start == pin.start_time_ticks)
 }
 
 type HostedBindings = [Option<ParsedTcpListener>; 2];
@@ -2039,6 +2186,7 @@ pub(crate) fn observe_local_control_inventory(
     tools: &TrustedExecutableSet,
     retry: MissingOwnerRetry<'_>,
     startup_check: Option<StartupCheck>,
+    docker: Option<&DockerPublications>,
 ) -> LocalControlObservation {
     let ubuntu26 = tools.uses_ubuntu26_layout();
     let hosted = tools.hosted_egress.get().filter(|guard| guard.active());
@@ -2061,6 +2209,7 @@ pub(crate) fn observe_local_control_inventory(
             current_fence,
             ubuntu26,
             hosted,
+            docker,
             |family, end| read_tcp_listeners(family, limit.map_or(end, |limit| limit.min(end))),
         )
     };
@@ -2388,30 +2537,20 @@ fn local_control_failure_diagnostic(
     if observed.status == ObservationStatus::Stable {
         return None;
     }
-    let mut diagnostic = serde_json::json!(observed.diagnostic());
-    let snapshot = &observed.snapshot;
-    if let Some(check) = startup_check
-        && observed.status == ObservationStatus::Unavailable
-        && snapshot.unavailable_inputs == [UnavailableReason::SocketOwnership]
-        && snapshot.bounds_exceeded.is_empty()
-    {
-        // The last attempt returns without evaluating the retry inventory.
-        let evaluated_retry = if observed.attempts < STABILITY_ATTEMPTS {
+    // The last attempt returns without evaluating the retry inventory.
+    let evaluated = startup_check.map(|_| {
+        if observed.attempts < STABILITY_ATTEMPTS {
             retry
         } else {
             MissingOwnerRetry::Never
-        };
-        diagnostic["startup_check"] = serde_json::json!(check);
-        let mut details = ownership_detail(snapshot, evaluated_retry);
-        details.extend(hosted_failure);
-        diagnostic["ownership_detail"] = serde_json::json!(details);
-        if let Some(mismatch) = observed.tcp_mismatch
-            && details.contains(&OwnershipDetail::TcpSocketCheckFailed)
-            && details.contains(&OwnershipDetail::ExecutableUnverified)
-            && details.contains(&OwnershipDetail::ObservedOwnershipIncomplete)
-        {
-            diagnostic["tcp_mismatch"] = serde_json::json!(mismatch);
         }
+    });
+    let scan = observed.scan_diagnostic(evaluated, hosted_failure);
+    let mut diagnostic = serde_json::json!(scan);
+    if let Some(check) = startup_check
+        && !scan.ownership_detail.is_empty()
+    {
+        diagnostic["startup_check"] = serde_json::json!(check);
     }
     Some(serde_json::json!({ "fence_local_control": diagnostic }))
 }
@@ -2606,6 +2745,11 @@ where
                 limits: LocalControlLimits::reviewed(),
                 snapshot,
                 tcp_mismatch,
+                unix_owner: if first.unix_owner == last.unix_owner {
+                    first.unix_owner
+                } else {
+                    Some(tcp_mismatch::UNKNOWN)
+                },
                 socket_probe_failure: socket_access.first_probe_failure(),
                 hosted_guard_failure: None,
             };
@@ -2619,6 +2763,7 @@ where
         limits: LocalControlLimits::reviewed(),
         snapshot: public_snapshot(last),
         tcp_mismatch: None,
+        unix_owner: None,
         socket_probe_failure: socket_access.first_probe_failure(),
         hosted_guard_failure: None,
     }
@@ -2630,6 +2775,7 @@ fn collect_private_snapshot(
     current_fence: &dyn CurrentFenceOwner,
     ubuntu26: bool,
     hosted: Option<&HostedEgress>,
+    docker: Option<&DockerPublications>,
     tcp_listeners: impl Fn(
         InternetAddressFamily,
         Instant,
@@ -2892,6 +3038,8 @@ fn collect_private_snapshot(
     let mut tcp_listeners = Vec::new();
     let mut tcp_mismatch = None;
     let mut hosted_sockets = [None, None];
+    let mut publications = BTreeMap::new();
+    let docker = docker.filter(|guard| guard.matches_daemon(&scan.root_container_processes));
     for row in all_tcp {
         let (owners, owners_truncated) = bounded_owners(&scan.owners, row.inode, &mut bounds);
         let has_root_owner = owners.iter().any(|owner| owner.key.uid == 0);
@@ -2928,6 +3076,13 @@ fn collect_private_snapshot(
             }
             continue;
         }
+        if let Some(guard) = docker
+            && let Some(publication) =
+                guard.verify(proc_root, &row, &owners, owner_enumeration_complete)
+        {
+            publications.insert(row.inode, publication);
+            continue;
+        }
         if let Some(&rejection) = scan.rejected_executables.get(&row.inode) {
             TcpMismatch::record(&mut tcp_mismatch, &row, rejection);
         }
@@ -2962,13 +3117,23 @@ fn collect_private_snapshot(
         bounds.insert(BoundReason::UnixListeners);
         unix_listeners.truncate(MAX_UNIX_LISTENERS);
     }
-    if tcp_listeners.len() + hosted_sockets.iter().flatten().count() > MAX_TCP_LISTENERS {
+    if tcp_listeners.len() + hosted_sockets.iter().flatten().count() + publications.len()
+        > MAX_TCP_LISTENERS
+    {
         bounds.insert(BoundReason::TcpListeners);
         tcp_listeners.truncate(MAX_TCP_LISTENERS);
     }
 
+    // Capture only the retained rows. Never attribute an inaccessible socket's
+    // failed executable check to a different, reachable listener.
+    let unix_owner = unix_listeners
+        .iter()
+        .filter_map(|row| scan.rejected_executables.get(&row.socket_inode).copied())
+        .reduce(|a, b| if a == b { a } else { tcp_mismatch::UNKNOWN });
     PrivateSnapshot {
         hosted_sockets,
+        publications,
+        unix_owner,
         tcp_mismatch,
         ubuntu26,
         acpi_unreachable,
@@ -3005,8 +3170,8 @@ fn excluded_unix_listener(
 }
 
 fn reserve_filesystem_probe(candidates: &mut usize, bounds: &mut BTreeSet<BoundReason>) -> bool {
-    if *candidates == MAX_UNIX_LISTENERS {
-        bounds.insert(BoundReason::UnixListeners);
+    if *candidates >= MAX_FILESYSTEM_PROBES {
+        bounds.insert(BoundReason::FilesystemProbes);
         false
     } else {
         *candidates += 1;
@@ -4941,6 +5106,7 @@ fn public_snapshot(private: PrivateSnapshot) -> LocalControlSnapshot {
     };
     let mut snapshot = LocalControlSnapshot {
         endpoint_pins,
+        docker_daemon: docker::daemon_pin(&private.root_container_processes).cloned(),
         snapd,
         unverified_acpi,
         verified_manager_count: None,
@@ -5602,7 +5768,9 @@ mod tests {
             socket_probe_failure: None,
             hosted_guard_failure: None,
             tcp_mismatch: None,
+            unix_owner: None,
             snapshot: LocalControlSnapshot {
+                docker_daemon: None,
                 ubuntu26: false,
                 endpoint_pins: BTreeMap::new(),
                 snapd: SnapdOwner::Idle,
@@ -5670,7 +5838,9 @@ mod tests {
     fn empty_private() -> PrivateSnapshot {
         PrivateSnapshot {
             hosted_sockets: [None, None],
+            publications: BTreeMap::new(),
             tcp_mismatch: None,
+            unix_owner: None,
             ubuntu26: false,
             acpi_unreachable: false,
             manager_unreachable: false,
@@ -5714,7 +5884,7 @@ mod tests {
         }
     }
 
-    fn hosted_proxy() -> ParsedTcpListener {
+    pub(super) fn hosted_proxy() -> ParsedTcpListener {
         ParsedTcpListener {
             address: Ipv4Addr::LOCALHOST.into(),
             cookie: 31,
@@ -6591,6 +6761,7 @@ mod tests {
                 &sockets,
                 &NoCurrentFenceOwner,
                 false,
+                None,
                 None,
                 |_, _| Ok(Vec::new()),
             );
@@ -8187,6 +8358,97 @@ mod tests {
     }
 
     #[test]
+    fn publication_evidence_must_match_twice_without_changing_the_baseline() {
+        let original = owned_listeners();
+        let baseline = public_snapshot(original.clone());
+        let mut running = original.clone();
+        let socket = hosted_proxy();
+        running.publications.insert(
+            socket.inode,
+            Publication {
+                socket: socket.clone(),
+                holder: private_owner(0, false, &[15])
+                    .process_pins
+                    .pop_first()
+                    .unwrap(),
+                target: ("10.0.0.2".parse().unwrap(), 80),
+            },
+        );
+        let healthy = observe_samples([running.clone(), running.clone()]);
+        verify_local_control_observation(&baseline, &healthy).unwrap();
+        assert_eq!(
+            serde_json::to_value(&healthy.snapshot).unwrap(),
+            serde_json::to_value(&baseline).unwrap()
+        );
+        let mut changed = running.clone();
+        changed
+            .publications
+            .get_mut(&socket.inode)
+            .unwrap()
+            .socket
+            .cookie += 1;
+        let unstable = observe_samples(
+            (0..STABILITY_ATTEMPTS).flat_map(|_| [running.clone(), changed.clone()]),
+        );
+        assert_eq!(unstable.status, ObservationStatus::Unstable);
+        let mut drift = running;
+        drift.tcp_listeners.clear();
+        let observed = observe_samples([drift.clone(), drift]);
+        assert!(verify_local_control_observation(&baseline, &observed).is_err());
+        let stopped = observe_samples([original.clone(), original]);
+        verify_local_control_observation(&baseline, &stopped).unwrap();
+    }
+
+    #[test]
+    fn failed_unix_owner_is_diagnostic_only_at_startup_and_in_the_resident() {
+        let mut rejected = owned_listeners();
+        rejected.unix_listeners[0].owners[0]
+            .key
+            .canonical_executable = UNREVIEWED_EXECUTABLE_PATH.into();
+        rejected.unix_listeners[0].ownership_complete = false;
+        rejected.unix_owner = Some((
+            tcp_mismatch::Role::Container,
+            ExecutableFailure::UnreviewedExecutable,
+        ));
+        for conflict in [false, true] {
+            let mut next = rejected.clone();
+            if conflict {
+                next.unix_owner = None;
+            }
+            let observed = observe_samples([rejected.clone(), next]);
+            assert_eq!(observed.attempts, 1);
+            let mut first = None;
+            assert!(
+                observed
+                    .verify_resident_baseline(&mut public_snapshot(owned_listeners()), &mut first)
+                    .is_err()
+            );
+            let resident = serde_json::json!(first);
+            let journal = local_control_failure_diagnostic(
+                &observed,
+                MissingOwnerRetry::Never,
+                Some(StartupCheck::InitialInventory),
+                None,
+            )
+            .unwrap();
+            let startup = &journal["fence_local_control"];
+            assert_eq!(startup["ownership_detail"], resident["ownership_detail"]);
+            assert_eq!(startup["unix_owner"], resident["unix_owner"]);
+            assert_eq!(
+                resident["unix_owner"],
+                if conflict {
+                    serde_json::json!(["unknown", "unknown"])
+                } else {
+                    serde_json::json!(["container", "unreviewed_executable"])
+                }
+            );
+            assert!(resident.get("startup_check").is_none());
+            assert!(resident.get("tcp_mismatch").is_none());
+            assert!(!resident.to_string().contains("private-"));
+        }
+    }
+
+    #[test]
     fn resident_keeps_only_the_first_failed_scan() {
         let baseline = &mut public_snapshot(owned_listeners());
         let mut transient = owned_listeners();
@@ -8208,7 +8470,8 @@ mod tests {
                 &drift,
                 "local_control_inventory_unavailable",
                 serde_json::json!({"status": "unavailable", "attempts": 1,
-                    "unavailable_inputs": ["socket_ownership"], "bounds_exceeded": []}),
+                    "unavailable_inputs": ["socket_ownership"], "bounds_exceeded": [],
+                    "ownership_detail": ["no_owner_observed"]}),
             ),
             (
                 &drift,
@@ -8735,6 +8998,7 @@ mod tests {
             &NoCurrentFenceOwner,
             false,
             None,
+            None,
             |_, _| Ok(Vec::new()),
         );
         assert_eq!(private.unix_listeners.len(), 1);
@@ -8847,6 +9111,7 @@ mod tests {
             &NoCurrentFenceOwner,
             true,
             None,
+            None,
             |family, _| {
                 Ok(if family == InternetAddressFamily::Ipv4 {
                     vec![ParsedTcpListener {
@@ -8926,12 +9191,63 @@ mod tests {
     fn filesystem_reachability_probes_have_a_fixed_fail_closed_bound() {
         let mut probes = 0_usize;
         let mut bounds = BTreeSet::new();
-        for _ in 0..MAX_UNIX_LISTENERS {
+        for _ in 0..MAX_FILESYSTEM_PROBES {
             assert!(reserve_filesystem_probe(&mut probes, &mut bounds));
         }
+        assert!(bounds.is_empty());
         assert!(!reserve_filesystem_probe(&mut probes, &mut bounds));
-        assert_eq!(probes, MAX_UNIX_LISTENERS);
-        assert_eq!(bounds, BTreeSet::from([BoundReason::UnixListeners]));
+        assert_eq!(probes, MAX_FILESYSTEM_PROBES);
+        assert_eq!(bounds, BTreeSet::from([BoundReason::FilesystemProbes]));
+    }
+
+    #[test]
+    fn only_retained_listeners_use_the_unix_inventory_limit() {
+        let root = TestRoot::new();
+        let mut table = String::from("Num RefCount Protocol Flags Type St Inode Path\n");
+        let mut access = TestSocketAccess::default();
+        let paths: Vec<_> = (1..=MAX_UNIX_LISTENERS + 1)
+            .map(|inode| {
+                let path = format!("/run/example-{inode}.sock");
+                table.push_str(&format!("0: 2 0 00010000 0001 01 {inode} {path}\n"));
+                path.into_bytes()
+            })
+            .collect();
+        fs::write(root.0.join("net/unix"), table).unwrap();
+        let sample = |access: &TestSocketAccess| {
+            collect_private_snapshot(
+                &root.0,
+                access,
+                &NoCurrentFenceOwner,
+                false,
+                None,
+                None,
+                |_, _| Ok(Vec::new()),
+            )
+        };
+        access.states = paths
+            .iter()
+            .cloned()
+            .map(|path| (path, FilesystemSocketAccess::Unreachable { owner_uid: 0 }))
+            .collect();
+        let hidden = sample(&access);
+        assert!(hidden.bounds_exceeded.is_empty());
+        assert!(hidden.unix_listeners.is_empty());
+        assert_eq!(hidden.excluded_unix_listeners.len(), paths.len());
+        // An accessible listener in the last batch still needs a verified owner.
+        let reachable = FilesystemSocketAccess::Reachable { owner_uid: 0 };
+        access
+            .states
+            .insert(paths.last().unwrap().clone(), reachable);
+        let retained = public_snapshot(sample(&access));
+        assert_eq!(retained.unix_listeners.len(), 1);
+        assert_eq!(retained.scan_status, ScanStatus::Unavailable);
+        for state in access.states.values_mut() {
+            *state = reachable;
+        }
+        assert_eq!(
+            sample(&access).bounds_exceeded,
+            BTreeSet::from([BoundReason::UnixListeners])
+        );
     }
 
     #[test]
@@ -8973,6 +9289,7 @@ mod tests {
                     &access,
                     &NoCurrentFenceOwner,
                     false,
+                    None,
                     None,
                     |_, _| Ok(Vec::new()),
                 )
