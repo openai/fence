@@ -279,6 +279,10 @@ jobs:
         if: matrix.scenario.snapd == 'idle'
         run: script/test-snapd-activation prepare-cycle
 
+      - name: prepare a separate Unix service before inventory
+        if: matrix.scenario.pressure || matrix.scenario.name == 'wildcard-docker'
+        run: script/test-unix-isolation prepare
+
       - name: observe hosted runner fingerprint candidate
         run: script/observe-hosted-runner
 
@@ -357,6 +361,10 @@ jobs:
       - name: verify Docker Compose after CPU pressure
         if: matrix.scenario.pressure
         run: script/test-compose "${{ matrix.scenario.mode }}" "${{ matrix.scenario.invocation_id }}"
+
+      - name: verify access through both names for the separate service
+        if: matrix.scenario.pressure || matrix.scenario.name == 'wildcard-docker'
+        run: script/test-unix-isolation "${{ matrix.scenario.mode }}" "${{ matrix.scenario.invocation_id }}"
 
       - name: verify snapd ownership across resident checks
         if: matrix.scenario.snapd

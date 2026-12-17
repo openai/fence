@@ -1530,9 +1530,12 @@ function validatedActionRuntimeSnapshot(
   return { manifest, files: after };
 }
 
-function validateHostedEgressState(report: any, active: string | undefined): void {
+function validateIsolationState(report: any, active: string | undefined, additional: string | undefined): void {
   if (typeof report.hosted_egress_active !== "boolean" || active !== String(report.hosted_egress_active)) {
     fail("Fence hosted egress activity changed after setup");
+  }
+  if (typeof report.additional_unix_sockets !== "boolean" || additional !== String(report.additional_unix_sockets)) {
+    fail("Fence additional socket evidence changed after setup");
   }
 }
 
@@ -1708,6 +1711,7 @@ function validateReport(report: any, failOnCritical = true): any {
   }
   validateGithubArtifactCompatibilityEvidence(report, "report");
   validateHostedEgressEvidence(report);
+  if (typeof report.additional_unix_sockets !== "boolean") fail("Fence additional socket evidence is missing or invalid");
   if (report.mode === "audit" && report.allow_github_artifacts) {
     fail("Fence report cannot enable GitHub artifact compatibility in audit mode");
   }
@@ -1825,6 +1829,8 @@ function validateReady(ready: any, report: any, phase: "setup" | "post" = "setup
     typeof ready.allow_github_artifacts === "boolean" &&
     ready.allow_github_artifacts === report.allow_github_artifacts &&
     ready.hosted_egress_active === report.hosted_egress_active &&
+    typeof ready.additional_unix_sockets === "boolean" &&
+    ready.additional_unix_sockets === report.additional_unix_sockets &&
     ready.policy_hash_schema_version === report.policy_hash_schema_version &&
     ready.policy_hash === report.policy_hash &&
     ready.base_ruleset_hash === report.base_ruleset_hash &&
@@ -3328,7 +3334,7 @@ module.exports = {
   summaryLines,
   validateBundle,
   validatedActionRuntimeSnapshot,
-  validateHostedEgressState,
+  validateIsolationState,
   validateInlineConfig,
   validateLauncherIntegrity,
   validateLauncherParent,

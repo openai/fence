@@ -30,6 +30,8 @@ Audit mode helps you find the destinations a job needs. It doesn't block traffic
 
 If a job needs Docker, use `container_policy: unsafe_preserve`. If it needs GitHub artifacts, Pages, or caches, use `allow_github_artifacts: true`. Both options make it easier for a job to send data or bypass isolation, so turn them on only when needed.
 
+If Fence can verify a separate [Unix service](v0.md#additional-unix-services) at startup, block mode restricts its socket even when Docker is preserved. Audit warns and keeps the original access. Both modes continue checking for changes.
+
 ## Network Reports
 
 Fence reports network activity in two places:

@@ -2,6 +2,8 @@
 pub(crate) mod ubuntu;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod ubuntu26;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod unix_exposure;
 
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
@@ -14,7 +16,7 @@ pub(crate) const ACPI_PATH: &str = "/run/acpid.socket";
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, bound(deserialize = "'de: 'static"))]
 #[cfg_attr(
-    not(target_os = "linux"),
+    not(any(target_os = "linux", test)),
     expect(dead_code, reason = "Only the Linux agent checks live service owners")
 )]
 pub(crate) struct ServiceFingerprints {
@@ -30,7 +32,7 @@ pub(crate) struct ServiceFingerprints {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, bound(deserialize = "'de: 'static"))]
 #[cfg_attr(
-    not(target_os = "linux"),
+    not(any(target_os = "linux", test)),
     expect(dead_code, reason = "Only the Linux agent checks live service owners")
 )]
 pub(crate) struct CommonServices {

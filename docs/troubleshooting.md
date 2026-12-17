@@ -57,6 +57,8 @@ If the native service already started, check `service_diagnostic` in the integra
 
 `local_control_inventory_unavailable` means Fence could not fully inspect local services and their socket owners. Fence retries read failures within a fixed limit. At startup, it can also retry if the only missing detail is who owns a known socket. It won't accept an unexpected owner or start with incomplete checks, even in audit mode. The setup error can include the scan status, attempt count, and fixed reason codes, without process names or paths. An allowlist change will not fix this error.
 
+An audit warning about additional Unix sockets means the agent verified a [separate local service](v0.md#additional-unix-services) and preserved runner access. Block mode restricts that access. If Fence cannot verify the owner, match the backing file or prove the expected permissions, setup still fails.
+
 If both `unix_reachability` and `socket_ownership` are unavailable, Fence couldn't verify runner access. That alone doesn't prove a timeout or an unexpected owner. Look for `socket_probe_failure` in the setup error or under `first_failed_local_control_scan` in the post hook.
 
 - `probe_timeout` means the snapshot's two-second access budget ran out. `scan_deadline` means the observation's shared five-second cutoff applied first.

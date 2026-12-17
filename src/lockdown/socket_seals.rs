@@ -34,9 +34,8 @@ struct UnlinkedManager {
     restricted: bool,
 }
 
-#[derive(Debug)]
 struct Seal {
-    path: &'static str,
+    path: String,
     service_uid: u32,
     original: File,
     parent: File,
@@ -99,6 +98,23 @@ impl SocketSeals {
     ) -> Result<Self, LockdownError> {
         let mut seals = Self::default();
         let report = Stage::Original.report(tools, false);
+        for (path, file) in tools.additional.iter().flat_map(|guard| guard.files()) {
+            verify_host_namespace().inspect_err(report)?;
+            let seal = Seal::capture(path, 0).inspect_err(report)?;
+            require(
+                same_file(&seal.original, file).inspect_err(report)?,
+                VisibleFile,
+            )
+            .inspect_err(report)?;
+            require(
+                mount_id(file).inspect_err(report)? == seal.original_mount
+                    && mount_id(&pin("/run").inspect_err(report)?).inspect_err(report)?
+                        == seal.original_mount,
+                Mount,
+            )
+            .inspect_err(report)?;
+            seals.sockets.push(seal);
+        }
         let present = acpi_present().inspect_err(report)?;
         require(acpi_matches_inventory(present, listeners), Layout).inspect_err(report)?;
         if present {
@@ -177,7 +193,11 @@ impl SocketSeals {
             }
         }
         self.restrict_captured(tools)?;
-        self.verify(tools)
+        self.verify(tools)?;
+        if let Some(guard) = &tools.additional {
+            require(guard.mark_restricted(), Layout).inspect_err(report)?;
+        }
+        Ok(())
     }
 
     fn restrict_captured(&mut self, tools: &TrustedExecutableSet) -> Result<(), LockdownError> {
@@ -209,8 +229,14 @@ impl SocketSeals {
             let report = Stage::Sealed.report(tools, seal.path == MANAGER_PATH);
             require(seal.chmod_attempted, Mode).inspect_err(report)?;
             seal.verify_owned(SEALED).inspect_err(report)?;
-            if seal.path == ACPI_PATH {
-                runner_path_writable(tools, Path::new(seal.path).as_os_str(), ACCESS_TIMEOUT)
+            if seal.path == ACPI_PATH
+                || tools
+                    .additional
+                    .iter()
+                    .flat_map(|guard| guard.files())
+                    .any(|(path, _)| path == seal.path)
+            {
+                runner_path_writable(tools, Path::new(&seal.path).as_os_str(), ACCESS_TIMEOUT)
                     .and_then(|writable| check(!writable))
                     .inspect_err(|_| report(&RunnerAccess))?;
                 seal.verify_owned(SEALED).inspect_err(report)?;
@@ -253,7 +279,11 @@ impl SocketSeals {
         require(manager == tools.manager_files.get().is_some(), Layout)
             .inspect_err(stage.report(tools, true))?;
         let report = stage.report(tools, false);
-        check(self.sockets.iter().map(|seal| seal.path).eq(expected_paths(
+        let mut paths = self.sockets.iter().map(|seal| seal.path.as_str());
+        for (path, _) in tools.additional.iter().flat_map(|guard| guard.files()) {
+            require(paths.next() == Some(path), Layout).inspect_err(report)?;
+        }
+        check(paths.eq(expected_paths(
             require_ubuntu26,
             acpi_present().inspect_err(report)?,
             manager,
@@ -365,6 +395,12 @@ impl UnlinkedManager {
     }
 }
 
+impl std::fmt::Debug for Seal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Seal")
+    }
+}
+
 impl Seal {
     fn capture_extras(
         &self,
@@ -394,7 +430,7 @@ impl Seal {
             .collect()
     }
 
-    fn capture(path: &'static str, service_uid: u32) -> Result<Self, SealFailure> {
+    fn capture(path: &str, service_uid: u32) -> Result<Self, SealFailure> {
         safe_parents(path, service_uid)?;
         let parent = pin(Path::new(path).parent().ok_or(VisibleFile)?)?;
         let original = pin(path)?;
@@ -412,7 +448,7 @@ impl Seal {
         let original_mount = mount_id(&original)?;
         require(mount_id(&parent)? == original_mount, Mount)?;
         let seal = Self {
-            path,
+            path: path.to_owned(),
             service_uid,
             identity: identity(&meta),
             original,
@@ -431,9 +467,9 @@ impl Seal {
     }
 
     fn visible(&self, expected_mode: u32) -> Result<(File, u64), SealFailure> {
-        safe_parents(self.path, self.service_uid)?;
-        let parent = pin(Path::new(self.path).parent().ok_or(VisibleFile)?)?;
-        let current = pin(self.path)?;
+        safe_parents(&self.path, self.service_uid)?;
+        let parent = pin(Path::new(&self.path).parent().ok_or(VisibleFile)?)?;
+        let current = pin(&self.path)?;
         let host = pin(format!("/proc/1/root{}", self.path))?;
         let id = mount_id(&current)?;
         require(same_file(&self.parent, &parent)?, VisibleFile)?;
@@ -467,7 +503,7 @@ impl Seal {
         // A killed or timed-out mount helper may already have completed the bind.
         let (current, id) = self.visible(ORIGINAL).inspect_err(report)?;
         if id != self.original_mount
-            && mounted_here(self.path, id, self.original_mount).inspect_err(report)?
+            && mounted_here(&self.path, id, self.original_mount).inspect_err(report)?
         {
             self.owned_mount = Some((id, Some(current)));
         }
@@ -485,7 +521,7 @@ impl Seal {
                 && held
                     .as_ref()
                     .is_some_and(|file| mount_id(file).ok() == Some(*id))
-                && mounted_here(self.path, *id, self.original_mount)?,
+                && mounted_here(&self.path, *id, self.original_mount)?,
             Mount,
         )
     }
@@ -501,14 +537,14 @@ impl Seal {
         let (current, visible) = self.visible(current_mode)?;
         if visible != self.original_mount {
             let (owned_id, held) = self.owned_mount.as_mut().ok_or_else(failed)?;
-            check(*owned_id == visible && mounted_here(self.path, visible, self.original_mount)?)?;
+            check(*owned_id == visible && mounted_here(&self.path, visible, self.original_mount)?)?;
             // An open FD on this mount would make normal unmount return EBUSY.
             drop(current);
             held.take();
             let result = fixed_command(
                 tools,
                 TrustedExecutable::Umount,
-                &["--no-canonicalize", "--internal-only", "--", self.path],
+                &["--no-canonicalize", "--internal-only", "--", &self.path],
             );
             let (after, id) = self.visible(current_mode)?;
             if id == visible {
@@ -708,6 +744,97 @@ mod tests {
             captured.sort_unstable();
             assert_eq!(captured, required);
         }
+    }
+
+    #[test]
+    #[ignore = "requires root on a disposable GitHub-hosted Ubuntu runner"]
+    fn additional_socket_denies_runner_connections_through_a_second_name() {
+        use std::os::unix::net::UnixListener;
+        use std::time::Instant;
+
+        // Only connect to this fixture. Never send requests to an observed service.
+        const DIR: &str = "/run/fence-extra-socket-fixture";
+        const PATH: &str = "/run/fence-extra-socket-fixture/listener";
+        const ALIAS: &str = "/run/fence-extra-socket-fixture/alias";
+        const PROBE: &str = r#"
+import errno, os, pwd, socket, sys
+if os.geteuid() == 0 or pwd.getpwuid(os.geteuid()).pw_name != 'runner':
+    sys.exit(2)
+for path in sys.argv[2:]:
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(1)
+        if client.connect_ex(path) != (errno.EACCES if sys.argv[1] == 'deny' else 0):
+            sys.exit(2)
+"#;
+        let mut tools = TrustedExecutableSet::capture_reviewed_hosted().unwrap();
+        tools.pin_hosted_acl_verifier().unwrap();
+        assert!(tools.contains(TrustedExecutable::Getfacl));
+        verify_host_namespace().unwrap();
+        fs::create_dir(DIR).unwrap();
+        fs::set_permissions(DIR, Permissions::from_mode(0o755)).unwrap();
+        let _listener = UnixListener::bind(PATH).unwrap();
+        mode(&pin(PATH).unwrap(), ORIGINAL).unwrap();
+        File::create_new(ALIAS).unwrap();
+        let mount = fixed_command(
+            &tools,
+            TrustedExecutable::Mount,
+            &["--bind", "--", PATH, ALIAS],
+        )
+        .unwrap();
+        assert!(mount.status.success() && mount.stderr.is_empty());
+
+        let original = pin(PATH).unwrap();
+        let connect = |verdict| {
+            for path in [PATH, ALIAS] {
+                assert!(same_file(&original, &pin(path).unwrap()).unwrap());
+                assert_eq!(
+                    runner_path_writable(&tools, Path::new(path).as_os_str(), ACCESS_TIMEOUT)
+                        .unwrap(),
+                    verdict == "allow"
+                );
+            }
+            let mut command = tools.command(TrustedExecutable::Sudo).unwrap();
+            command.args([
+                "--non-interactive",
+                "--user",
+                "runner",
+                "--",
+                "/usr/bin/python3",
+                "-I",
+                "-S",
+                "-c",
+                PROBE,
+                verdict,
+                PATH,
+                ALIAS,
+            ]);
+            assert!(
+                crate::lockdown::quiet_test::run(command, Instant::now() + ACCESS_TIMEOUT).unwrap()
+            );
+        };
+        let mut seals = SocketSeals {
+            sockets: vec![Seal::capture(PATH, 0).unwrap()],
+            manager_extras: vec![],
+        };
+        seals.verify_files(&tools, Stage::Original).unwrap();
+        connect("allow");
+        seals.restrict_captured(&tools).unwrap();
+        seals.sockets[0].verify_owned(SEALED).unwrap();
+        seals.verify_files(&tools, Stage::Sealed).unwrap();
+        connect("deny");
+
+        // A permission change through the alias must invalidate the original proof.
+        mode(&pin(ALIAS).unwrap(), 0o640).unwrap();
+        assert_eq!(seals.sockets[0].verify_owned(SEALED), Err(Mode));
+        assert!(seals.sockets[0].rollback(&tools).is_err());
+        mode(&original, SEALED).unwrap();
+        assert!(seals.rollback(&tools).unwrap());
+        connect("allow");
+        let unmount = fixed_command(&tools, TrustedExecutable::Umount, &["--", ALIAS]).unwrap();
+        assert!(unmount.status.success() && unmount.stderr.is_empty());
+        fs::remove_file(ALIAS).unwrap();
+        fs::remove_file(PATH).unwrap();
+        fs::remove_dir(DIR).unwrap();
     }
 
     #[test]

@@ -1640,7 +1640,7 @@ HOSTED_PROXY = "/system.slice/egress-outbound-proxy.service"
 HOSTED_RESOLVER = "/system.slice/egress-dns-resolver.service"
 
 
-def can_defer_hosted_ownership(observation):
+def can_defer_hosted_ownership(observation, *, additional=False, protected=()):
     """Check a validated observation for a native-only ownership decision.
 
     The public snapshot cannot prove the socket creator, cookie, executable
@@ -1673,7 +1673,39 @@ def can_defer_hosted_ownership(observation):
                 or owner["unified_cgroup"] != expected or expected in groups):
             return False
         groups.add(expected)
-    return bool(groups) and _observed_owners_complete({**snapshot, "tcp_listeners": ordinary})
+    # Only the native agent has full names, owner pins, kernel cookies and
+    # the backing file. Preflight can defer a decision, never authorize one.
+    unix = []
+    pending = set()
+    rows = snapshot["unix_listeners"]
+    protected_units = {HOSTED_PROXY, HOSTED_RESOLVER}
+    protected_services = [*COMMON_SERVICES.values(), *(s for s in SERVICE_RULES.values() if "cgroup" in s)]
+    protected_units.update(s["cgroup"] for s in protected_services)
+    protected_programs = {os.path.basename(s["executable"]) for s in protected_services}
+    for row in rows:
+        if row["ownership_complete"]:
+            unix.append(row)
+            continue
+        name = row["name_sha256"]
+        if (not additional or name in protected or name in SOCKET_DAEMONS
+                or name == _unix_name(UBUNTU26_MANAGER_PATH)[1]
+                or len(pending) >= 4 or sum(r["name_sha256"] == name for r in rows) != 1
+                or row["instances"] != 1 or row["socket_type"] != "stream"
+                or row["name_kind"] != "filesystem" or not row["runner_reachable"]
+                or len(row["owners"]) != 1):
+            return False
+        owner = row["owners"][0]
+        group = owner["unified_cgroup"]
+        if (owner["uid"] != 0 or owner["processes"] != 1
+                or owner["canonical_executable"] != UNREVIEWED_EXECUTABLE_PATH
+                or not reviewed_cgroup(group) or not group.startswith("/system.slice/")
+                or group.startswith("/system.slice/fence-") or group in protected_units
+                or owner["executable_basename"] in protected_programs):
+            return False
+        pending.add(name)
+    return bool(groups or pending) and _observed_owners_complete({
+        **snapshot, "tcp_listeners": ordinary, "unix_listeners": unix,
+    })
 
 
 def _tcp_owner_hint(listener):

@@ -1193,6 +1193,7 @@ expected_action_steps = {
         "prepare regular host resolver and noexec launcher state",
         "activate and verify packaged snapd before startup",
         "prepare idle snapd and a one-shot stop for the resident test",
+        "prepare a separate Unix service before inventory",
         "observe hosted runner fingerprint candidate",
         "verify snapd owners in the saved observation",
         "classify bundled Action host compatibility",
@@ -1205,6 +1206,7 @@ expected_action_steps = {
         "verify Action lifecycle",
         "verify two resident checks under CPU pressure",
         "verify Docker Compose after CPU pressure",
+        "verify access through both names for the separate service",
         "verify snapd ownership across resident checks",
     ],
     "zero-input": [
@@ -1375,6 +1377,16 @@ for job_name, job in action_job_blocks.items():
         f"Action acceptance {job_name} activation guard must fail closed",
     )
 
+for name, command in (
+    ("prepare a separate Unix service before inventory", "script/test-unix-isolation prepare"),
+    ("verify access through both names for the separate service",
+     'script/test-unix-isolation "${{ matrix.scenario.mode }}" "${{ matrix.scenario.invocation_id }}"'),
+):
+    require_step_contract(
+        action_job_blocks["action"], name, ["if", "run"],
+        {"if": "matrix.scenario.pressure || matrix.scenario.name == 'wildcard-docker'", "run": command},
+        "Action acceptance additional socket verification",
+    )
 require_step_contract(
     action_job_blocks["action"], "start bounded CPU pressure before activation", ["id", "if", "run"],
     {"id": "pressure", "if": "matrix.scenario.pressure", "run": "script/test-socket-pressure start"},

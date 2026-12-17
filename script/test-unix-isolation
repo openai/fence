@@ -1,0 +1,92 @@
+#!/usr/bin/python3 -I
+"""Exercise a disposable local service through two names. Never probe a host service."""
+
+import errno
+import json
+import os
+import platform
+import pwd
+import socket
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+DIRECTORY = Path("/run/example-isolation-fixture")
+PRIMARY = DIRECTORY / "listener"
+ALIAS = DIRECTORY / "alias"
+
+# A real, independent system service. It never reads data, forwards traffic
+# or accepts commands. Runtime is bounded even if the test is interrupted.
+SERVICE = """
+import os, socket, sys
+os.umask(0o111)
+with socket.socket(socket.AF_UNIX) as listener:
+    listener.bind(sys.argv[1])
+    listener.listen()
+    while True:
+        connection, _ = listener.accept()
+        connection.close()
+"""
+
+
+def require(condition):
+    if not condition:
+        raise SystemExit("Additional socket fixture did not meet its expected state")
+
+
+def root(*args):
+    subprocess.run(["/usr/bin/sudo", "-n", "--", *args], check=True, timeout=15,
+                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def prepare():
+    root("/usr/bin/mkdir", "-m", "0755", "--", DIRECTORY)
+    root("/usr/bin/systemd-run", "--quiet", "--unit=example-isolation-fixture",
+         "--property=RuntimeMaxSec=900", "--property=Type=exec",
+         "--", "/usr/bin/python3", "-I", "-S", "-c", SERVICE, PRIMARY)
+    deadline = time.monotonic() + 10
+    while not PRIMARY.is_socket() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    require(PRIMARY.is_socket())
+    root("/usr/bin/touch", "--", ALIAS)
+    root("/usr/bin/mount", "--bind", PRIMARY, ALIAS)
+
+
+def check_access(deny):
+    require(PRIMARY.samefile(ALIAS))
+    for path in (PRIMARY, ALIAS):
+        info = path.lstat()
+        require(stat.S_ISSOCK(info.st_mode) and info.st_uid == 0 and info.st_gid == 0)
+        require(stat.S_IMODE(info.st_mode) == (0o600 if deny else 0o666))
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(2)
+            require(client.connect_ex(str(path)) == (errno.EACCES if deny else 0))
+
+
+def main():
+    require(platform.system() == "Linux" and platform.machine() == "x86_64"
+            and os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("CI") == "true"
+            and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+            and os.geteuid() != 0 and pwd.getpwuid(os.geteuid()).pw_name == "runner")
+    if sys.argv[1:] == ["prepare"]:
+        prepare()
+        check_access(False)
+        print("Verified initial runner access through both fixture names")
+        return
+    mode, invocation = sys.argv[1:]
+    require(mode in ("block", "audit") and invocation in (f"action-cpu-pressure-{mode}", "action-wildcard-docker"))
+    runtime = Path("/run/fence") / invocation
+    for filename in ("ready.json", "report.json"):
+        evidence = json.loads((runtime / filename).read_bytes())
+        require(evidence["mode"] == mode and evidence["additional_unix_sockets"] is True
+                and evidence["resident_health"]["status"] == "healthy")
+    check_access(mode == "block")
+    print("Verified additional socket isolation through both fixture names" if mode == "block"
+          else "Verified observation with access preserved through both fixture names")
+
+
+if __name__ == "__main__":
+    sys.excepthook = lambda *_: print("Additional socket evidence unavailable", file=sys.stderr)
+    main()

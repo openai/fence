@@ -22,6 +22,8 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod additional;
+pub(crate) use additional::AdditionalSockets;
 mod docker;
 mod hosted_pair;
 mod hosted_udp;
@@ -490,6 +492,10 @@ pub(crate) trait UnixSocketAccess {
         &self,
         paths: &[(&OsStr, FilesystemSocketIdentity)],
     ) -> Vec<FilesystemSocketAccess>;
+
+    fn tracks_additional(&self, _name: &str) -> bool {
+        false
+    }
 
     fn reset_probe_failure(&self) {}
 
@@ -1546,6 +1552,7 @@ struct ExcludedUnixListener {
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 struct PrivateSnapshot {
+    additional: additional::Candidates,
     // Checked separately against the first binding for each hosted role.
     hosted_sockets: HostedBindings,
     publications: BTreeMap<u64, Publication>,
@@ -1568,6 +1575,7 @@ struct PrivateSnapshot {
 
 #[derive(Debug, Eq, PartialEq)]
 struct PrivateSnapshotStabilityKey<'a> {
+    additional: &'a additional::Candidates,
     publications: &'a BTreeMap<u64, Publication>,
     acpi_unreachable: bool,
     manager_unreachable: bool,
@@ -1583,6 +1591,7 @@ struct PrivateSnapshotStabilityKey<'a> {
 impl PrivateSnapshot {
     fn security_relevant_stability_key(&self) -> PrivateSnapshotStabilityKey<'_> {
         PrivateSnapshotStabilityKey {
+            additional: &self.additional,
             publications: &self.publications,
             acpi_unreachable: self.acpi_unreachable,
             manager_unreachable: self.manager_unreachable,
@@ -1598,6 +1607,7 @@ impl PrivateSnapshot {
 
     fn unavailable(reason: UnavailableReason) -> Self {
         Self {
+            additional: additional::Candidates::default(),
             hosted_sockets: [None, None],
             publications: BTreeMap::new(),
             tcp_mismatch: None,
@@ -2214,6 +2224,7 @@ pub(crate) fn observe_local_control_inventory(
         )
     };
     let mut observed = observe_local_control_with(
+        Some((tools, startup_check, deadline)),
         || capture(None),
         || thread::sleep(Duration::from_millis(STABILITY_INTERVAL_MILLISECONDS)),
         retry,
@@ -2679,6 +2690,7 @@ impl MissingOwnerRetry<'_> {
 }
 
 fn observe_local_control_with<C, S>(
+    context: Option<(&TrustedExecutableSet, Option<StartupCheck>, Instant)>,
     mut capture: C,
     mut sleep: S,
     retry: MissingOwnerRetry<'_>,
@@ -2693,18 +2705,25 @@ where
     for attempt in 1..=STABILITY_ATTEMPTS {
         // Keep the first failure in this pair only. Recovered attempts are unrelated.
         socket_access.reset_probe_failure();
-        let first = capture();
+        let mut first = capture();
         sleep();
         let mut second = capture();
         let stable =
             first.security_relevant_stability_key() == second.security_relevant_stability_key();
+        let additional_failed = context.is_some_and(|(tools, check, deadline)| {
+            tools.additional.as_ref().is_some_and(|guard| {
+                guard
+                    .check_pair(tools, check, deadline, &mut first, &mut second, stable)
+                    .is_err()
+            })
+        });
         let binding = hosted
             .as_ref()
             .map(|scan| scan.check_pair(&first, &second, retry, attempt));
-        if binding == Some(HostedBinding::Pending) {
+        if !additional_failed && binding == Some(HostedBinding::Pending) {
             continue;
         }
-        let rejected = binding == Some(HostedBinding::Rejected);
+        let rejected = additional_failed || binding == Some(HostedBinding::Rejected);
         if rejected {
             second
                 .unavailable_inputs
@@ -2713,7 +2732,10 @@ where
         last = second.clone();
         if stable || rejected {
             let tcp_mismatch = TcpMismatch::reconcile(first.tcp_mismatch, second.tcp_mismatch);
-            let snapshot = public_snapshot(second);
+            let mut snapshot = public_snapshot(second);
+            if additional_failed {
+                snapshot.ownership_complete = false;
+            }
             let status = match snapshot.scan_status {
                 ScanStatus::WithinBounds => ObservationStatus::Stable,
                 ScanStatus::BoundsExceeded => ObservationStatus::BoundsExceeded,
@@ -2885,6 +2907,15 @@ fn collect_private_snapshot(
     let mut manager_unreachable = None;
     let mut filesystem_probe_candidates = 0_usize;
     let mut filesystem = Vec::new();
+    let mut additional = additional::Candidates::default();
+    let mut names = BTreeSet::new();
+    let mut repeated = BTreeSet::new();
+    for row in &unix {
+        if !names.insert(&row.name_sha256) {
+            repeated.insert(row.name_sha256.clone());
+        }
+    }
+    drop(names);
     for row in unix {
         let (owners, owners_truncated) = bounded_owners(&scan.owners, row.inode, &mut bounds);
         let owner_enumeration_complete = socket_owner_enumeration_complete(
@@ -2898,7 +2929,8 @@ fn collect_private_snapshot(
         let has_root_owner = owners.iter().any(|owner| owner.key.uid == 0);
         let acpi = row.name_sha256 == SERVICES.sockets.acpid;
         let manager = ubuntu26 && row.name_sha256 == ubuntu26::MANAGER_SHA256;
-        let retained = acpi || manager;
+        let tracked = socket_access.tracks_additional(&row.name_sha256);
+        let retained = acpi || manager || tracked;
         if !retained
             && exclusively_current_fence_owned(owner_enumeration_complete, &owners, current_fence)
         {
@@ -2952,20 +2984,44 @@ fn collect_private_snapshot(
         if !reserve_filesystem_probe(&mut filesystem_probe_candidates, &mut bounds) {
             continue;
         }
-        filesystem.push((row, owners, ownership_complete, identity, acpi, manager));
+        let eligible = owner_enumeration_complete && !repeated.contains(&row.name_sha256);
+        filesystem.push((
+            row,
+            owners,
+            ownership_complete,
+            identity,
+            acpi,
+            manager,
+            tracked,
+            eligible,
+        ));
     }
     let paths: Vec<_> = filesystem
         .iter()
-        .map(|(row, _, _, identity, _, _)| (row.raw_name.as_os_str(), *identity))
+        .map(|(row, _, _, identity, ..)| (row.raw_name.as_os_str(), *identity))
         .collect();
     let access = socket_access.inspect_batch(&paths);
     if access.len() != paths.len() {
         unresolved_unix_listener_count = unresolved_unix_listener_count.saturating_add(1);
     }
-    for ((row, owners, ownership_complete, identity, acpi, manager), access) in
+    for ((row, owners, ownership_complete, identity, acpi, manager, tracked, eligible), access) in
         filesystem.into_iter().zip(access)
     {
-        let retained = acpi || manager;
+        let retained = acpi || manager || tracked;
+        if eligible
+            && !acpi
+            && !manager
+            && identity == (FilesystemSocketIdentity::Present { owner_uid: 0 })
+            && (matches!(access, FilesystemSocketAccess::Reachable { owner_uid: 0 })
+                || tracked
+                    && matches!(access, FilesystemSocketAccess::Unreachable { owner_uid: 0 }))
+        {
+            additional.consider(
+                &row,
+                &owners,
+                matches!(access, FilesystemSocketAccess::Reachable { .. }),
+            );
+        }
         if retained {
             if identity != (FilesystemSocketIdentity::Present { owner_uid: 0 })
                 || !matches!(
@@ -2992,8 +3048,8 @@ fn collect_private_snapshot(
                     inaccessible_root_filesystem_listener_count.saturating_add(1);
             }
         }
-        // Retain ACPI and the manager in both private samples after restriction.
-        // Only the public inventory drops it, after owner and pin checks.
+        // Keep guarded listeners in both private samples after restriction.
+        // Only the public inventory drops them after their separate proofs.
         match (retained, access) {
             (_, FilesystemSocketAccess::Reachable { .. })
             | (true, FilesystemSocketAccess::Unreachable { .. }) => {
@@ -3131,6 +3187,7 @@ fn collect_private_snapshot(
         .filter_map(|row| scan.rejected_executables.get(&row.socket_inode).copied())
         .reduce(|a, b| if a == b { a } else { tcp_mismatch::UNKNOWN });
     PrivateSnapshot {
+        additional,
         hosted_sockets,
         publications,
         unix_owner,
@@ -3785,14 +3842,19 @@ fn acquisition_io(error: std::io::Error) -> AcquisitionError {
 }
 
 // Linux x86-64 only. No modules or shell. The helper keeps only O_PATH
-// backings while the resident copies them. PID, code and syscall numbers
-// are fixed. Descriptor numbers and identities travel over a private pair.
+// backings while the resident copies them. The manager always uses PID 1.
+// For a separate service only, the measured owner travels over the same
+// private channel as the descriptors. Code and syscall numbers stay fixed.
 const MANAGER_PINS: &str = r#"
 alarm 2;
 sub reject { syswrite(STDOUT, $_[0]); exit 1; }
 sub denied { $_[0] == 1 || $_[0] == 13 } # EPERM or EACCES
 my $n = sysread(STDIN, my $request, 4096);
 reject('?') unless $n && $n < 4096 && $request =~ /\n\z/;
+if (!defined($owner)) {
+    reject('?') unless $request =~ s/\A([0-9]+)\n// && $1 > 1;
+    $owner = 0 + $1;
+}
 my $pidfd = syscall(434, $owner, 0); # pidfd_open
 reject(denied($!) ? 'P' : 'p') if $pidfd < 0;
 reject('?') unless $pidfd >= 3;
@@ -3880,6 +3942,18 @@ fn manager_files_from(
     owner: u32,
     inodes: &BTreeSet<u64>,
 ) -> Result<BTreeMap<u64, File>, HelperFailure> {
+    if !(2..=MAX_UNIX_LISTENERS).contains(&inodes.len()) {
+        return Err(HelperFailure::ProtocolError);
+    }
+    listener_files_from(cmd, owner, inodes, Instant::now() + SOCKET_PROBE_TIMEOUT)
+}
+
+fn listener_files_from(
+    cmd: &mut std::process::Command,
+    owner: u32,
+    inodes: &BTreeSet<u64>,
+    deadline: Instant,
+) -> Result<BTreeMap<u64, File>, HelperFailure> {
     use HelperFailure::{
         BackingCopyFailed, DescriptorChanged, DescriptorScanFailed, ProtocolError, SpawnFailed,
         Timeout,
@@ -3888,12 +3962,11 @@ fn manager_files_from(
     use std::os::unix::net::UnixDatagram;
     use std::process::Stdio;
     if !cfg!(all(target_arch = "x86_64", target_pointer_width = "64"))
-        || !(2..=MAX_UNIX_LISTENERS).contains(&inodes.len())
+        || !(1..=MAX_UNIX_LISTENERS).contains(&inodes.len())
         || inodes.contains(&0)
     {
         return Err(ProtocolError);
     }
-    let deadline = Instant::now() + SOCKET_PROBE_TIMEOUT;
     let remaining = || {
         deadline
             .checked_duration_since(Instant::now())
@@ -3928,6 +4001,9 @@ fn manager_files_from(
         return Err(DescriptorScanFailed);
     }
     let mut request = Vec::new();
+    if inodes.len() == 1 {
+        writeln!(request, "{owner}").map_err(|_| ProtocolError)?;
+    }
     for (ino, (fd, dev)) in &source {
         writeln!(request, "{fd} {dev} {ino}").map_err(|_| ProtocolError)?;
     }
@@ -4457,7 +4533,7 @@ fn matching_manager_bindings(path: &str, inodes: &[u64]) -> Option<usize> {
 }
 
 fn kernel_bindings(path: &str, inodes: &BTreeSet<u64>) -> Option<BTreeMap<u64, Binding>> {
-    if !(2..=MAX_UNIX_LISTENERS).contains(&inodes.len()) {
+    if !(1..=MAX_UNIX_LISTENERS).contains(&inodes.len()) {
         return None;
     }
     let deadline = Instant::now() + SOCKET_PROBE_TIMEOUT;
@@ -5837,6 +5913,7 @@ mod tests {
 
     fn empty_private() -> PrivateSnapshot {
         PrivateSnapshot {
+            additional: additional::Candidates::default(),
             hosted_sockets: [None, None],
             publications: BTreeMap::new(),
             tcp_mismatch: None,
@@ -5999,6 +6076,7 @@ mod tests {
     ) -> LocalControlObservation {
         let mut samples = samples.into_iter();
         let observed = observe_local_control_with(
+            None,
             || samples.next().expect("unexpected resample"),
             || {},
             retry,
@@ -8021,6 +8099,7 @@ mod tests {
     ) -> LocalControlObservation {
         let mut samples = samples.into_iter();
         let observed = observe_local_control_with(
+            None,
             || samples.next().unwrap(),
             || {},
             retry,
@@ -8519,6 +8598,7 @@ mod tests {
         ]
         .into_iter();
         let observed = observe_local_control_with(
+            None,
             || {
                 let (sample, reason) = samples.next().unwrap();
                 access.failure.set(access.failure.get().or(reason));
@@ -8569,6 +8649,7 @@ mod tests {
             }})
         );
         let recovered = observe_local_control_with(
+            None,
             empty_private,
             || {},
             MissingOwnerRetry::Never,
@@ -8769,6 +8850,7 @@ mod tests {
         let samples = RefCell::new([first, second].into_iter());
         let sleeps = Cell::new(0_u32);
         let observation = observe_local_control_with(
+            None,
             || samples.borrow_mut().next().unwrap(),
             || sleeps.set(sleeps.get() + 1),
             MissingOwnerRetry::Never,
@@ -8864,6 +8946,7 @@ mod tests {
 
             let calls = Cell::new(0_u32);
             let observation = observe_local_control_with(
+                None,
                 || {
                     let call = calls.get();
                     calls.set(call + 1);
@@ -8915,6 +8998,7 @@ mod tests {
         );
         let accepted = public_snapshot(excluded);
         let observation = observe_local_control_with(
+            None,
             || reachable.clone(),
             || {},
             MissingOwnerRetry::Never,
@@ -9283,6 +9367,7 @@ mod tests {
         let missing_proc = root.0.join("missing-proc");
         let access = TestSocketAccess::default();
         let observation = observe_local_control_with(
+            None,
             || {
                 collect_private_snapshot(
                     &missing_proc,

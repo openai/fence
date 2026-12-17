@@ -487,7 +487,7 @@ def validate_transitions(transitions, accepted_sources):
     return index_by(entries, "path_class", "name", "sha256")
 
 
-def validate_host_observation(observation, accepted, native_isolation):
+def validate_host_observation(observation, accepted, native_isolation, additional):
     try:
         validate_schema4_observation(observation)
     except ValueError as error:
@@ -525,7 +525,10 @@ def validate_host_observation(observation, accepted, native_isolation):
         and snapshot["ownership_complete"] is True
     )
     require(
-        complete or (native_isolation and can_defer_hosted_ownership(observation)),
+        complete or (native_isolation and can_defer_hosted_ownership(
+            observation, additional=additional,
+            protected={row["name_sha256"] for row in accepted["local_control_inventory"]["unix_listeners"]},
+        )),
         "local control inventory is incomplete",
     )
 
@@ -550,7 +553,8 @@ def classify(observation, support, transitions, requested_runner=None):
         and isinstance(probes, list)
         and probes.count("hosted_egress_isolation") == 1
     )
-    validate_host_observation(observation, accepted, native_isolation)
+    additional = native_isolation and probes.count("additional_unix_isolation") == 1
+    validate_host_observation(observation, accepted, native_isolation, additional)
     require(
         matches_ubuntu_runner(observation["host"]["os_version_id"], requested_runner),
         "observed Ubuntu release differs from the requested runner label",
@@ -992,6 +996,57 @@ class ClassificationTests(unittest.TestCase):
             classify(observation, support, transitions),
             {"run_bundle": True, "classification": "bundle_compatible"},
         )
+
+    def test_deferred_unix_rows_still_need_a_native_proof(self):
+        from unittest import mock
+        import socket_evidence
+
+        observation, support, transitions = fixture()
+        inventory = observation["local_control_inventory"]
+        inventory["status"] = "unavailable"
+        snapshot = inventory["snapshot"]
+        owner = {
+            "uid": 0, "processes": 1, "executable_basename": "fixture",
+            "canonical_executable": UNREVIEWED_EXECUTABLE_PATH,
+            "unified_cgroup": "/system.slice/example.service",
+        }
+        reserved = snapshot["unix_listeners"][-1]["name_sha256"]
+        row = {
+            "name_sha256": "a" * 64, "socket_type": "stream", "name_kind": "filesystem",
+            "ownership_complete": False, "runner_reachable": True, "instances": 1, "owners": [owner],
+        }
+        snapshot.update(scan_status="unavailable", ownership_complete=False,
+                        unavailable_inputs=["socket_ownership"], unix_listeners=[row])
+        probes = ["hosted_egress_isolation"]
+        support["data"].update(intended_protected_target_match=True, protection_available=False,
+                               deferred_capability_probes=probes)
+        with self.assertRaisesRegex(ClassificationError, "inventory is incomplete"):
+            classify(observation, support, transitions)
+        probes.append("additional_unix_isolation")
+        for version in ("24.04", "26.04"):
+            observation["host"]["os_version_id"] = version
+            before = copy.deepcopy(observation)
+            self.assertTrue(classify(observation, support, transitions)["run_bundle"])
+            self.assertEqual(before, observation)
+            with mock.patch.dict(os.environ, RUNNER_TEMP="fixture"), \
+                 mock.patch.object(socket_evidence, "_bounded_read", return_value=json.dumps(observation)), \
+                 mock.patch.object(socket_evidence.os, "lstat", side_effect=FileNotFoundError):
+                for mode in ("block", "audit"):
+                    for cloud in ("aws", "azure"):
+                        report = {"cloud": cloud, "additional_unix_sockets": True}
+                        self.assertFalse(socket_evidence.observed_acpi(version, mode, report))
+                    for rejected in (None, {}, {"additional_unix_sockets": False}, {"additional_unix_sockets": 1}):
+                        with self.assertRaises(SystemExit):
+                            socket_evidence.observed_acpi(version, mode, rejected)
+        for changes in (
+            {"name_sha256": reserved}, {"name_kind": "abstract"}, {"instances": 2}, {"owners": []},
+            {"owners": [{**owner, "uid": 101}]}, {"owners": [{**owner, "processes": 2}]},
+            {"owners": [{**owner, "unified_cgroup": "/system.slice/snapd.service"}]},
+            {"owners": [{**owner, "executable_basename": "systemd"}]},
+        ):
+            snapshot["unix_listeners"] = [{**row, **changes}]
+            with self.assertRaises(ClassificationError):
+                classify(observation, support, transitions)
 
     def test_only_capable_bundles_can_finish_hosted_ownership_checks(self):
         from unittest import mock

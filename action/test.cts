@@ -37,7 +37,7 @@ const {
   validateBundle,
   validatedActionRuntimeSnapshot,
   validateActionPathGuardMount,
-  validateHostedEgressState,
+  validateIsolationState,
   validateInlineConfig,
   validateLauncherIntegrity,
   validateProtectedActionRuntime,
@@ -106,6 +106,7 @@ const report = {
   mode: "block",
   allow_github_artifacts: false,
   hosted_egress_active: false,
+  additional_unix_sockets: false,
   readiness_status: "ready",
   platform_profile_id: "github_hosted_workflow_bootstrap_v5",
   profile_realization_id: "github_hosted_workflow_bootstrap_dns_provenance_v5",
@@ -222,6 +223,7 @@ function readinessFor(currentReport: any): Record<string, unknown> {
     mode: currentReport.mode,
     allow_github_artifacts: currentReport.allow_github_artifacts,
     hosted_egress_active: currentReport.hosted_egress_active,
+    additional_unix_sockets: currentReport.additional_unix_sockets,
     platform_profile_id: currentReport.platform_profile_id,
     profile_realization_id: currentReport.profile_realization_id,
     policy_hash_schema_version: currentReport.policy_hash_schema_version,
@@ -2880,6 +2882,7 @@ test("validates stable runtime evidence", () => {
     mode: report.mode,
     allow_github_artifacts: false,
     hosted_egress_active: false,
+    additional_unix_sockets: false,
     platform_profile_id: "github_hosted_workflow_bootstrap_v5",
     profile_realization_id: "github_hosted_workflow_bootstrap_dns_provenance_v5",
     policy_hash_schema_version: report.policy_hash_schema_version,
@@ -2896,6 +2899,7 @@ test("validates stable runtime evidence", () => {
     mode: report.mode,
     allow_github_artifacts: false,
     hosted_egress_active: false,
+    additional_unix_sockets: false,
     platform_profile_id: "github_hosted_workflow_bootstrap_v5",
     profile_realization_id: "github_hosted_workflow_bootstrap_dns_provenance_v5",
     policy_hash_schema_version: report.policy_hash_schema_version,
@@ -3137,16 +3141,34 @@ test("validates bounded GitHub artifact authorizations against the opted-in poli
   );
 });
 
+test("additional socket evidence stays bound to the original mode across setup and post", () => {
+  for (const baseline of [report, auditReport]) {
+    for (const present of [false, true]) {
+      const candidate = { ...baseline, additional_unix_sockets: present };
+      validateReport(candidate);
+      validateReady(readinessFor(candidate), candidate);
+      validateIsolationState(candidate, String(candidate.hosted_egress_active), String(present));
+      for (const value of [undefined, null, "private_fixture_value"]) {
+        assert.throws(() => validateReport({ ...candidate, additional_unix_sockets: value }), /additional socket evidence/);
+      }
+      for (const value of [!present, undefined, "private_fixture_value"]) {
+        assert.throws(() => validateReady({ ...readinessFor(candidate), additional_unix_sockets: value }, candidate), /readiness identity/);
+        assert.throws(() => validateIsolationState(candidate, String(candidate.hosted_egress_active), String(value)), /additional socket evidence/);
+      }
+    }
+  }
+});
+
 test("automatic isolation preserves the mode and binds activation across setup, DNS and post", () => {
   for (const baseline of [report, auditReport]) {
     const active = { ...baseline, hosted_egress_active: true };
     for (const candidate of [baseline, active, { ...baseline, cloud: "aws" }]) {
       validateReport(candidate);
-      validateHostedEgressState(candidate, String(candidate.hosted_egress_active));
+      validateIsolationState(candidate, String(candidate.hosted_egress_active), "false");
       validateReady(readinessFor(candidate), candidate);
       validateDnsEvidence(dnsEvidenceFor(candidate), candidate);
       for (const state of [undefined, String(!candidate.hosted_egress_active), "TRUE"]) {
-        assert.throws(() => validateHostedEgressState(candidate, state), /activity changed/);
+        assert.throws(() => validateIsolationState(candidate, state, "false"), /activity changed/);
       }
     }
     const wrongProtection = { protection_available: !active.protection_available };

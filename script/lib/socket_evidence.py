@@ -37,13 +37,19 @@ def observed_acpi(version, mode, report):
         inventory = observation["local_control_inventory"]
         snapshot = inventory["snapshot"]
         if inventory["status"] != "stable":
-            if not can_defer_hosted_ownership(observation):
+            if not can_defer_hosted_ownership(observation, additional=True):
                 raise SystemExit("incomplete original socket observation")
             # Rollback compares Unix state outside the guard lifetime. A live
             # Action must have resolved the deferred check in the resident.
-            if mode != "rollback" and (not isinstance(report, dict)
-                    or report.get("cloud") != "azure" or report.get("hosted_egress_active") is not True):
-                raise SystemExit("native hosted isolation was not verified")
+            if mode != "rollback":
+                if not isinstance(report, dict):
+                    raise SystemExit("missing native isolation evidence")
+                if any(not row["ownership_complete"] for row in snapshot["tcp_listeners"]) and (
+                        report.get("cloud") != "azure" or report.get("hosted_egress_active") is not True):
+                    raise SystemExit("native hosted isolation was not verified")
+                if any(not row["ownership_complete"] for row in snapshot["unix_listeners"]) and (
+                        report.get("additional_unix_sockets") is not True):
+                    raise SystemExit("additional socket verification was not confirmed")
         rows = [row for row in snapshot["unix_listeners"] if row["name_sha256"] == ACPID_SOCKET_NAME]
         if len(rows) > 1 or (rows and rows[0]["instances"] != 1):
             raise SystemExit("ambiguous original ACPI observation")

@@ -368,6 +368,7 @@ pub(crate) struct TrustedExecutableSet {
     ubuntu_release: UbuntuRelease,
     ubuntu26: Option<ubuntu26::Layout>,
     manager_helper: OnceLock<PinnedExecutable>,
+    pub(crate) additional: Option<crate::local_control::AdditionalSockets>,
     pub(crate) manager_files: OnceLock<crate::local_control::ManagerFiles>,
     pub(crate) hosted_egress: OnceLock<crate::local_control::HostedEgress>,
     // Diagnostic only. The first failure survives rollback and later resident scans.
@@ -436,6 +437,7 @@ impl TrustedExecutableSet {
             ubuntu_release,
             ubuntu26,
             manager_helper: OnceLock::new(),
+            additional: None,
             manager_files: OnceLock::new(),
             hosted_egress: OnceLock::new(),
             socket_failure: OnceLock::new(),
@@ -1050,6 +1052,7 @@ mod tests {
             ubuntu_release: UbuntuRelease::parse(contents.as_bytes()).unwrap(),
             ubuntu26,
             manager_helper: OnceLock::new(),
+            additional: None,
             manager_files: OnceLock::new(),
             hosted_egress: OnceLock::new(),
             socket_failure: OnceLock::new(),

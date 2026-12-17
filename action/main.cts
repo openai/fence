@@ -1022,6 +1022,14 @@ function main(): void {
   const report = waitForReady(paths);
   readinessObserved = true;
   appendState("hosted_egress_active", String(report.hosted_egress_active));
+  appendState("additional_unix_sockets", String(report.additional_unix_sockets));
+  if (report.additional_unix_sockets) {
+    if (report.mode === "audit") {
+      log.warning("Fence observed additional Unix sockets. Audit preserved runner access and will check for changes.");
+    } else {
+      log.info("Fence verified runner access to additional Unix sockets is denied.");
+    }
+  }
   log.info(`Fence platform: cloud=${report.cloud}; dns_probe=pass`);
   log.info(`Fence hosted_egress_active=${report.hosted_egress_active}`);
   if (hostedListenerRecovered(report)) log.info("Fence hosted_listener_startup=verified_after_retry");
