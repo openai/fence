@@ -1,0 +1,14 @@
+{
+  "artifact_name": "fence_v0.18.0_linux-amd64",
+  "artifact_sha256": "3e30f70e8133fd49784b179a31c5f8978cc05ef160591e5da2b60a2c3732f6c6",
+  "bundle_path": "action/bin/fence",
+  "release_channel": "stable",
+  "release_tag": "v0.18.0",
+  "release_url": "https://github.com/openai/fence/releases/tag/v0.18.0",
+  "repository": "openai/fence",
+  "schema_version": 4,
+  "signer_digest": "d76492a9d4b06fdd0e5b4096bb7f612cdd5d0c35",
+  "signer_workflow": "openai/fence/.github/workflows/release.yml",
+  "source_commit": "d76492a9d4b06fdd0e5b4096bb7f612cdd5d0c35",
+  "source_ref": "refs/heads/main"
+}
