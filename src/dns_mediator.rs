@@ -706,6 +706,7 @@ pub struct DnsMediatedBlockEvidence {
     pub mode: Mode,
     pub allow_github_artifacts: bool,
     pub hosted_egress_active: bool,
+    pub additional_unix_sockets: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     hosted_listener_retried: bool,
     pub profile_realization_id: &'static str,
@@ -751,6 +752,7 @@ struct DnsMediatedBlockState<'a> {
     mode: Mode,
     allow_github_artifacts: bool,
     hosted_egress_active: bool,
+    additional_unix_sockets: bool,
     profile_realization_id: &'static str,
     platform_profile_id: &'static str,
     policy_hash_schema_version: u32,
@@ -770,6 +772,7 @@ struct DnsMediatedBlockReady<'a> {
     mode: Mode,
     allow_github_artifacts: bool,
     hosted_egress_active: bool,
+    additional_unix_sockets: bool,
     profile_realization_id: &'static str,
     platform_profile_id: &'static str,
     policy_hash_schema_version: u32,
@@ -789,6 +792,7 @@ pub struct DnsMediatedAuditEvidence {
     pub mode: Mode,
     pub allow_github_artifacts: bool,
     pub hosted_egress_active: bool,
+    pub additional_unix_sockets: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     hosted_listener_retried: bool,
     pub profile_realization_id: &'static str,
@@ -826,6 +830,7 @@ struct DnsMediatedAuditState<'a> {
     mode: Mode,
     allow_github_artifacts: bool,
     hosted_egress_active: bool,
+    additional_unix_sockets: bool,
     profile_realization_id: &'static str,
     platform_profile_id: &'static str,
     policy_hash_schema_version: u32,
@@ -845,6 +850,7 @@ struct DnsMediatedAuditReady<'a> {
     mode: Mode,
     allow_github_artifacts: bool,
     hosted_egress_active: bool,
+    additional_unix_sockets: bool,
     profile_realization_id: &'static str,
     platform_profile_id: &'static str,
     policy_hash_schema_version: u32,
@@ -2754,6 +2760,7 @@ impl<R: RuntimeDocumentStore> DnsMediatedAuditSession<R> {
             mode: Mode::Audit,
             allow_github_artifacts: plan.allow_github_artifacts,
             hosted_egress_active: evidence.hosted_egress_active,
+            additional_unix_sockets: evidence.additional_unix_sockets,
             profile_realization_id: DNS_MEDIATED_PROFILE_REALIZATION_ID,
             platform_profile_id: GITHUB_HOSTED_WORKFLOW_BOOTSTRAP_PROFILE_ID,
             policy_hash_schema_version: plan.policy_hash_schema_version,
@@ -2873,6 +2880,7 @@ impl<R: RuntimeDocumentStore> DnsMediatedAuditSession<R> {
             mode: Mode::Audit,
             allow_github_artifacts: plan.allow_github_artifacts,
             hosted_egress_active: evidence.hosted_egress_active,
+            additional_unix_sockets: evidence.additional_unix_sockets,
             profile_realization_id: DNS_MEDIATED_PROFILE_REALIZATION_ID,
             platform_profile_id: GITHUB_HOSTED_WORKFLOW_BOOTSTRAP_PROFILE_ID,
             policy_hash_schema_version: plan.policy_hash_schema_version,
@@ -3168,6 +3176,7 @@ impl<R: RuntimeDocumentStore> DnsMediatedBlockSession<R> {
             mode: Mode::Block,
             allow_github_artifacts: plan.allow_github_artifacts,
             hosted_egress_active: evidence.hosted_egress_active,
+            additional_unix_sockets: evidence.additional_unix_sockets,
             profile_realization_id: DNS_MEDIATED_PROFILE_REALIZATION_ID,
             platform_profile_id: GITHUB_HOSTED_WORKFLOW_BOOTSTRAP_PROFILE_ID,
             policy_hash_schema_version: plan.policy_hash_schema_version,
@@ -3306,6 +3315,7 @@ impl<R: RuntimeDocumentStore> DnsMediatedBlockSession<R> {
             mode: Mode::Block,
             allow_github_artifacts: plan.allow_github_artifacts,
             hosted_egress_active: evidence.hosted_egress_active,
+            additional_unix_sockets: evidence.additional_unix_sockets,
             profile_realization_id: DNS_MEDIATED_PROFILE_REALIZATION_ID,
             platform_profile_id: GITHUB_HOSTED_WORKFLOW_BOOTSTRAP_PROFILE_ID,
             policy_hash_schema_version: plan.policy_hash_schema_version,
@@ -3764,10 +3774,13 @@ fn with_verified_host<T>(
     audit: bool,
     run: impl FnOnce(VerifiedHost) -> Result<T, DnsMediationError>,
 ) -> Result<T, DnsMediationError> {
-    if pin.cloud == Cloud::Azure && executables.supports_hosted_egress() {
+    if executables.supports_hosted_egress() {
+        executables.additional = Some(crate::local_control::AdditionalSockets::default());
         executables
             .pin_hosted_acl_verifier()
             .map_err(|error| DnsMediationError::new(error.code, error.message))?;
+    }
+    if pin.cloud == Cloud::Azure && executables.supports_hosted_egress() {
         crate::local_control::HostedEgress::capture(&executables).map_err(|()| {
             DnsMediationError::new(
                 "hosted_egress_unverified",
@@ -4022,6 +4035,7 @@ pub fn run_selected_profile_runtime_test_service(
 
 struct HostedStartup {
     active: bool,
+    additional_unix_sockets: bool,
     listener_retried: bool,
 }
 
@@ -4029,6 +4043,10 @@ impl HostedStartup {
     fn observed(tools: &TrustedExecutableSet) -> Self {
         Self {
             active: tools.hosted_egress_active(),
+            additional_unix_sockets: tools
+                .additional
+                .as_ref()
+                .is_some_and(|guard| guard.files().next().is_some()),
             listener_retried: tools
                 .hosted_egress
                 .get()
@@ -4059,6 +4077,7 @@ fn initial_dns_block_evidence(
         mode: Mode::Block,
         allow_github_artifacts: plan.allow_github_artifacts,
         hosted_egress_active: hosted.active,
+        additional_unix_sockets: hosted.additional_unix_sockets,
         hosted_listener_retried: hosted.listener_retried,
         profile_realization_id: DNS_MEDIATED_PROFILE_REALIZATION_ID,
         platform_profile_id: GITHUB_HOSTED_WORKFLOW_BOOTSTRAP_PROFILE_ID,
@@ -4112,6 +4131,7 @@ fn initial_dns_audit_evidence(
         mode: Mode::Audit,
         allow_github_artifacts: plan.allow_github_artifacts,
         hosted_egress_active: hosted.active,
+        additional_unix_sockets: hosted.additional_unix_sockets,
         hosted_listener_retried: hosted.listener_retried,
         profile_realization_id: DNS_MEDIATED_PROFILE_REALIZATION_ID,
         platform_profile_id: GITHUB_HOSTED_WORKFLOW_BOOTSTRAP_PROFILE_ID,
@@ -15881,6 +15901,7 @@ mod tests {
                         health,
                         HostedStartup {
                             active,
+                            additional_unix_sockets: !active,
                             listener_retried,
                         },
                     )),
@@ -15890,6 +15911,7 @@ mod tests {
                         health,
                         HostedStartup {
                             active,
+                            additional_unix_sockets: !active,
                             listener_retried,
                         },
                     )),
@@ -15897,6 +15919,7 @@ mod tests {
                 .unwrap();
                 assert!(report.get("allow_hosted_egress").is_none());
                 assert_eq!(report["hosted_egress_active"], active);
+                assert_eq!(report["additional_unix_sockets"], !active);
                 assert_eq!(
                     report
                         .get("hosted_listener_retried")

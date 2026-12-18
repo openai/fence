@@ -57,6 +57,8 @@ If the native service already started, check `service_diagnostic` in the integra
 
 `local_control_inventory_unavailable` means Fence could not fully inspect local services and their socket owners. Fence retries read failures within a fixed limit. At startup, it can also retry if the only missing detail is who owns a known socket. It won't accept an unexpected owner or start with incomplete checks, even in audit mode. The setup error can include the scan status, attempt count, and fixed reason codes, without process names or paths. An allowlist change will not fix this error.
 
+An audit warning about additional Unix sockets means the agent verified a [separate local service](v0.md#additional-unix-services) and preserved runner access. Block mode restricts that access. If Fence cannot verify the owner, match the backing file or prove the expected permissions, setup still fails.
+
 If both `unix_reachability` and `socket_ownership` are unavailable, Fence couldn't verify runner access. That alone doesn't prove a timeout or an unexpected owner. Look for `socket_probe_failure` in the setup error or under `first_failed_local_control_scan` in the post hook.
 
 - `probe_timeout` means the snapshot's two-second access budget ran out. `scan_deadline` means the observation's shared five-second cutoff applied first.
@@ -108,6 +110,10 @@ These fields omit socket and process identifiers. Reasons can come from differen
 For an unverified TCP executable, `tcp_mismatch` groups three labels from the same rejection. For example, `ssh/manager/manager_identity` means the listener matched the SSH endpoint and a candidate manager failed the manager identity check. The middle label suggests a role based on the executable or service. It does not establish who owned the listener. `other` means there was no specific match. Conflicting evidence yields `unknown/unknown/unknown`.
 
 For a retained Unix socket, `unix_owner` gives the candidate role and reason from the same failed executable check. Conflicting evidence yields `unknown/unknown`. These hints never authorize an owner.
+
+`unix_service` helps distinguish a failure in Fence's disposable test service (`fixture`) from another listener (`other`). For example, `fixture/host_view` means Fence could not confirm the test service shared the host namespaces and filesystem root. `other/eligibility` means another rejected listener remained outside the separate service checks. `unknown/unknown` means the evidence was ambiguous.
+
+The second label identifies the first failed check. `process`, `privileges`, `service` and `executable` cover owner checks. `binding`, `backing_file` and `recheck` cover the socket and its pinned identity. The file helper uses the same fixed reasons as the manager helper, including `timeout`. `deadline` means the overall observation budget expired during verification. `inventory` and `duplicate_binding` apply to the set and always use `unknown` for the service.
 
 For a `loopback` listener, local clients may still reach the service. A `runner_provisioner` hint matches the exact provisioning unit. The broader `service_addon` hint means the executable was in the optional software tree and associated with a system service. Neither grants access or permits a retry.
 

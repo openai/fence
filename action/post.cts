@@ -33,7 +33,7 @@ const {
   validateProtectedActionRuntime,
   validateReadOnlyActionMount,
   validateDnsEvidence,
-  validateHostedEgressState,
+  validateIsolationState,
   validateReady,
   validateReport,
   validateResidentUnitStatus,
@@ -244,6 +244,7 @@ function settleResidentReport(
     "mode",
     "allow_github_artifacts",
     "hosted_egress_active",
+    "additional_unix_sockets",
     "readiness_status",
     "platform_profile_id",
     "profile_realization_id",
@@ -337,7 +338,7 @@ function main(): void {
   validateBundle(MANIFEST, BINARY);
   const initialReport = readJsonBounded(reportPath, MAX_REPORT_BYTES, "Fence report");
   const report = settleResidentReport(reportPath, paths.unit, initialReport);
-  validateHostedEgressState(report, process.env.STATE_hosted_egress_active);
+  validateIsolationState(report, process.env.STATE_hosted_egress_active, process.env.STATE_additional_unix_sockets);
   verifyFinalEvidence(report, paths);
 }
 

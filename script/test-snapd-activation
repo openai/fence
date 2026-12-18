@@ -64,8 +64,8 @@ except (OSError, TypeError, ValueError, KeyError, RecursionError):
 inventory = observation["local_control_inventory"]
 snapshot = inventory["snapshot"]
 # Only the saved Snap owners are tested here. The required bundle classifier
-# checks support for deferred TCP verification before activation.
-if inventory["status"] != "stable" and not can_defer_hosted_ownership(observation):
+# checks support for deferred ownership verification before activation.
+if inventory["status"] != "stable" and not can_defer_hosted_ownership(observation, additional=True):
     detail = inventory_diagnostic(inventory, observation["host"]["os_version_id"] == "26.04")
     raise SystemExit("saved ownership observation was incomplete: " + detail)
 owners = [(0, "systemd", "/usr/lib/systemd/systemd", "/init.scope", 1)]

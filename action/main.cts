@@ -227,7 +227,7 @@ function localControlDiagnosticFromJournal(output: string, expectedStatus?: stri
         return `${summary}; socket_probe_failure=${diagnostic.socket_probe_failure}`;
       }
       const { startup_check } = record;
-      const { ownership_detail, tcp_mismatch, unix_owner } = diagnostic;
+      const { ownership_detail, tcp_mismatch, unix_owner, unix_service } = diagnostic;
       if (STARTUP_OWNERSHIP_CHECKS.has(startup_check) && ownership_detail) {
         const hosted = ownership_detail.filter((reason) => HOSTED_OWNERSHIP_DETAILS.has(reason));
         const canonical = JSON.stringify(document) === line;
@@ -239,7 +239,8 @@ function localControlDiagnosticFromJournal(output: string, expectedStatus?: stri
         const suffix = hosted[0] === "hosted_listener_timeout" && HOSTED_AFTER_TIMEOUT.has(after)
           ? `; hosted_listener_after_timeout=${after}`
           : canonical ? (tcp_mismatch ? `; tcp_mismatch=${tcp_mismatch.join("/")}` : "") +
-            (unix_owner ? `; unix_owner=${unix_owner.join("/")}` : "") : "";
+            (unix_owner ? `; unix_owner=${unix_owner.join("/")}` : "") +
+            (unix_service ? `; unix_service=${unix_service.join("/")}` : "") : "";
         return `${summary}; startup_check=${startup_check}; ownership_detail=${ownership_detail.join(",")}${suffix}`;
       }
       return summary;
@@ -1022,6 +1023,14 @@ function main(): void {
   const report = waitForReady(paths);
   readinessObserved = true;
   appendState("hosted_egress_active", String(report.hosted_egress_active));
+  appendState("additional_unix_sockets", String(report.additional_unix_sockets));
+  if (report.additional_unix_sockets) {
+    if (report.mode === "audit") {
+      log.warning("Fence observed additional Unix sockets. Audit preserved runner access and will check for changes.");
+    } else {
+      log.info("Fence verified runner access to additional Unix sockets is denied.");
+    }
+  }
   log.info(`Fence platform: cloud=${report.cloud}; dns_probe=pass`);
   log.info(`Fence hosted_egress_active=${report.hosted_egress_active}`);
   if (hostedListenerRecovered(report)) log.info("Fence hosted_listener_startup=verified_after_retry");

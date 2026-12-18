@@ -48,6 +48,7 @@ test_environment=()
 acl_fixture=""
 rollback_layout=""
 if [[ "$scenario" == "rollback" ]]; then
+  [[ "${RUNNER_ENVIRONMENT:-}" == "github-hosted" ]] || die "socket fixtures require a disposable GitHub-hosted runner"
   # This matrix covers every runner label. The fixtures use only private loopback.
   /usr/bin/python3 -I -S -B script/test-hosted-listeners
   original_sockets="$(python3 -E script/lib/socket_evidence.py rollback)"
@@ -61,7 +62,10 @@ if [[ -n "$rollback_layout" ]]; then
 items=[item["executable"] for item in map(json.loads,sys.stdin) if item.get("executable") and item["profile"]["test"]]
 if len(items) != 1: raise SystemExit("expected one library test binary")
 print(items[0])')"
-  fixtures=(local_control::hosted_pair::guard::protection::tests::protects_the_original_directory_until_verified_rollback)
+  fixtures=(
+    local_control::hosted_pair::guard::protection::tests::protects_the_original_directory_until_verified_rollback
+    lockdown::socket_seals::tests::additional_socket_denies_runner_connections_through_a_second_name
+  )
   if [[ "$rollback_layout" == "ubuntu26" ]]; then
     fixtures+=(local_control::manager_adapter_pins_rebound_fixture lockdown::socket_seals::tests::rebound_manager_protects_aliases_and_rolls_back)
   fi

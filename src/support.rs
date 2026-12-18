@@ -78,6 +78,7 @@ pub fn inspect_support(provider: &dyn SupportProvider) -> SupportData {
             "trusted_transient_systemd_service_activation",
             "hosted_runner_fingerprint_activation_check",
             "hosted_egress_isolation",
+            "additional_unix_isolation",
             "standard_block_readiness",
         ],
         network_backend: provider.network_backend_observation(),
@@ -122,6 +123,10 @@ mod tests {
 
         assert!(data.intended_protected_target_match);
         assert!(!data.protection_available);
+        assert!(
+            data.deferred_capability_probes
+                .contains(&"additional_unix_isolation")
+        );
         assert!(
             data.deferred_capability_probes
                 .contains(&"hosted_egress_isolation")

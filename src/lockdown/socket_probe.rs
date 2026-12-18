@@ -36,6 +36,13 @@ impl<'a> SystemUnixSocketAccess<'a> {
 }
 
 impl UnixSocketAccess for SystemUnixSocketAccess<'_> {
+    fn tracks_additional(&self, name: &str) -> bool {
+        self.tools
+            .additional
+            .as_ref()
+            .is_some_and(|guard| guard.tracks(name))
+    }
+
     fn reset_probe_failure(&self) {
         self.failure.set(None);
     }

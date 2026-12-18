@@ -28,6 +28,18 @@ test("integration logs retain only reviewed service state, failure and scan labe
   assert.doesNotMatch(JSON.stringify(result), /private_fixture|49812|::error/);
 });
 
+test("Unix service evidence is retained only with a matching owner failure", () => {
+  const fields = {
+    ownership_detail: ["observed_ownership_incomplete", "identity_not_reviewed", "unix_socket_check_failed", "executable_unverified"],
+    unix_owner: ["other", "unreviewed_executable"], unix_service: ["fixture", "timeout"],
+  };
+  const result = summarize([scan(fields), fatal()]);
+  assert.match(result.service_diagnostic, /unix_owner=other\/unreviewed_executable; unix_service=fixture\/timeout/);
+  for (const value of [scan({ ...fields, unix_service: ["fixture", "private_fixture"] }), scan({ unix_service: fields.unix_service })]) {
+    assert.doesNotMatch(summarize([value, fatal()]).service_diagnostic, /unix_service|private_fixture/);
+  }
+});
+
 test("probe and hosted timeout details use the native Action checks", () => {
   const probe = scan({ unavailable_inputs: ["socket_ownership", "unix_reachability"], socket_probe_failure: "probe_timeout" });
   const reason = summarize([probe, fatal()]).service_diagnostic;

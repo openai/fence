@@ -714,6 +714,7 @@ function readJsonBounded(file: string, maximumBytes: number, description: string
         delete scan.ownership_detail;
         delete scan.tcp_mismatch;
         delete scan.unix_owner;
+        delete scan.unix_service;
       }
     }
   }
@@ -1530,9 +1531,12 @@ function validatedActionRuntimeSnapshot(
   return { manifest, files: after };
 }
 
-function validateHostedEgressState(report: any, active: string | undefined): void {
+function validateIsolationState(report: any, active: string | undefined, additional: string | undefined): void {
   if (typeof report.hosted_egress_active !== "boolean" || active !== String(report.hosted_egress_active)) {
     fail("Fence hosted egress activity changed after setup");
+  }
+  if (typeof report.additional_unix_sockets !== "boolean" || additional !== String(report.additional_unix_sockets)) {
+    fail("Fence additional socket evidence changed after setup");
   }
 }
 
@@ -1588,6 +1592,25 @@ function verifiedOwnerLabels(owner: string, reason: string): boolean {
       ["manager", "ssh", "system_service"].includes(owner));
 }
 
+const LISTENER_HELPER_FAILURES = [
+  "executable_unverified", "descriptor_scan_failed", "descriptor_changed", "spawn_failed", "timeout", "protocol_error",
+  "process_handle_denied", "process_handle_failed", "listener_handle_denied", "listener_handle_failed",
+  "backing_handle_denied", "backing_handle_failed", "backing_copy_failed",
+];
+const UNIX_SERVICE_CHECKS = new Set([
+  "eligibility", "process", "privileges", "host_view", "service", "executable", "binding", "backing_file",
+  "recheck", "deadline", ...LISTENER_HELPER_FAILURES,
+]);
+
+function validUnixService(value: unknown, owner: string[]): boolean {
+  if (!Array.isArray(value) || value.length !== 2) return false;
+  const [subject, check] = value;
+  if (subject === "unknown") return ["unknown", "inventory", "duplicate_binding"].includes(check);
+  if (!UNIX_SERVICE_CHECKS.has(check) || owner[0] === "unknown") return false;
+  return subject === "other" ||
+    (subject === "fixture" && owner[0] === "other" && owner[1] === "unreviewed_executable");
+}
+
 function ownerDiagnostic(value: any, resident: boolean) {
   const details: unknown = value.ownership_detail;
   if (!Array.isArray(details) || !details.length || details.length > OWNERSHIP_DETAILS.size ||
@@ -1605,10 +1628,12 @@ function ownerDiagnostic(value: any, resident: boolean) {
   const showUnix = rejected && (details.includes("unix_socket_check_failed") || details.includes("snap_socket_check_failed")) &&
     Array.isArray(unix) && unix.length === 2 &&
     (unix.every((v) => v === "unknown") || verifiedOwnerLabels(unix[0], unix[1]));
+  const showService = showUnix && details.includes("unix_socket_check_failed") && validUnixService(value.unix_service, unix);
   return {
     ownership_detail: [...details],
     ...(showTcp ? { tcp_mismatch: [...tcp] } : {}),
     ...(showUnix ? { unix_owner: [...unix] } : {}),
+    ...(showService ? { unix_service: [...value.unix_service] } : {}),
   };
 }
 
@@ -1645,11 +1670,7 @@ function localControlScanDiagnostic(value: any, resident?: any) {
 const MANAGER_SEAL_DETAILS = ["layout", "visible_file", "extra_file", "mount", "mode"];
 const SOCKET_SEAL_DETAILS = ["layout", "namespace", "visible_file", "mount", "mode", "acl"];
 const SOCKET_FAILURE_DETAILS = new Map<string, string[]>([
-  ["manager_helper", [
-    "executable_unverified", "descriptor_scan_failed", "descriptor_changed", "spawn_failed", "timeout", "protocol_error",
-    "process_handle_denied", "process_handle_failed", "listener_handle_denied", "listener_handle_failed",
-    "backing_handle_denied", "backing_handle_failed", "backing_copy_failed",
-  ]],
+  ["manager_helper", LISTENER_HELPER_FAILURES],
   ["manager_inventory", [
     "members_unverified", "owner_changed", "listeners_changed", "unexpected_group", "binding_unavailable", "binding_changed",
   ]],
@@ -1708,6 +1729,7 @@ function validateReport(report: any, failOnCritical = true): any {
   }
   validateGithubArtifactCompatibilityEvidence(report, "report");
   validateHostedEgressEvidence(report);
+  if (typeof report.additional_unix_sockets !== "boolean") fail("Fence additional socket evidence is missing or invalid");
   if (report.mode === "audit" && report.allow_github_artifacts) {
     fail("Fence report cannot enable GitHub artifact compatibility in audit mode");
   }
@@ -1825,6 +1847,8 @@ function validateReady(ready: any, report: any, phase: "setup" | "post" = "setup
     typeof ready.allow_github_artifacts === "boolean" &&
     ready.allow_github_artifacts === report.allow_github_artifacts &&
     ready.hosted_egress_active === report.hosted_egress_active &&
+    typeof ready.additional_unix_sockets === "boolean" &&
+    ready.additional_unix_sockets === report.additional_unix_sockets &&
     ready.policy_hash_schema_version === report.policy_hash_schema_version &&
     ready.policy_hash === report.policy_hash &&
     ready.base_ruleset_hash === report.base_ruleset_hash &&
@@ -3328,7 +3352,7 @@ module.exports = {
   summaryLines,
   validateBundle,
   validatedActionRuntimeSnapshot,
-  validateHostedEgressState,
+  validateIsolationState,
   validateInlineConfig,
   validateLauncherIntegrity,
   validateLauncherParent,
