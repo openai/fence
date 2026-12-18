@@ -1801,6 +1801,34 @@ test("startup and resident owner evidence share one fixed vocabulary", () => {
   }));
   assert.deepEqual(post({ ...scan, path: "fixture_private" }), scan);
   assert.match(startup(scan), /; unix_owner=container\/unreviewed_executable$/);
+  const service = { ...scan, unix_owner: ["other", "unreviewed_executable"] };
+  for (const unix_service of [
+    ["fixture", "timeout"], ["fixture", "host_view"], ["other", "eligibility"],
+    ["other", "descriptor_changed"], ["other", "deadline"], ["unknown", "unknown"],
+    ["unknown", "inventory"], ["unknown", "duplicate_binding"],
+  ]) {
+    const value = { ...service, unix_service };
+    assert.ok(startup(value).endsWith(`; unix_service=${unix_service.join("/")}`));
+    assert.deepEqual(post({ ...value, path: "fixture_private" }), value);
+  }
+  const rejectedService = { ...service, unix_service: ["fixture", "timeout"] };
+  for (const overrides of [
+    { unix_service: ["fixture_private", "timeout"] }, { unix_service: ["fixture", "fixture_private"] },
+    { unix_service: ["fixture", "inventory"] }, { unix_service: ["unknown", "timeout"] },
+    { unix_service: ["fixture", "timeout", "extra"] }, { unix_service: "fixture/timeout" },
+    { unix_owner: undefined }, { unix_owner: scan.unix_owner }, { unix_owner: ["unknown", "unknown"] },
+    { ownership_detail: scan.ownership_detail.with(2, "snap_socket_check_failed") },
+    { ownership_detail: scan.ownership_detail.with(2, "tcp_socket_check_failed") },
+    { status: "unstable" }, { bounds_exceeded: ["filesystem_probes"] },
+    { unavailable_inputs: ["proc", "socket_ownership"] },
+  ]) {
+    const value = { ...rejectedService, ...overrides };
+    assert.doesNotMatch(startup(value), /unix_service|fixture_private/);
+    assert.doesNotMatch(JSON.stringify(post(value)), /unix_service|fixture_private/);
+  }
+  const duplicate = JSON.stringify({ fence_local_control: { ...rejectedService, startup_check: "initial_host" } })
+    .replace('"unix_service":', '"unix_service":[],"unix_service":');
+  assert.doesNotMatch(localControlDiagnosticFromJournal(duplicate), /unix_service/);
   const tcp = {
     ...scan, ownership_detail: scan.ownership_detail.with(2, "tcp_socket_check_failed"),
     tcp_mismatch: ["loopback", "container", "unreviewed_executable"],

@@ -90,7 +90,7 @@ grep -Fq "Fence resident service exited while the Action was waiting for readine
 grep -Eq "^::error::Fence could not verify readiness: .*unavailable=socket_ownership; bounds=none; startup_check=$ownership_check; ownership_detail=([a-z_]+,)*identity_not_reviewed(,[a-z_]+)*,tcp_socket_check_failed,executable_unverified(,[a-z_]+)*; tcp_mismatch=loopback/other/unreviewed_executable \(local_control_inventory_unavailable\)" "$stderr" ||
   die "Action setup did not report the unreviewed owner in the expected startup check"
 node script/lib/integration_diagnostics.cts "fence-$ownership_invocation.service" 2>/dev/null |
-  grep -Eq "startup_check=$ownership_check; ownership_detail=.*tcp_socket_check_failed,executable_unverified.*; tcp_mismatch=loopback/other/unreviewed_executable " ||
+  grep -E "startup_check=$ownership_check; ownership_detail=.*tcp_socket_check_failed,executable_unverified.*; tcp_mismatch=loopback/other/unreviewed_executable " >/dev/null ||
   die "Integration diagnostics did not preserve the rejected TCP owner evidence"
 echo "Integration startup diagnostic verified"
 
@@ -438,5 +438,24 @@ grep -qx "LoadState=loaded" <<<"$runtime_failure_status"
 grep -qx "ActiveState=failed" <<<"$runtime_failure_status"
 grep -qx "Result=exit-code" <<<"$runtime_failure_status"
 grep -qx "ExecMainStatus=1" <<<"$runtime_failure_status"
+
+# A private temporary directory gives the disposable service a different
+# mount namespace. It must fail the host view check before any lockdown.
+script/test-unix-isolation prepare-private-view
+service_invocation=action-startup-unix-service
+service_exit=0
+INPUT_INVOCATION_ID="$service_invocation" GITHUB_STATE="$temporary_directory/service-state" \
+  GITHUB_STEP_SUMMARY="$summary" node action/main.cts >"$stdout" 2>"$stderr" || service_exit=$?
+[[ "$service_exit" == 1 && ! -e "/run/fence/$service_invocation/ready.json" ]] ||
+  die "Action setup unexpectedly accepted a separate service namespace"
+grep -Eq "^::error::Fence could not verify readiness: .*startup_check=$ownership_check; ownership_detail=.*; unix_owner=other/unreviewed_executable; unix_service=fixture/host_view \(local_control_inventory_unavailable\)" "$stderr" ||
+  die "Action setup did not identify the failed Unix service check"
+node script/lib/integration_diagnostics.cts "fence-$service_invocation.service" 2>/dev/null |
+  grep -F "unix_owner=other/unreviewed_executable; unix_service=fixture/host_view " >/dev/null ||
+  die "Integration diagnostics did not preserve the failed Unix service check"
+if grep -Fq "example-isolation-fixture" "$stdout" "$stderr" "$summary"; then
+  die "Action setup disclosed the Unix service fixture"
+fi
+echo "Verified failed Unix service check before readiness"
 
 echo -e "${GREEN}Action setup-failure evidence verified:${OFF} invalid inputs fail before mutation and source startup failures remain observable"

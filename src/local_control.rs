@@ -324,6 +324,8 @@ pub struct LocalControlObservation {
     #[serde(skip)]
     unix_owner: Option<tcp_mismatch::Rejection>,
     #[serde(skip)]
+    unix_service: Option<additional::Diagnostic>,
+    #[serde(skip)]
     hosted_guard_failure: Option<OwnershipDetail>,
 }
 
@@ -354,6 +356,8 @@ pub(crate) struct LocalControlScanDiagnostic {
     tcp_mismatch: Option<TcpMismatch>,
     #[serde(skip_serializing_if = "Option::is_none")]
     unix_owner: Option<tcp_mismatch::Rejection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unix_service: Option<additional::Diagnostic>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -453,6 +457,9 @@ impl LocalControlObservation {
             unix_owner: self.unix_owner.filter(|_| {
                 rejected(OwnershipDetail::UnixSocketCheckFailed)
                     || rejected(OwnershipDetail::SnapSocketCheckFailed)
+            }),
+            unix_service: self.unix_service.filter(|_| {
+                self.unix_owner.is_some() && rejected(OwnershipDetail::UnixSocketCheckFailed)
             }),
             ownership_detail: details,
         }
@@ -1558,7 +1565,7 @@ struct PrivateSnapshot {
     publications: BTreeMap<u64, Publication>,
     // Evidence only. Excluded from the stability key and the public inventory.
     tcp_mismatch: Option<TcpMismatch>,
-    unix_owner: Option<tcp_mismatch::Rejection>,
+    unix_rejections: BTreeMap<u64, tcp_mismatch::Rejection>,
     ubuntu26: bool,
     acpi_unreachable: bool,
     manager_unreachable: bool,
@@ -1611,7 +1618,7 @@ impl PrivateSnapshot {
             hosted_sockets: [None, None],
             publications: BTreeMap::new(),
             tcp_mismatch: None,
-            unix_owner: None,
+            unix_rejections: BTreeMap::new(),
             ubuntu26: false,
             acpi_unreachable: false,
             manager_unreachable: false,
@@ -2710,13 +2717,11 @@ where
         let mut second = capture();
         let stable =
             first.security_relevant_stability_key() == second.security_relevant_stability_key();
-        let additional_failed = context.is_some_and(|(tools, check, deadline)| {
-            tools.additional.as_ref().is_some_and(|guard| {
-                guard
-                    .check_pair(tools, check, deadline, &mut first, &mut second, stable)
-                    .is_err()
-            })
+        let additional = context.and_then(|(tools, check, deadline)| {
+            let guard = tools.additional.as_ref()?;
+            Some(guard.check_pair(tools, check, deadline, &mut first, &mut second, stable))
         });
+        let additional_failed = additional.as_ref().is_some_and(Result::is_err);
         let binding = hosted
             .as_ref()
             .map(|scan| scan.check_pair(&first, &second, retry, attempt));
@@ -2755,6 +2760,14 @@ where
             {
                 continue;
             }
+            let (unix_owner, unix_service) = if stable && status == ObservationStatus::Unavailable {
+                let checked = additional.is_some();
+                let (owner, service) =
+                    additional::rejection(&first, &last, additional.and_then(Result::err)).unzip();
+                (owner, service.filter(|_| checked))
+            } else {
+                (None, None)
+            };
             return LocalControlObservation {
                 status: if stable {
                     status
@@ -2767,11 +2780,8 @@ where
                 limits: LocalControlLimits::reviewed(),
                 snapshot,
                 tcp_mismatch,
-                unix_owner: if first.unix_owner == last.unix_owner {
-                    first.unix_owner
-                } else {
-                    Some(tcp_mismatch::UNKNOWN)
-                },
+                unix_owner,
+                unix_service,
                 socket_probe_failure: socket_access.first_probe_failure(),
                 hosted_guard_failure: None,
             };
@@ -2786,6 +2796,7 @@ where
         snapshot: public_snapshot(last),
         tcp_mismatch: None,
         unix_owner: None,
+        unix_service: None,
         socket_probe_failure: socket_access.first_probe_failure(),
         hosted_guard_failure: None,
     }
@@ -3182,15 +3193,19 @@ fn collect_private_snapshot(
 
     // Capture only the retained rows. Never attribute an inaccessible socket's
     // failed executable check to a different, reachable listener.
-    let unix_owner = unix_listeners
+    let unix_rejections = unix_listeners
         .iter()
-        .filter_map(|row| scan.rejected_executables.get(&row.socket_inode).copied())
-        .reduce(|a, b| if a == b { a } else { tcp_mismatch::UNKNOWN });
+        .filter_map(|row| {
+            scan.rejected_executables
+                .get_key_value(&row.socket_inode)
+                .map(|(&id, &reason)| (id, reason))
+        })
+        .collect();
     PrivateSnapshot {
         additional,
         hosted_sockets,
         publications,
-        unix_owner,
+        unix_rejections,
         tcp_mismatch,
         ubuntu26,
         acpi_unreachable,
@@ -5845,6 +5860,7 @@ mod tests {
             hosted_guard_failure: None,
             tcp_mismatch: None,
             unix_owner: None,
+            unix_service: None,
             snapshot: LocalControlSnapshot {
                 docker_daemon: None,
                 ubuntu26: false,
@@ -5911,13 +5927,13 @@ mod tests {
         assert_eq!(error.code, "local_control_inventory_unreviewed_reduction");
     }
 
-    fn empty_private() -> PrivateSnapshot {
+    pub(super) fn empty_private() -> PrivateSnapshot {
         PrivateSnapshot {
             additional: additional::Candidates::default(),
             hosted_sockets: [None, None],
             publications: BTreeMap::new(),
             tcp_mismatch: None,
-            unix_owner: None,
+            unix_rejections: BTreeMap::new(),
             ubuntu26: false,
             acpi_unreachable: false,
             manager_unreachable: false,
@@ -8485,14 +8501,17 @@ mod tests {
             .key
             .canonical_executable = UNREVIEWED_EXECUTABLE_PATH.into();
         rejected.unix_listeners[0].ownership_complete = false;
-        rejected.unix_owner = Some((
-            tcp_mismatch::Role::Container,
-            ExecutableFailure::UnreviewedExecutable,
-        ));
+        rejected.unix_rejections.insert(
+            rejected.unix_listeners[0].socket_inode,
+            (
+                tcp_mismatch::Role::Container,
+                ExecutableFailure::UnreviewedExecutable,
+            ),
+        );
         for conflict in [false, true] {
             let mut next = rejected.clone();
             if conflict {
-                next.unix_owner = None;
+                next.unix_rejections.clear();
             }
             let observed = observe_samples([rejected.clone(), next]);
             assert_eq!(observed.attempts, 1);

@@ -227,7 +227,7 @@ function localControlDiagnosticFromJournal(output: string, expectedStatus?: stri
         return `${summary}; socket_probe_failure=${diagnostic.socket_probe_failure}`;
       }
       const { startup_check } = record;
-      const { ownership_detail, tcp_mismatch, unix_owner } = diagnostic;
+      const { ownership_detail, tcp_mismatch, unix_owner, unix_service } = diagnostic;
       if (STARTUP_OWNERSHIP_CHECKS.has(startup_check) && ownership_detail) {
         const hosted = ownership_detail.filter((reason) => HOSTED_OWNERSHIP_DETAILS.has(reason));
         const canonical = JSON.stringify(document) === line;
@@ -239,7 +239,8 @@ function localControlDiagnosticFromJournal(output: string, expectedStatus?: stri
         const suffix = hosted[0] === "hosted_listener_timeout" && HOSTED_AFTER_TIMEOUT.has(after)
           ? `; hosted_listener_after_timeout=${after}`
           : canonical ? (tcp_mismatch ? `; tcp_mismatch=${tcp_mismatch.join("/")}` : "") +
-            (unix_owner ? `; unix_owner=${unix_owner.join("/")}` : "") : "";
+            (unix_owner ? `; unix_owner=${unix_owner.join("/")}` : "") +
+            (unix_service ? `; unix_service=${unix_service.join("/")}` : "") : "";
         return `${summary}; startup_check=${startup_check}; ownership_detail=${ownership_detail.join(",")}${suffix}`;
       }
       return summary;

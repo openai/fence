@@ -41,10 +41,11 @@ def root(*args):
                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def prepare():
+def prepare(private_view):
     root("/usr/bin/mkdir", "-m", "0755", "--", DIRECTORY)
     root("/usr/bin/systemd-run", "--quiet", "--unit=example-isolation-fixture",
          "--property=RuntimeMaxSec=900", "--property=Type=exec",
+         *(["--property=PrivateTmp=yes"] if private_view else []),
          "--", "/usr/bin/python3", "-I", "-S", "-c", SERVICE, PRIMARY)
     deadline = time.monotonic() + 10
     while not PRIMARY.is_socket() and time.monotonic() < deadline:
@@ -70,8 +71,8 @@ def main():
             and os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("CI") == "true"
             and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
             and os.geteuid() != 0 and pwd.getpwuid(os.geteuid()).pw_name == "runner")
-    if sys.argv[1:] == ["prepare"]:
-        prepare()
+    if sys.argv[1:] in (["prepare"], ["prepare-private-view"]):
+        prepare(sys.argv[1] == "prepare-private-view")
         check_access(False)
         print("Verified initial runner access through both fixture names")
         return

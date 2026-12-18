@@ -95,7 +95,7 @@ On Azure Ubuntu 24.04 and 26.04, Fence automatically checks for the [hosted prox
 
 Fence checks for a late proxy during startup. If it can't verify the listener in time, setup fails. The [hosted diagnostics](docs/troubleshooting.md#incomplete-socket-inventory) describe what Fence could verify.
 
-On Ubuntu 24.04 and 26.04, a new local service can pass startup if Fence can [verify its Unix socket](docs/v0.md#additional-unix-services). Block mode denies runner access to that socket. Audit mode warns once and leaves access unchanged. A missing owner, a new owner on a protected socket or a later change still fails the job.
+On Ubuntu 24.04 and 26.04, a new local service can pass startup if Fence can [verify its Unix socket](docs/v0.md#additional-unix-services). Block mode denies runner access to that socket. Audit mode warns once and leaves access unchanged. A missing owner, a new owner on a protected socket or a later change still fails the job. See [socket diagnostics](docs/troubleshooting.md#incomplete-socket-inventory) to identify the failed check without exposing runner details.
 
 ## Docker 🐳
 

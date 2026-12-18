@@ -2,18 +2,132 @@
 //! Private identities are never serialized. A guard can be established only once.
 
 use super::{
-    Binding, MANAGER_PINS, ParsedUnixListener, PrivateOwner, PrivateUnixListener, ProcessPin,
-    SOCKET_PROBE_TIMEOUT, StartupCheck, TrustedExecutableSet, UNREVIEWED_EXECUTABLE_PATH,
-    UnixNameKind, UnixSocketType, domain_hash, hosted_pair, kernel_bindings, listener_files_from,
-    observe_cgroup, observe_process, packaged_service_identity, read_bounded, reviewed_cgroup,
+    Binding, HelperFailure, MANAGER_PINS, ParsedUnixListener, PrivateOwner, PrivateSnapshot,
+    PrivateUnixListener, ProcessPin, SOCKET_PROBE_TIMEOUT, StartupCheck, TrustedExecutableSet,
+    UNREVIEWED_EXECUTABLE_PATH, UnixNameKind, UnixSocketType, domain_hash, hosted_pair,
+    kernel_bindings, listener_files_from, observe_cgroup, observe_process,
+    packaged_service_identity, read_bounded, reviewed_cgroup, tcp_mismatch, unix_name_sha256,
 };
 use crate::hosted_runner::unix_exposure::{MAX_ADDITIONAL, independent_path, independent_service};
+use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::sync::OnceLock;
 use std::time::Instant;
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Subject {
+    Fixture,
+    Other,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Check {
+    Eligibility,
+    Inventory,
+    Process,
+    Privileges,
+    HostView,
+    Service,
+    Executable,
+    Binding,
+    BackingFile,
+    Recheck,
+    DuplicateBinding,
+    Deadline,
+    Unknown,
+    #[serde(untagged)]
+    Helper(HelperFailure),
+}
+
+impl Check {
+    fn helper(reason: HelperFailure, scan_deadline: Instant, helper_deadline: Instant) -> Self {
+        if reason == HelperFailure::Timeout && scan_deadline <= helper_deadline {
+            Self::Deadline
+        } else {
+            Self::Helper(reason)
+        }
+    }
+}
+
+// The private key is only for joining a failed proof to its own retained row.
+// Only the two closed labels in Diagnostic can leave the collector.
+pub(super) struct Failure(Option<u64>, Check);
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+pub(super) struct Diagnostic(Subject, Check);
+
+// Match both fixture markers. This is a diagnostic hint, never an identity check.
+fn subject(row: &PrivateUnixListener, rejection: tcp_mismatch::Rejection) -> Subject {
+    let [owner] = &row.owners[..] else {
+        return Subject::Unknown;
+    };
+    if owner.process_pins.len() != 1
+        || owner.key.uid != 0
+        || owner.key.cgroup_fingerprint.is_none()
+        || !reviewed_cgroup(&owner.key.unified_cgroup)
+    {
+        return Subject::Unknown;
+    }
+    let fixture_role = (
+        tcp_mismatch::Role::Other,
+        tcp_mismatch::Reason::UnreviewedExecutable,
+    );
+    match (
+        row.name_sha256 == unix_name_sha256(b"/run/example-isolation-fixture/listener"),
+        owner.key.unified_cgroup == "/system.slice/example-isolation-fixture.service",
+    ) {
+        (true, true) if rejection == fixture_role => Subject::Fixture,
+        (false, false) => Subject::Other,
+        _ => Subject::Unknown,
+    }
+}
+
+pub(super) fn rejection(
+    first: &PrivateSnapshot,
+    second: &PrivateSnapshot,
+    failure: Option<Failure>,
+) -> Option<(tcp_mismatch::Rejection, Diagnostic)> {
+    // Successful proofs have already removed their rows. On a failed proof,
+    // other candidates may still be present, including some that passed.
+    let target = failure.as_ref().and_then(|f| f.0);
+    let mut rejected = second.unix_listeners.iter().filter_map(|row| {
+        let id = row.socket_inode;
+        if target.is_some_and(|socket| socket != id) {
+            return None;
+        }
+        let a = first.unix_rejections.get(&id);
+        let b = second.unix_rejections.get(&id);
+        let owner = if a == b { *b? } else { tcp_mismatch::UNKNOWN };
+        Some((owner, row))
+    });
+    let (mut owner, row) = rejected.next()?;
+    let mut unique = true;
+    for (other, _) in rejected {
+        unique = false;
+        if owner != other {
+            owner = tcp_mismatch::UNKNOWN;
+        }
+    }
+    let unknown = Diagnostic(Subject::Unknown, Check::Unknown);
+    let detail = match failure {
+        Some(Failure(None, check)) => Diagnostic(Subject::Unknown, check),
+        // Acquisition failures skip the entire proof, including projection.
+        _ if !first.unavailable_inputs.is_empty() || !unique || owner == tcp_mismatch::UNKNOWN => {
+            unknown
+        }
+        _ => match subject(row, owner) {
+            Subject::Unknown => unknown,
+            source => Diagnostic(source, failure.map_or(Check::Eligibility, |f| f.1)),
+        },
+    };
+    Some((owner, detail))
+}
 
 #[derive(Clone, Eq, PartialEq)]
 struct Candidate {
@@ -100,82 +214,98 @@ struct Identity {
 }
 
 impl Candidate {
-    fn measure(&self) -> Option<Identity> {
+    fn measure(&self) -> Result<Identity, Check> {
         let pid = self.process.pid;
         let root = std::path::PathBuf::from(format!("/proc/{pid}"));
-        let status = read_bounded(&root.join("status"), 16 * 1024).ok()?;
-        let executable = fs::read_link(root.join("exe")).ok()?;
+        let status = read_bounded(&root.join("status"), 16 * 1024).map_err(|_| Check::Process)?;
+        let executable = fs::read_link(root.join("exe")).map_err(|_| Check::Executable)?;
         let service = observe_cgroup(&root);
-        let (process, _) = observe_process(&root, false, pid).ok()?;
-        if process.pin(pid) != self.process
-            || process.uid != 0
+        let (process, _) = observe_process(&root, false, pid).map_err(|_| Check::Process)?;
+        if process.pin(pid) != self.process {
+            return Err(Check::Process);
+        }
+        if process.uid != 0
             || !hosted_pair::root_uids(&status)
             || !status
                 .split(|b| *b == b'\n')
                 .any(|line| line == b"PPid:\t1")
-            || !hosted_pair::shares_host_view(&root).ok()?
-            || !service.reviewed
+        {
+            return Err(Check::Privileges);
+        }
+        if !hosted_pair::shares_host_view(&root).map_err(|_| Check::HostView)? {
+            return Err(Check::HostView);
+        }
+        if !service.reviewed
             || service.unified_cgroup != self.unit
             || service.fingerprint.as_ref() != Some(&self.cgroup)
-            || !independent_service(executable.to_str()?, &self.unit)
-            || domain_hash(
-                b"fence-executable-path-v1\0",
-                executable.as_os_str().as_bytes(),
-            ) != self.executable
-            || packaged_service_identity(&executable).ok()?
+            || !independent_service(executable.to_str().ok_or(Check::Executable)?, &self.unit)
+        {
+            return Err(Check::Service);
+        }
+        if domain_hash(
+            b"fence-executable-path-v1\0",
+            executable.as_os_str().as_bytes(),
+        ) != self.executable
+            || packaged_service_identity(&executable).map_err(|_| Check::Executable)?
                 != (
                     self.process.executable_device,
                     self.process.executable_inode,
                 )
         {
-            return None;
+            return Err(Check::Executable);
         }
-        let file = fs::symlink_metadata(&executable).ok()?;
-        let unit = fs::symlink_metadata(format!("/sys/fs/cgroup{}", self.unit)).ok()?;
-        if !unit.is_dir()
-            || unit.uid() != 0
-            || unit.gid() != 0
-            || unit.mode() & 0o022 != 0
-            || file.nlink() != 1
+        let file = fs::symlink_metadata(&executable).map_err(|_| Check::Executable)?;
+        let unit = fs::symlink_metadata(format!("/sys/fs/cgroup{}", self.unit))
+            .map_err(|_| Check::Service)?;
+        if !unit.is_dir() || unit.uid() != 0 || unit.gid() != 0 || unit.mode() & 0o022 != 0 {
+            return Err(Check::Service);
+        }
+        if file.nlink() != 1
             || (file.dev(), file.ino())
                 != (
                     self.process.executable_device,
                     self.process.executable_inode,
                 )
         {
-            return None;
+            return Err(Check::Executable);
         }
-        let binding =
-            kernel_bindings(&self.path, &BTreeSet::from([self.socket]))?.remove(&self.socket)?;
+        let binding = kernel_bindings(&self.path, &BTreeSet::from([self.socket]))
+            .and_then(|mut bindings| bindings.remove(&self.socket))
+            .ok_or(Check::Binding)?;
         if matches!(binding.cookie, 0 | u64::MAX) {
-            return None;
+            return Err(Check::Binding);
         }
-        Some(Identity {
+        Ok(Identity {
             binding,
             unit: (unit.dev(), unit.ino()),
             executable_change: (file.ctime(), file.ctime_nsec()),
         })
     }
 
-    fn pin(&self, tools: &TrustedExecutableSet, deadline: Instant) -> Option<Pinned> {
+    fn pin(&self, tools: &TrustedExecutableSet, deadline: Instant) -> Result<Pinned, Check> {
         let original = self.measure()?;
         // The owner travels over the same private channel as the descriptor.
-        let mut cmd = tools.hosted_file_command().ok()?;
+        let mut cmd = tools
+            .hosted_file_command()
+            .map_err(|_| Check::Helper(HelperFailure::ExecutableUnverified))?;
         cmd.args(["-e", "my $owner;", "-e", MANAGER_PINS]);
+        let helper_deadline = Instant::now() + SOCKET_PROBE_TIMEOUT;
         let file = listener_files_from(
             &mut cmd,
             self.process.pid,
             &BTreeSet::from([self.socket]),
-            deadline.min(Instant::now() + SOCKET_PROBE_TIMEOUT),
+            deadline.min(helper_deadline),
         )
-        .ok()?
-        .remove(&self.socket)?;
+        .map_err(|reason| Check::helper(reason, deadline, helper_deadline))?
+        .remove(&self.socket)
+        .ok_or(Check::Helper(HelperFailure::ProtocolError))?;
         let pin = Pinned {
             candidate: self.clone(),
             original,
             file,
         };
-        pin.matches(self).then_some(pin)
+        pin.verify(self)?;
+        Ok(pin)
     }
 }
 
@@ -186,29 +316,26 @@ struct Pinned {
 }
 
 impl Pinned {
-    fn matches(&self, row: &Candidate) -> bool {
-        let check = || {
-            if row != &self.candidate || row.measure()? != self.original {
-                return None;
+    fn verify(&self, row: &Candidate) -> Result<(), Check> {
+        if row != &self.candidate || row.measure()? != self.original {
+            return Err(Check::Recheck);
+        }
+        let binding = self.original.binding;
+        let identity = (binding.device, u64::from(binding.inode));
+        for meta in [
+            self.file.metadata().map_err(|_| Check::BackingFile)?,
+            fs::symlink_metadata(&row.path).map_err(|_| Check::BackingFile)?,
+        ] {
+            if !meta.file_type().is_socket()
+                || meta.uid() != 0
+                || meta.gid() != 0
+                || meta.nlink() != 1
+                || (meta.dev(), meta.ino()) != identity
+            {
+                return Err(Check::BackingFile);
             }
-            let binding = self.original.binding;
-            let identity = (binding.device, u64::from(binding.inode));
-            for meta in [
-                self.file.metadata().ok()?,
-                fs::symlink_metadata(&row.path).ok()?,
-            ] {
-                if !meta.file_type().is_socket()
-                    || meta.uid() != 0
-                    || meta.gid() != 0
-                    || meta.nlink() != 1
-                    || (meta.dev(), meta.ino()) != identity
-                {
-                    return None;
-                }
-            }
-            Some(())
-        };
-        check().is_some()
+        }
+        Ok(())
     }
 }
 
@@ -253,7 +380,7 @@ impl AdditionalSockets {
         first: &mut super::PrivateSnapshot,
         second: &mut super::PrivateSnapshot,
         stable: bool,
-    ) -> Result<(), ()> {
+    ) -> Result<(), Failure> {
         for sample in [&*first, &*second] {
             if !sample.bounds_exceeded.is_empty()
                 || !sample.unavailable_inputs.is_empty()
@@ -265,7 +392,7 @@ impl AdditionalSockets {
             }
         }
         if first.additional != second.additional || !self.matches_inventory(&second.additional) {
-            return Err(());
+            return Err(Failure(None, Check::Inventory));
         }
         if !stable {
             return Ok(());
@@ -297,13 +424,16 @@ impl AdditionalSockets {
         check: Option<StartupCheck>,
         rows: &Candidates,
         deadline: Instant,
-        mut capture: impl FnMut(&Candidate) -> Option<Pinned>,
-    ) -> Result<(), ()> {
+        mut capture: impl FnMut(&Candidate) -> Result<Pinned, Check>,
+    ) -> Result<(), Failure> {
         if let Some(pins) = self.initial.get() {
             for (name, (row, _)) in &rows.0 {
-                if !pins.get(name).is_some_and(|pin| pin.matches(row)) || Instant::now() >= deadline
-                {
-                    return Err(());
+                pins.get(name)
+                    .ok_or(Failure(None, Check::Inventory))?
+                    .verify(row)
+                    .map_err(|check| Failure(Some(row.socket), check))?;
+                if Instant::now() >= deadline {
+                    return Err(Failure(Some(row.socket), Check::Deadline));
                 }
             }
             return Ok(());
@@ -312,30 +442,33 @@ impl AdditionalSockets {
             check,
             Some(StartupCheck::InitialHost | StartupCheck::InitialInventory)
         ) {
-            return Err(());
+            return Err(Failure(None, Check::Inventory));
         }
         let mut pins = BTreeMap::new();
         let mut cookies = BTreeSet::new();
         let mut files = BTreeSet::new();
         for (name, (row, _)) in &rows.0 {
-            let pin = capture(row).ok_or(())?;
+            let pin = capture(row).map_err(|check| Failure(Some(row.socket), check))?;
             let binding = pin.original.binding;
-            if !cookies.insert(binding.cookie)
-                || !files.insert((binding.device, binding.inode))
-                || Instant::now() >= deadline
-            {
-                return Err(());
+            if !cookies.insert(binding.cookie) || !files.insert((binding.device, binding.inode)) {
+                return Err(Failure(None, Check::DuplicateBinding));
+            }
+            if Instant::now() >= deadline {
+                return Err(Failure(Some(row.socket), Check::Deadline));
             }
             pins.insert(name.clone(), pin);
         }
-        self.initial.set(pins).map_err(|_| ())
+        self.initial
+            .set(pins)
+            .map_err(|_| Failure(None, Check::Inventory))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::{tests::private_owner, unix_name_sha256};
+    use super::super::tests::{empty_private, private_owner};
     use super::*;
+    use serde_json::json;
 
     fn listener(id: u64) -> ParsedUnixListener {
         let path = format!("/run/example-{id}.socket");
@@ -376,6 +509,133 @@ mod tests {
                 },
                 executable_change: (1, 2),
             },
+        }
+    }
+
+    // Two distinct listeners with identical public executable labels.
+    fn candidates() -> PrivateSnapshot {
+        let mut sample = empty_private();
+        for id in [1, 2] {
+            let mut row = listener(id);
+            let mut holder = owner();
+            if id == 1 {
+                row.raw_name = "/run/example-isolation-fixture/listener".into();
+                row.name_sha256 = unix_name_sha256(row.raw_name.as_bytes());
+                holder.key.unified_cgroup =
+                    "/system.slice/example-isolation-fixture.service".into();
+            }
+            sample
+                .additional
+                .consider(&row, std::slice::from_ref(&holder), true);
+            sample.unix_rejections.insert(
+                id,
+                (
+                    tcp_mismatch::Role::Other,
+                    tcp_mismatch::Reason::UnreviewedExecutable,
+                ),
+            );
+            sample.unix_listeners.push(PrivateUnixListener {
+                socket_inode: id,
+                name_sha256: row.name_sha256,
+                name_kind: row.name_kind,
+                socket_type: row.socket_type,
+                owners: vec![holder],
+                ownership_complete: false,
+            });
+        }
+        sample
+    }
+
+    #[test]
+    fn helper_timeouts_report_the_limiting_deadline_only() {
+        let early = Instant::now();
+        let late = early + SOCKET_PROBE_TIMEOUT;
+        assert_eq!(
+            Check::helper(HelperFailure::Timeout, early, late),
+            Check::Deadline
+        );
+        assert_eq!(
+            Check::helper(HelperFailure::Timeout, late, early),
+            Check::Helper(HelperFailure::Timeout)
+        );
+        assert_eq!(
+            Check::helper(HelperFailure::DescriptorChanged, early, late),
+            Check::Helper(HelperFailure::DescriptorChanged)
+        );
+    }
+
+    #[test]
+    fn failed_proof_names_only_its_own_listener_and_first_check() {
+        let rows = candidates();
+        for (id, subject) in [(1, "fixture"), (2, "other")] {
+            let guard = AdditionalSockets::default();
+            let failure = guard
+                .verify(
+                    Some(StartupCheck::InitialInventory),
+                    &rows.additional,
+                    Instant::now() + SOCKET_PROBE_TIMEOUT,
+                    |row| {
+                        if row.socket == id {
+                            Err(Check::Helper(HelperFailure::Timeout))
+                        } else {
+                            Ok(pin(row))
+                        }
+                    },
+                )
+                .unwrap_err();
+            let labels = rejection(&rows, &rows, Some(failure)).unwrap();
+            assert_eq!(
+                json!(labels),
+                json!([["other", "unreviewed_executable"], [subject, "timeout"]])
+            );
+            assert!(guard.initial.get().is_none());
+        }
+        let inventory = rejection(&rows, &rows, Some(Failure(None, Check::Inventory))).unwrap();
+        assert_eq!(json!(inventory.1), json!(["unknown", "inventory"]));
+    }
+
+    #[test]
+    fn verified_fixture_cannot_mask_an_unrelated_rejection() {
+        let mut rows = candidates();
+        let ambiguous = rejection(&rows, &rows, None).unwrap();
+        assert_eq!(json!(ambiguous.1), json!(["unknown", "unknown"]));
+        rows.additional.0.retain(|_, (row, _)| row.socket == 1);
+        rows.additional.project(&mut rows.unix_listeners);
+        let other = rejection(&rows, &rows, None).unwrap();
+        assert_eq!(json!(other.1), json!(["other", "eligibility"]));
+        assert!(rejection(&rows, &rows, Some(Failure(Some(1), Check::Process))).is_none());
+        rows.unix_listeners.clear();
+        assert!(rejection(&rows, &rows, None).is_none());
+    }
+
+    #[test]
+    fn conflicting_fixture_markers_and_owner_evidence_stay_unknown() {
+        let mut rows = candidates();
+        rows.unix_listeners.truncate(1);
+        let diagnostic =
+            |a: &PrivateSnapshot, b: &PrivateSnapshot| json!(rejection(a, b, None).unwrap().1);
+        assert_eq!(diagnostic(&rows, &rows), json!(["fixture", "eligibility"]));
+        let mut other = rows.clone();
+        other.unix_rejections.clear();
+        assert!(rows.security_relevant_stability_key() == other.security_relevant_stability_key());
+        assert_eq!(diagnostic(&rows, &other), json!(["unknown", "unknown"]));
+        for change in 0..4 {
+            let mut changed = rows.clone();
+            let row = &mut changed.unix_listeners[0];
+            match change {
+                0 => row.name_sha256 = listener(3).name_sha256,
+                1 => row.owners[0].key.unified_cgroup = owner().key.unified_cgroup,
+                2 => {
+                    changed
+                        .unavailable_inputs
+                        .insert(super::super::UnavailableReason::SocketOwnership);
+                }
+                _ => row.owners.push(owner()),
+            }
+            assert_eq!(
+                diagnostic(&changed, &changed),
+                json!(["unknown", "unknown"])
+            );
         }
     }
 
@@ -439,8 +699,9 @@ mod tests {
                     Some(StartupCheck::InitialInventory),
                     &rows,
                     deadline,
-                    |row| Some(pin(row)),
+                    |row| Ok(pin(row)),
                 )
+                .map_err(|failure| failure.1)
                 .unwrap();
             assert!(guard.matches_inventory(&rows));
             assert!(!guard.matches_inventory(&sample(count + 1)));
@@ -486,15 +747,21 @@ mod tests {
             let result = guard.verify(Some(StartupCheck::InitialHost), &rows, deadline, |row| {
                 let mut pin = pin(row);
                 match case {
-                    0 if !first => return None,
+                    0 if !first => return Err(Check::Helper(HelperFailure::Timeout)),
                     1 => pin.original.binding.cookie = 10,
                     2 => pin.original.binding.inode = 10,
                     _ => (),
                 }
                 first = false;
-                Some(pin)
+                Ok(pin)
             });
-            assert!(result.is_err());
+            let expected = [
+                Check::Helper(HelperFailure::Timeout),
+                Check::DuplicateBinding,
+                Check::DuplicateBinding,
+                Check::Deadline,
+            ];
+            assert_eq!(result.map_err(|failure| failure.1), Err(expected[case]));
             assert!(guard.initial.get().is_none());
         }
     }

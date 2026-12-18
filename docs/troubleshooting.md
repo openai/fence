@@ -111,6 +111,10 @@ For an unverified TCP executable, `tcp_mismatch` groups three labels from the sa
 
 For a retained Unix socket, `unix_owner` gives the candidate role and reason from the same failed executable check. Conflicting evidence yields `unknown/unknown`. These hints never authorize an owner.
 
+`unix_service` helps distinguish a failure in Fence's disposable test service (`fixture`) from another listener (`other`). For example, `fixture/host_view` means Fence could not confirm the test service shared the host namespaces and filesystem root. `other/eligibility` means another rejected listener remained outside the separate service checks. `unknown/unknown` means the evidence was ambiguous.
+
+The second label identifies the first failed check. `process`, `privileges`, `service` and `executable` cover owner checks. `binding`, `backing_file` and `recheck` cover the socket and its pinned identity. The file helper uses the same fixed reasons as the manager helper, including `timeout`. `deadline` means the overall observation budget expired during verification. `inventory` and `duplicate_binding` apply to the set and always use `unknown` for the service.
+
 For a `loopback` listener, local clients may still reach the service. A `runner_provisioner` hint matches the exact provisioning unit. The broader `service_addon` hint means the executable was in the optional software tree and associated with a system service. Neither grants access or permits a retry.
 
 - `unreviewed_executable` means the executable was outside the reviewed set.
