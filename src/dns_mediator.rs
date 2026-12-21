@@ -2891,13 +2891,8 @@ impl<R: RuntimeDocumentStore> DnsMediatedAuditSession<R> {
             protection_available: false,
             limitations: &evidence.limitations,
         };
-        // Only audit may recognize a later published port, and only using
-        // Docker identities captured before the workflow regained control.
-        let publications = if mediation.routing.docker_dns == DockerDns::Mediated {
-            DockerPublications::capture(&local_control_baseline)
-        } else {
-            None
-        };
+        let publications =
+            mediation.pin_publications(&local_control_baseline, LockdownPosture::Audit);
         if let Err(error) = runtime.publish_readiness(&evidence, &ready) {
             evidence.setup_status = "failed_pre_ready";
             evidence.readiness_status = "not_emitted";
@@ -3326,6 +3321,8 @@ impl<R: RuntimeDocumentStore> DnsMediatedBlockSession<R> {
             protection_available: evidence.protection_available,
             limitations: &evidence.limitations,
         };
+        let posture = scope.lockdown_posture();
+        let publications = mediation.pin_publications(&local_control_baseline, posture);
         if let Err(error) = runtime.publish_readiness(&evidence, &ready) {
             evidence.setup_status = "failed_pre_ready";
             evidence.readiness_status = "not_emitted";
@@ -3336,12 +3333,7 @@ impl<R: RuntimeDocumentStore> DnsMediatedBlockSession<R> {
         }
         mediation.routing.provisional.committed = true;
         lockdown.commit_no_restore();
-        mediation.arm_verifier(
-            lockdown,
-            local_control_baseline,
-            scope.lockdown_posture(),
-            None,
-        );
+        mediation.arm_verifier(lockdown, local_control_baseline, posture, publications);
         let dns_work = BlockDnsWork {
             materialization_requests,
             pending_request: None,

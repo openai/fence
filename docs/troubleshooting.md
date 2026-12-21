@@ -169,7 +169,9 @@ Fence disables Docker and containerd by default. If your job needs containers, k
     container_policy: unsafe_preserve
 ```
 
-Keeping Docker available weakens runner isolation. Image pulls may also require registry, authentication, CDN, or storage destinations in your allowlist.
+Keeping Docker available weakens runner isolation. Start containers after Fence is ready. In block mode, bind [published ports](v0.md#container-lockdown) to loopback explicitly. Fence rejects Docker listeners bound to all interfaces.
+
+If an image pull fails before the container starts, check the registry, authentication, CDN and storage destinations against your allowlist. Add only the exact hosts the pull requires.
 
 ## The Job Reports Critical Drift
 

@@ -198,6 +198,8 @@ jobs:
             allow_github_artifacts: 'false'
             allowlist: |
               *.docker.io
+              ip 192.168.240.2 tcp 8080
+              ip 192.168.240.3 tcp 8080
           - name: github-artifacts
             mode: block
             invocation_id: action-github-artifacts
@@ -358,8 +360,8 @@ jobs:
         if: ${{ always() && steps.pressure.outcome == 'success' }}
         run: script/test-socket-pressure verify "${{ matrix.scenario.mode }}"
 
-      - name: verify Docker Compose after CPU pressure
-        if: matrix.scenario.pressure
+      - name: verify Docker access and published ports
+        if: matrix.scenario.pressure || matrix.scenario.name == 'wildcard-docker'
         run: script/test-compose "${{ matrix.scenario.mode }}" "${{ matrix.scenario.invocation_id }}"
 
       - name: verify access through both names for the separate service

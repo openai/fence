@@ -1,8 +1,8 @@
-//! Audit can preserve Docker without trusting every root TCP listener it adds.
+//! Verify individual published ports when the workflow keeps Docker access.
 //! A publication is private evidence for one snapshot pair, never a baseline rule.
 use super::{
-    BindClass, ParsedTcpListener, PrivateContainer, PrivateOwner, ProcessPin, SERVICES,
-    domain_hash, hosted_pair,
+    BindClass, DockerBindings, ParsedTcpListener, PrivateContainer, PrivateOwner, ProcessPin,
+    SERVICES, domain_hash, hosted_pair,
 };
 use std::net::IpAddr;
 
@@ -37,6 +37,7 @@ pub(super) fn holder<'a>(
     row: &ParsedTcpListener,
     owners: &'a [PrivateOwner],
     complete: bool,
+    bindings: DockerBindings,
     group: u64,
     package: (u64, u64),
 ) -> Option<&'a ProcessPin> {
@@ -45,7 +46,9 @@ pub(super) fn holder<'a>(
     (complete
         && row.socket_uid == 0
         && !matches!(row.port, 0 | 22 | 53)
-        && row.bind_class != BindClass::OtherLocal
+        && (row.bind_class == BindClass::Loopback
+            || (bindings == DockerBindings::LoopbackOrWildcard
+                && row.bind_class == BindClass::Wildcard))
         && row.cgroup_id == Some(group)
         && !matches!(row.cookie, 0 | u64::MAX)
         && owner.process_pins.len() == 1
@@ -130,20 +133,47 @@ mod tests {
         assert!(!child_of(b"PPid: 14\nPPid: 14\nUid: 0 0 0 0\n", 14));
     }
 
-    #[test]
-    fn a_container_service_name_or_a_matching_port_is_insufficient() {
-        let row = hosted_proxy();
+    fn proxy_owner() -> PrivateOwner {
         let mut proxy = private_owner(0, false, &[15]);
         proxy.key.unified_cgroup = SERVICES.common.dockerd.cgroup.into();
         proxy.key.executable_path_fingerprint =
             domain_hash(b"fence-executable-path-v1\0", PROXY.as_bytes());
+        proxy
+    }
+
+    #[test]
+    fn only_audit_accepts_a_wildcard_listener_with_a_matching_owner() {
+        let row = ParsedTcpListener {
+            address: "0.0.0.0".parse().unwrap(),
+            bind_class: BindClass::Wildcard,
+            ..hosted_proxy()
+        };
+        let owners = [proxy_owner()];
+        let eligible = |scope| holder(&row, &owners, true, scope, 41, (7, 9)).is_some();
+        assert!(!eligible(DockerBindings::LoopbackOnly));
+        assert!(eligible(DockerBindings::LoopbackOrWildcard));
+    }
+
+    #[test]
+    fn a_container_service_name_or_a_matching_port_is_insufficient() {
+        for scope in [
+            DockerBindings::LoopbackOnly,
+            DockerBindings::LoopbackOrWildcard,
+        ] {
+            check_holder(scope);
+        }
+    }
+
+    fn check_holder(scope: DockerBindings) {
+        let row = hosted_proxy();
+        let mut proxy = proxy_owner();
         let pins = std::slice::from_ref(&proxy);
         let eligible = |row: &ParsedTcpListener, owners: &[PrivateOwner]| {
-            holder(row, owners, true, 41, (7, 9)).is_some()
+            holder(row, owners, true, scope, 41, (7, 9)).is_some()
         };
         assert!(eligible(&row, pins));
-        assert!(holder(&row, pins, false, 41, (7, 9)).is_none());
-        assert!(holder(&row, pins, true, 41, (7, 10)).is_none());
+        assert!(holder(&row, pins, false, scope, 41, (7, 9)).is_none());
+        assert!(holder(&row, pins, true, scope, 41, (7, 10)).is_none());
         assert!(!eligible(&row, &[]));
         assert!(!eligible(&row, &[proxy.clone(), proxy.clone()]));
         for port in [0, 22, 53] {

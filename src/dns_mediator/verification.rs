@@ -1,6 +1,7 @@
 //! Periodic host proofs. The firewall owner must never wait for a command
 //! which can itself need a reply from the host DNS listener.
 use super::*;
+use crate::local_control::DockerBindings;
 
 pub(super) const WORKER: &str = "host_checks";
 // Matches the maximum age accepted by the Action. A late result cannot
@@ -79,7 +80,27 @@ impl HostChecks {
     }
 }
 
+fn publication_bindings(dns: DockerDns, posture: LockdownPosture) -> Option<DockerBindings> {
+    match (dns, posture) {
+        (DockerDns::Mediated, LockdownPosture::UnsafePreserve) => {
+            Some(DockerBindings::LoopbackOnly)
+        }
+        (DockerDns::Mediated, LockdownPosture::Audit) => Some(DockerBindings::LoopbackOrWildcard),
+        _ => None,
+    }
+}
+
 impl DnsMediationSession {
+    // Capture once before readiness. Only the resident verifier can use these pins.
+    pub(super) fn pin_publications(
+        &self,
+        baseline: &LocalControlSnapshot,
+        posture: LockdownPosture,
+    ) -> Option<DockerPublications> {
+        let bindings = publication_bindings(self.routing.docker_dns, posture)?;
+        DockerPublications::capture(baseline, bindings)
+    }
+
     pub(super) fn arm_verifier(
         &mut self,
         lockdown: SystemLockdownControl,
@@ -295,6 +316,31 @@ impl Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn published_ports_require_mediated_docker_and_explicit_access() {
+        use LockdownPosture::{Audit, StandardBlock, UnsafePreserve};
+
+        for posture in [StandardBlock, UnsafePreserve, Audit] {
+            assert_eq!(
+                publication_bindings(DockerDns::DisabledByPolicy, posture),
+                None
+            );
+            assert_eq!(publication_bindings(DockerDns::Unavailable, posture), None);
+        }
+        assert_eq!(
+            publication_bindings(DockerDns::Mediated, StandardBlock),
+            None
+        );
+        assert_eq!(
+            publication_bindings(DockerDns::Mediated, UnsafePreserve),
+            Some(DockerBindings::LoopbackOnly)
+        );
+        assert_eq!(
+            publication_bindings(DockerDns::Mediated, Audit),
+            Some(DockerBindings::LoopbackOrWildcard)
+        );
+    }
 
     #[test]
     fn only_one_live_round_can_refresh_the_heartbeat() {
