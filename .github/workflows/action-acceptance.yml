@@ -358,8 +358,8 @@ jobs:
         if: ${{ always() && steps.pressure.outcome == 'success' }}
         run: script/test-socket-pressure verify "${{ matrix.scenario.mode }}"
 
-      - name: verify Docker Compose after CPU pressure
-        if: matrix.scenario.pressure
+      - name: verify Docker access and published ports
+        if: matrix.scenario.pressure || matrix.scenario.name == 'wildcard-docker'
         run: script/test-compose "${{ matrix.scenario.mode }}" "${{ matrix.scenario.invocation_id }}"
 
       - name: verify access through both names for the separate service

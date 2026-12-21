@@ -1670,7 +1670,14 @@ enum AcquisitionError {
     TooLarge,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DockerBindings {
+    LoopbackOnly,
+    LoopbackOrWildcard,
+}
+
 pub(crate) struct DockerPublications {
+    bindings: DockerBindings,
     daemon: ProcessPin,
     proxy: File,
     group: File,
@@ -1686,7 +1693,10 @@ struct Publication {
 impl DockerPublications {
     // Absence leaves normal inventory checks in force. A package appearing
     // after readiness cannot grant itself a role.
-    pub(crate) fn capture(baseline: &LocalControlSnapshot) -> Option<Self> {
+    pub(crate) fn capture(
+        baseline: &LocalControlSnapshot,
+        bindings: DockerBindings,
+    ) -> Option<Self> {
         let daemon = baseline.docker_daemon.as_ref()?;
         let proxy = fs::OpenOptions::new()
             .read(true)
@@ -1709,6 +1719,7 @@ impl DockerPublications {
             return None;
         }
         Some(Self {
+            bindings,
             daemon: daemon.clone(),
             proxy,
             group,
@@ -1731,6 +1742,7 @@ impl DockerPublications {
             row,
             owners,
             complete,
+            self.bindings,
             self.group.metadata().ok()?.ino(),
             (package.dev(), package.ino()),
         )?;

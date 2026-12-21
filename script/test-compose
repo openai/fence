@@ -35,14 +35,16 @@ def verify_services():
                 require(response.readline() == b"HTTP/1.0 200 OK\r\n", "service check failed")
 
 
-def verify(mode, runtime, resident, *, running=False):
+def verify(mode, runtime, resident, containers, *, running=False):
+    sudo = "preserved_verified" if mode == "audit" else "disabled_verified"
+
     def sequence():
         report = json.loads((runtime / "report.json").read_bytes())
         health = report["resident_health"]
-        access = "disabled_verified" if mode == "block" else "preserved_verified"
         require(report["mode"] == mode and health["resident_pid"] == resident
                 and health["status"] == "healthy" and report["network_verification_status"] == "verified"
-                and report["container_status"] == report["sudo_status"] == access
+                and report["container_status"] == containers and report["sudo_status"] == sudo
+                and report["protection_available"] is (containers == "disabled_verified")
                 and not report["critical_findings"], "resident verification failed")
         return health["verification_sequence"]
 
@@ -63,7 +65,12 @@ def main():
             and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted",
             "requires a disposable hosted Linux x64 runner")
     mode, invocation = sys.argv[1:]
-    require(mode in ("audit", "block") and invocation == f"action-cpu-pressure-{mode}", "invalid scenario")
+    containers = {
+        ("block", "action-cpu-pressure-block"): "disabled_verified",
+        ("block", "action-wildcard-docker"): "preserved_unsafe",
+        ("audit", "action-cpu-pressure-audit"): "preserved_verified",
+    }.get((mode, invocation))
+    require(containers is not None, "invalid scenario")
     runtime = Path("/run/fence") / invocation
     resident = json.loads((runtime / "ready.json").read_bytes())["resident_health"]["resident_pid"]
 
@@ -74,9 +81,9 @@ def main():
         Path("compose.json").write_text(json.dumps({"services": {"one": service, "two": service}}))
         Path("Dockerfile").write_text("FROM scratch\nCOPY server /server\nUSER 65534:65534\nENTRYPOINT [\"/server\"]\n")
         compose("config", "--quiet")
-        if mode == "block":
+        if containers == "disabled_verified":
             compose("ps", denied=True)
-            verify(mode, runtime, resident)
+            verify(mode, runtime, resident, containers)
             print("Verified Docker denial across two resident checks")
             return
 
@@ -103,11 +110,11 @@ int main(void) {
         compose("build")
         try:
             compose("up", "-d", "--no-build", "--pull", "never", "--wait", "--wait-timeout", "20")
-            verify(mode, runtime, resident, running=True)
+            verify(mode, runtime, resident, containers, running=True)
         finally:
             compose("down", "--timeout", "1", "--rmi", "local")
         require(not compose("ps", "--all", "--quiet").strip(), "Compose teardown incomplete")
-        verify(mode, runtime, resident)
+        verify(mode, runtime, resident, containers)
         print("Verified both published services and teardown across resident checks")
 
 
