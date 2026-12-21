@@ -78,7 +78,14 @@ def main():
     with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as directory:
         os.chdir(directory)
         service = {"build": {"context": ".", "network": "none"}, "ports": ["127.0.0.1::8080"]}
-        Path("compose.json").write_text(json.dumps({"services": {"one": service, "two": service}}))
+        # Publishing a port does not authorize the forwarder's connection to the container.
+        # Give the block fixture two fixed targets so it can allow just those two routes.
+        project = {"services": {"one": service, "two": service}}
+        if containers == "preserved_unsafe":
+            project["networks"] = {"default": {"ipam": {"config": [{"subnet": "192.168.240.0/29"}]}}}
+            for name, address in (("one", "192.168.240.2"), ("two", "192.168.240.3")):
+                project["services"][name] = {**service, "networks": {"default": {"ipv4_address": address}}}
+        Path("compose.json").write_text(json.dumps(project))
         Path("Dockerfile").write_text("FROM scratch\nCOPY server /server\nUSER 65534:65534\nENTRYPOINT [\"/server\"]\n")
         compose("config", "--quiet")
         if containers == "disabled_verified":

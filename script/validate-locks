@@ -1182,7 +1182,7 @@ for scenario, entry in action_entries:
     )
 require(
     re.findall(r"(?m)^              ([^\n]+)$", action_entries[1][1])
-    == ["*.docker.io"],
+    == ["*.docker.io", "ip 192.168.240.2 tcp 8080", "ip 192.168.240.3 tcp 8080"],
     "Action acceptance wildcard-Docker allowlist must remain exact",
 )
 

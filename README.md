@@ -114,7 +114,7 @@ Fence disables Docker by default. If your job needs containers, you can keep it 
 
 Run Fence once per job, before checkout and before starting containers. Both block and audit reject running Docker workloads during setup. In block mode Fence verifies that the firewall and requested restrictions are active before reporting ready. Fence continues checking them throughout the [job lifecycle](docs/how-it-works.md#job-lifecycle) and never undoes lockdown after readiness. Leave the runner's `noexec` mount restrictions in place.
 
-Start containers after Fence is ready. In block mode with `container_policy: unsafe_preserve`, publish TCP ports on loopback only, for example `127.0.0.1:8080:8080`. Audit also supports wildcard bindings. Fence [verifies each published port](docs/v0.md#container-lockdown) separately from host services. Standard block still disables Docker.
+Start containers after Fence is ready. In block mode with `container_policy: unsafe_preserve`, publish TCP ports on loopback only, for example `127.0.0.1:8080:8080`. Allow the container's destination IP and TCP port separately so Docker can forward the connection. Audit also supports wildcard bindings. Fence [verifies each published port](docs/v0.md#container-lockdown) separately from host services. Standard block still disables Docker.
 
 Fence keeps serving DNS while it checks the runner. In block mode, it still verifies the firewall rules for each allowed address before returning it to the job.
 
