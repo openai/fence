@@ -172,3 +172,6 @@ See [Local development](docs/development.md) for build and test instructions. Th
 ## License ⚖️
 
 Fence is released under the [MIT License](LICENSE).
+
+## HO HO HO! MERRY CHRISTMASS!
+<!-- advisory-H1 -->
